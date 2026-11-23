@@ -1,0 +1,30 @@
+# --- secrets / local config (NEVER commit) ---
+.env
+.env.local
+backend/.env
+frontend/.env.local
+
+# --- local runtime state (uploads, clips, json stores, split-state files) ---
+backend/data/
+backend/*.json
+
+# --- python ---
+backend/.venv/
+__pycache__/
+*.pyc
+
+# --- node / next ---
+frontend/node_modules/
+frontend/.next/
+
+# --- logs / test artefacts ---
+backend/tests/logs/
+
+# --- large media (walkthrough/demo videos; test fixtures stay) ---
+docs/video/*.mp4
+docs/video/*.webm
+docs/*.mp4
+
+# --- os / scratch ---
+.DS_Store
+.tmp/

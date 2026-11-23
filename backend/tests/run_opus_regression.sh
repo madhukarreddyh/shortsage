@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# ShortSage Opus-features full regression — run once after the Opus changes.
+# Each python suite starts its own server. Deep suites run against a fresh
+# :8128 server. Prints one summary line per suite at the end.
+cd ~/workspace/shortwave/backend || exit 1
+echo "=== regression start $(date) ==="
+for t in test_pin test_phase2 test_phase3 test_phase4 test_phase5 test_combine test_admin_login; do
+  echo "--- $t ---"
+  .venv/bin/python -u "tests/$t.py" 2>&1 | tail -2
+done
+echo "--- test_opus_features x10 ---"
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  echo "opus run $i:"
+  .venv/bin/python -u tests/test_opus_features.py 2>&1 | tail -1
+done
+echo "--- deep suites on fresh :8128 ---"
+ADMIN_TOKEN=test123 SUPABASE_URL="" SUPABASE_ANON_KEY="" SUPABASE_SERVICE_KEY="" nohup .venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8128 > tests/logs/srv8128.log 2>&1 &
+SRV=$!
+sleep 5
+curl -s http://127.0.0.1:8128/api/health > /dev/null && echo "8128 up" || echo "8128 DOWN"
+bash tests/deep_test.sh http://127.0.0.1:8128 7 2>&1 | tail -3
+bash tests/deep_test_new.sh http://127.0.0.1:8128 7 2>&1 | tail -3
+kill $SRV 2>/dev/null
+echo "=== regression end $(date) ==="

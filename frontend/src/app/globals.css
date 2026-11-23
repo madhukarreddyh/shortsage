@@ -1,0 +1,46 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { color-scheme: dark; }
+html { scroll-behavior: smooth; }
+body { background: #0b0b12; color: #f4f4f8; font-family: Inter, system-ui, sans-serif; }
+@keyframes fadeUp { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes floaty { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-8px); } }
+.animate-fade-up { animation: fadeUp 0.6s ease both; }
+.animate-fade-up-2 { animation: fadeUp 0.6s 0.15s ease both; }
+.animate-floaty { animation: floaty 5s ease-in-out infinite; }
+.card { background: #14141f; border: 1px solid #26263a; border-radius: 1rem; }
+.btn-primary { background: linear-gradient(135deg,#7c3aed,#3b82f6); color: #fff; border-radius: 9999px; padding: 0.75rem 1.5rem; font-weight: 600; display: inline-flex; align-items: center; gap: 0.5rem; }
+.btn-primary:hover { opacity: 0.92; }
+.btn-ghost { border: 1px solid #33334a; border-radius: 9999px; padding: 0.75rem 1.5rem; font-weight: 600; display: inline-flex; align-items: center; gap: 0.5rem; }
+.input { width: 100%; background: #0b0b12; border: 1px solid #33334a; border-radius: 0.75rem; padding: 0.75rem 1rem; color: #fff; }
+.input:focus { outline: 2px solid #7c3aed; border-color: transparent; }
+.label { display: block; font-size: 0.875rem; font-weight: 600; margin-bottom: 0.375rem; color: #d4d4e0; }
+
+/* ---- Admin console theme (Google Stitch design: "ShortSage AI Admin Dashboard") ----
+ * Scoped to .admin-theme so the public site keeps its own look. Tokens:
+ * canvas #090A0F, card #0F1117, elevated #181B26, border #262B3D,
+ * primary #7C3AED (hover #8B5CF6), violet text #A78BFA, text #F8FAFC,
+ * muted #94A3B8, faint #64748B, emerald #10B981, amber #F59E0B, rose #F43F5E. */
+.admin-theme { background: #090a0f; color: #f8fafc; }
+.admin-theme .card { background: #0f1117; border: 1px solid #262b3d; border-radius: 1rem; }
+.admin-theme .btn-primary { background: #7c3aed; border-radius: 0.5rem; color: #f8fafc; }
+.admin-theme .btn-primary:hover:not(:disabled) { background: #8b5cf6; box-shadow: 0 0 16px rgba(124, 58, 237, 0.35); opacity: 1; }
+.admin-theme .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
+.admin-theme .btn-ghost { border: 1px solid #262b3d; border-radius: 0.5rem; color: #f8fafc; background: transparent; }
+.admin-theme .btn-ghost:hover:not(:disabled) { background: #181b26; border-color: rgba(124, 58, 237, 0.4); opacity: 1; }
+.admin-theme .input { background: #0f1117; border: 1px solid #262b3d; border-radius: 0.5rem; color: #f8fafc; }
+.admin-theme .input::placeholder { color: #64748b; }
+.admin-theme .input:focus { outline: none; border-color: #7c3aed; box-shadow: 0 0 0 1px #7c3aed, 0 0 12px rgba(124, 58, 237, 0.2); }
+.admin-theme .label { color: #e3e1e9; }
+.admin-theme input[type="checkbox"] { accent-color: #7c3aed; width: 16px; height: 16px; }
+/* Stitch tables: filled header, 11px uppercase labels, 52px rows, hover tint. */
+.admin-theme table { border-collapse: separate; border-spacing: 0; }
+.admin-theme table thead tr { background: #181b26; border-bottom: 1px solid #262b3d; }
+.admin-theme table thead th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: #64748b; font-weight: 600; padding: 10px 16px 10px 0; }
+.admin-theme table thead th:last-child { padding-right: 0; }
+.admin-theme table tbody tr { border-bottom: 1px solid #262b3d; }
+.admin-theme table tbody tr:hover { background: rgba(24, 27, 38, 0.6); }
+.admin-theme table tbody td { padding: 10px 16px 10px 0; }
+.admin-theme table tbody td:last-child { padding-right: 0; }

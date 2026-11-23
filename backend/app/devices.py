@@ -1,0 +1,228 @@
+"""Single device, single account for ShortSage.
+
+Rule: one account per device. A device is identified only by a random
+UUID the frontend generates and stores in localStorage
+(``shortsage-device-id``) plus a truncated SHA-256 hash of the
+user-agent string. No browser fingerprinting beyond that, no IP-only
+blocking, and no personal data is collected from the device.
+
+How it works:
+- First register/login from a device binds that device to the account.
+- The same account logging in again from the same device is allowed.
+- A DIFFERENT account trying to register/login from a device already
+  bound to another *verified* account gets 403:
+  "This device is already linked to another ShortSage account.
+  One account per device."
+- A binding to an *unverified* account can be re-bound: an unverified
+  claim does not permanently lock a device (e.g. someone typed an
+  email but never verified it).
+- Only an admin can unbind a device
+  (POST /api/admin/devices/{user_id}/unbind). A user can request an
+  unbind from the dashboard; the request stays pending until an admin
+  approves it (approval = the unbind call).
+- Every bind / rebind / block / unbind / request is written to the
+  audit log (backend/data/device_audit.log, JSON lines).
+
+Local-dev storage: ``backend/data/devices.json``. In production this
+moves to Postgres: profiles.device_id (unique) + device_unbind_requests
++ audit_logs. Identity: local dev uses the email (auth is still a stub);
+in production the identity is the Supabase user id.
+"""
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+
+DATA_DIR = Path(os.environ.get("SHORTSAGE_DEVICES_DATA_DIR", "")) or Path(__file__).resolve().parent.parent / "data"
+DEVICES_PATH = DATA_DIR / "devices.json"
+AUDIT_PATH = DATA_DIR / "device_audit.log"
+
+DEVICE_BLOCKED_MESSAGE = (
+    "This device is already linked to another ShortSage account. "
+    "One account per device."
+)
+
+
+def _empty_store() -> dict:
+    return {"bindings": {}, "unbind_requests": [], "verified_emails": [], "audit": []}
+
+
+def _load() -> dict:
+    if DEVICES_PATH.exists():
+        try:
+            with open(DEVICES_PATH, encoding="utf-8") as f:
+                data = json.load(f)
+            store = _empty_store()
+            store.update(data)
+            return store
+        except (json.JSONDecodeError, OSError):
+            return _empty_store()
+    return _empty_store()
+
+
+def _save(store: dict) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = DEVICES_PATH.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(store, f, indent=2)
+    os.replace(tmp, DEVICES_PATH)
+
+
+def _audit(store: dict, event: str, device_id: str | None, email: str | None, detail: str = "") -> None:
+    entry = {
+        "event": event,
+        "device_id": (device_id or "")[:16] + "…" if device_id else None,
+        "email": email,
+        "detail": detail,
+        "at": int(time.time()),
+    }
+    store["audit"] = (store.get("audit") or [])[-199:] + [entry]
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        with open(AUDIT_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
+    except OSError:
+        pass  # Audit logging must never break the request itself.
+
+
+def user_agent_hash(user_agent: str | None) -> str:
+    """Truncated SHA-256 of the user-agent. The raw UA is never stored."""
+    if not user_agent:
+        return ""
+    return hashlib.sha256(user_agent.encode()).hexdigest()[:16]
+
+
+def device_owner(device_id: str) -> str | None:
+    """Email the device is bound to, or None when unbound."""
+    binding = _load()["bindings"].get(device_id or "")
+    return binding["user_email"] if binding else None
+
+
+def mark_verified(email: str) -> None:
+    """Called when an email verification succeeds."""
+    email = (email or "").strip().lower()
+    if not email:
+        return
+    store = _load()
+    if email not in store["verified_emails"]:
+        store["verified_emails"].append(email)
+    _save(store)
+
+
+def check_device(device_id: str | None, email: str, user_agent: str | None = None) -> tuple[bool, str]:
+    """Enforce one account per device.
+
+    Returns (allowed, message). A missing device id cannot be enforced,
+    so it is allowed (the frontend always sends one).
+    """
+    email = (email or "").strip().lower()
+    if not device_id:
+        return True, "No device id supplied — nothing to enforce."
+    if not email or "@" not in email:
+        return True, "No account email supplied — nothing to bind."
+    store = _load()
+    binding = store["bindings"].get(device_id)
+    if binding is None:
+        store["bindings"][device_id] = {
+            "user_email": email,
+            "user_agent_hash": user_agent_hash(user_agent),
+            "bound_at": int(time.time()),
+        }
+        _audit(store, "bind", device_id, email, "Device bound to account.")
+        _save(store)
+        return True, "Device bound to this account."
+    if binding["user_email"] == email:
+        return True, "Device already bound to this account."
+    owner = binding["user_email"]
+    if owner in store["verified_emails"]:
+        _audit(store, "blocked", device_id, email, f"Device already linked to verified account {owner}.")
+        _save(store)
+        return False, DEVICE_BLOCKED_MESSAGE
+    # The previous claim was never verified — release the device to the
+    # new account instead of locking it forever on a typo.
+    store["bindings"][device_id] = {
+        "user_email": email,
+        "user_agent_hash": user_agent_hash(user_agent),
+        "bound_at": int(time.time()),
+    }
+    _audit(store, "rebind-unverified", device_id, email, f"Previous unverified claim by {owner} released.")
+    _save(store)
+    return True, "Device re-bound: the previous claim was never verified."
+
+
+def my_devices(email: str) -> dict:
+    email = (email or "").strip().lower()
+    store = _load()
+    mine = [
+        {"device_id": did, **info}
+        for did, info in store["bindings"].items()
+        if info["user_email"] == email
+    ]
+    requests = [r for r in store["unbind_requests"] if r["user_email"] == email]
+    return {
+        "email": email,
+        "devices": mine,
+        "unbind_requests": sorted(requests, key=lambda r: r["created_at"], reverse=True),
+    }
+
+
+def request_unbind(email: str, device_id: str, reason: str = "") -> dict:
+    email = (email or "").strip().lower()
+    store = _load()
+    binding = store["bindings"].get(device_id or "")
+    if not binding or binding["user_email"] != email:
+        raise ValueError("That device is not linked to your account.")
+    if any(r["device_id"] == device_id and r["status"] == "pending" for r in store["unbind_requests"]):
+        raise ValueError("An unbind request for this device is already pending.")
+    req = {
+        "id": f"ur-{int(time.time())}-{len(store['unbind_requests'])}",
+        "user_email": email,
+        "device_id": device_id,
+        "reason": (reason or "")[:300],
+        "status": "pending",
+        "created_at": int(time.time()),
+    }
+    store["unbind_requests"].append(req)
+    _audit(store, "unbind-requested", device_id, email, req["reason"])
+    _save(store)
+    return dict(req)
+
+
+def admin_unbind(user_id: str) -> dict:
+    """Unbind every device linked to a user. user_id is the email in
+    local dev (the Supabase user id in production). Returns what was
+    removed; raises ValueError when nothing was bound."""
+    key = (user_id or "").strip().lower()
+    store = _load()
+    removed = [did for did, b in store["bindings"].items() if b["user_email"] == key]
+    if not removed:
+        # Also accept a referral code as the identifier.
+        from .referrals import _load as _load_referrals
+
+        owner = _load_referrals()["codes"].get(key.upper())
+        if owner:
+            removed = [did for did, b in store["bindings"].items() if b["user_email"] == owner]
+            key = owner
+    if not removed:
+        raise ValueError(f"No device is linked to {user_id}.")
+    for did in removed:
+        del store["bindings"][did]
+        _audit(store, "unbind-admin", did, key, "Admin unbound the device.")
+    for req in store["unbind_requests"]:
+        if req["user_email"] == key and req["status"] == "pending":
+            req["status"] = "approved"
+    _save(store)
+    return {"user_email": key, "unbound_devices": removed}
+
+
+def admin_overview() -> dict:
+    store = _load()
+    return {
+        "bindings": [
+            {"device_id": did, **info} for did, info in store["bindings"].items()
+        ],
+        "pending_unbind_requests": [r for r in store["unbind_requests"] if r["status"] == "pending"],
+        "all_unbind_requests": sorted(store["unbind_requests"], key=lambda r: r["created_at"], reverse=True),
+        "audit_tail": (store.get("audit") or [])[-50:],
+    }

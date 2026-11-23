@@ -1,0 +1,10 @@
+# Keep the Docker build context small: backend/data holds user
+# videos/clips (~471 MB) and .venv is ~874 MB — neither is source.
+data/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+tests/
+scripts/
+social_links.json

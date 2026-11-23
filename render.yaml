@@ -1,0 +1,159 @@
+# ShortSage on Render — backend + worker + frontend + Postgres + Key Value (Redis).
+# Mirrors docker-compose.yml service-for-service. This is the config
+# that fits the existing setup best: Render has native Docker services
+# AND a worker service type, so no new tooling is needed.
+#
+# HOW TO USE (no deploy happens from this file alone):
+#   1. Push the repo to GitHub, create a Render Blueprint from it.
+#   2. Render creates the resources below. Set the env vars marked
+#      "set in dashboard" — secrets are NEVER in this file.
+#   3. Follow docs/DEPLOY.md (maintenance-wrapped deploy + smoke checks).
+#
+# NOTES
+# - The worker service runs the SAME image/entrypoint as the backend
+#   (see worker/Dockerfile header): the queue is still in-memory, so
+#   job processing lives in the backend container. The worker service
+#   exists so the topology is ready for the Redis queue migration.
+# - Render's free Postgres expires after 90 days; this file uses the
+#   smallest paid plan (basic-256mb). Key Value free tier is 25 MB.
+# - `plan: standard` on the backend/worker = 1 CPU / 2 GB RAM, the
+#   minimum that fits faster-whisper + FFmpeg rendering. Starter
+#   (0.5 CPU / 512 MB) will OOM on real renders — do not use it.
+# - Health check hits /api/health (exempt from maintenance mode).
+# - NEXT_PUBLIC_API_URL is inlined into the frontend JS at BUILD time:
+#   set it as a Docker build argument on the frontend service in the
+#   Render dashboard (Service -> Settings -> Docker Build Arguments)
+#   with the backend's public URL, then trigger a frontend rebuild.
+#   Changing it later needs another rebuild.
+# - Uploads live on local disk until R2 is configured; Render disks
+#   are ephemeral unless you attach a persistent disk. Set R2_* vars
+#   before launch or uploads vanish on redeploy.
+services:
+  - type: web
+    name: shortsage-backend
+    env: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    plan: standard
+    region: singapore
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: shortsage-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: shortsage-redis
+          property: connectionString
+      # Public site URL — set in the Render dashboard after the
+      # frontend service / custom domain exists.
+      - key: APP_URL
+        sync: false
+      - key: NEXT_PUBLIC_APP_URL
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      # Secrets — set in the Render dashboard, never here.
+      - key: JWT_SECRET
+        sync: false
+      - key: ADMIN_TOKEN
+        sync: false
+      - key: EMAIL_TOKEN_SECRET
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        sync: false
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASSWORD
+        sync: false
+      - key: SMTP_FROM
+        sync: false
+      - key: CLOUDFLARE_TURNSTILE_SITE_KEY
+        sync: false
+      - key: CLOUDFLARE_TURNSTILE_SECRET_KEY
+        sync: false
+      - key: R2_ACCOUNT_ID
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_BUCKET
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_KEY
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+
+  - type: worker
+    name: shortsage-worker
+    env: docker
+    dockerfilePath: ./worker/Dockerfile
+    dockerContext: .
+    plan: standard
+    region: singapore
+    autoDeploy: true
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: shortsage-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: shortsage-redis
+          property: connectionString
+      - key: APP_URL
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: ADMIN_TOKEN
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: R2_ACCOUNT_ID
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_BUCKET
+        sync: false
+
+  - type: web
+    name: shortsage-frontend
+    env: docker
+    dockerfilePath: ./frontend/Dockerfile
+    dockerContext: ./frontend
+    plan: starter
+    region: singapore
+    healthCheckPath: /
+    autoDeploy: true
+    envVars:
+      - key: NEXT_PUBLIC_APP_URL
+        sync: false
+
+  # Render Key Value (Redis/Valkey-compatible). Internal-only
+  # (ipAllowList: []); noeviction because it will hold the job queue.
+  - type: keyvalue
+    name: shortsage-redis
+    plan: free
+    region: singapore
+    maxmemoryPolicy: noeviction
+    ipAllowList: []
+
+databases:
+  - name: shortsage-db
+    plan: basic-256mb
+    region: singapore

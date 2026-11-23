@@ -1,0 +1,8 @@
+# Frontend build context (used by frontend/Dockerfile, context ./frontend).
+# Keep the context small: node_modules (~464 MB) and .next (~190 MB)
+# are build inputs/outputs, not source — the multi-stage Dockerfile
+# installs deps itself and ships only .next/standalone.
+node_modules/
+.next/
+.git/
+*.log

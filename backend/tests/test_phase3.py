@@ -1,0 +1,243 @@
+"""Phase 3 tests: audio extraction, local STT, AI highlight
+validation, analysis job + API. Stdlib only; starts its own
+uvicorn on port 8135 with ADMIN_TOKEN=test123 and Supabase keys
+blanked (the local-dev identity fallback). Usage:
+  python tests/test_phase3.py
+Exits 0 only when every check passes. Prints a line per check.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+PORT = 8135
+BASE = f"http://127.0.0.1:{PORT}"
+ADMIN = "test123"
+
+passed = 0
+failed = 0
+
+
+def check(name, cond, extra=""):
+    global passed, failed
+    if cond:
+        passed += 1
+        print(f"PASS {name}")
+    else:
+        failed += 1
+        print(f"FAIL {name}" + (f" — {extra}" if extra else ""))
+
+
+def req(method, path, body=None, headers=None, raw_headers=None):
+    data = json.dumps(body).encode() if body is not None else None
+    r = urllib.request.Request(BASE + path, data=data, method=method)
+    if data:
+        r.add_header("Content-Type", "application/json")
+    for k, v in (headers or {}).items():
+        r.add_header(k, v)
+    if not any(k.lower() == "x-user-email" for k in (headers or {})):
+        r.add_header("X-User-Email", "test@shortsage.dev")
+    try:
+        with urllib.request.urlopen(r, timeout=120) as resp:
+            return resp.status, json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"{}")
+        except Exception:
+            return e.code, {}
+
+
+def upload_file(path, plan="starter"):
+    import http.client
+    import mimetypes
+    import uuid
+
+    boundary = uuid.uuid4().hex
+    with open(path, "rb") as f:
+        content = f.read()
+    ctype = mimetypes.guess_type(path)[0] or "video/mp4"
+    body = (
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
+        f"filename=\"{os.path.basename(path)}\"\r\nContent-Type: {ctype}\r\n\r\n"
+    ).encode() + content + f"\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"plan_slug\"\r\n\r\n{plan}\r\n--{boundary}--\r\n".encode()
+    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
+    conn.request("POST", "/api/upload", body=body,
+                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
+                          "X-User-Email": "phase3@test.com"})
+    resp = conn.getresponse()
+    data = json.loads(resp.read() or b"{}")
+    conn.close()
+    return resp.status, data
+
+
+def wait_job(job_id, want_stage=None, want_status=None, timeout=180):
+    deadline = time.time() + timeout
+    last = {}
+    while time.time() < deadline:
+        code, last = req("GET", f"/api/jobs/{job_id}/progress")
+        if code == 200:
+            if want_status and last.get("status") == want_status:
+                return last
+            if want_stage and last.get("stage") == want_stage and last.get("status") in ("queued", "done"):
+                return last
+        time.sleep(1)
+    return last
+
+
+def main():
+    from app import ai_providers as ai_mod
+    from app import audio as audio_mod
+    from app import stt as stt_mod
+
+    print("== unit: audio extraction ==")
+    wav = audio_mod.extract_audio("tests/media/test_en.mp4")
+    check("audio-16k-mono", wav.endswith(".wav") and os.path.getsize(wav) > 1000)
+    dur = audio_mod.audio_duration(wav)
+    check("audio-duration-15s", 10 < dur < 20, f"dur={dur}")
+    os.unlink(wav)
+    # A video with no audio track must fail honestly, not silently.
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "color=c=black:s=320x240:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    "tests/media/noaudio.mp4"], check=True)
+    try:
+        audio_mod.extract_audio("tests/media/noaudio.mp4")
+        check("audio-no-track-fails", False, "silent video extracted without error")
+    except ValueError as e:
+        check("audio-no-track-fails", "no audio" in str(e).lower(), str(e))
+
+    print("== unit: highlight validation ==")
+    # Clamp: negative start / past-the-end are pulled inside the video.
+    v = ai_mod.validate_highlights(
+        [{"start": -5, "end": 30, "title": "a"}], duration_sec=60, max_clips=5)
+    check("validate-clamps", len(v) == 1 and v[0]["start"] == 0 and v[0]["end"] == 30, json.dumps(v))
+    # Cap: 3 good clips, max 2 -> 2 kept, in start order.
+    v = ai_mod.validate_highlights(
+        [{"start": 0, "end": 10, "title": "a"}, {"start": 20, "end": 30, "title": "b"},
+         {"start": 40, "end": 50, "title": "c"}], duration_sec=60, max_clips=2)
+    check("validate-caps", len(v) == 2 and v[1]["title"] == "b", json.dumps(v))
+    # Dedupe: two clips sharing >50% of the shorter one -> one kept.
+    v = ai_mod.validate_highlights(
+        [{"start": 10, "end": 30, "title": "a"}, {"start": 15, "end": 35, "title": "b"}],
+        duration_sec=60, max_clips=5)
+    check("validate-dedupes-overlap", len(v) == 1 and v[0]["title"] == "a", json.dumps(v))
+    # Too short (<3s) and fully out of range are dropped.
+    v = ai_mod.validate_highlights(
+        [{"start": 10, "end": 11, "title": "short"}, {"start": 100, "end": 101, "title": "past"}],
+        duration_sec=60, max_clips=5)
+    check("validate-drops-bad", v == [], json.dumps(v))
+    check("validate-empty", ai_mod.validate_highlights([], 60, 5) == [])
+    check("validate-not-a-list", ai_mod.validate_highlights({"start": 1}, 60, 5) == [])
+    check("validate-zero-duration", ai_mod.validate_highlights([{"start": 1, "end": 5}], 0, 5) == [])
+
+    print("== unit: provider (configured via the connected credential) ==")
+    check("provider-configured-connector", ai_mod.get_provider().configured() is True)
+    hl = ai_mod.get_provider().suggest_highlights(
+        [{"start": 0, "end": 5, "text": "hi"}, {"start": 5, "end": 10, "text": "welcome to the show"}], 10, 3)
+    check("provider-suggest-real", isinstance(hl, list) and len(hl) >= 1
+          and all(0 <= h["start"] < h["end"] <= 10 for h in hl), str(hl)[:200])
+
+    print("== unit: STT (English, tiny model) ==")
+    wav = audio_mod.extract_audio("tests/media/test_en.mp4")
+    r = stt_mod.transcribe(wav)
+    os.unlink(wav)
+    check("stt-language-en", r["language"] == "en", r["language"])
+    text = r["text"].lower()
+    check("stt-words", "welcome" in text and "video" in text, r["text"][:120])
+    check("stt-segments-timestamped",
+          len(r["segments"]) >= 2 and all(s["end"] > s["start"] for s in r["segments"]))
+    check("stt-word-timestamps", any(s.get("words") for s in r["segments"]))
+
+    print("== api: fresh server on :8135 ==")
+    env = dict(os.environ, ADMIN_TOKEN=ADMIN, SUPABASE_URL="",
+               SUPABASE_ANON_KEY="", SUPABASE_SERVICE_KEY="")
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",
+         "--port", str(PORT)],
+        cwd=os.path.join(os.path.dirname(__file__), ".."), env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(30):
+            try:
+                code, _ = req("GET", "/api/health")
+                if code == 200:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.5)
+        # Admin AI settings: configured via the connected credential.
+        code, body = req("GET", "/api/admin/ai", headers={"X-Admin-Token": ADMIN})
+        check("api-ai-status", code == 200 and body.get("configured") is True, f"{code} {body}")
+        code, _ = req("GET", "/api/admin/ai")
+        check("api-ai-needs-token", code == 401, str(code))
+        # Upload the English test video, wait for validation.
+        code, up = upload_file("tests/media/test_en.mp4", plan="creator")
+        check("api-upload-202", code == 202, f"{code} {up}")
+        project_id = up["project"]["id"]
+        upload_job = up["job"]["id"]
+        st = wait_job(upload_job, want_status="done", timeout=120)
+        check("api-upload-validated", st.get("status") == "done", json.dumps(st)[:200])
+        # Analysis before ready: unknown project 404, unanalysed 404.
+        code, _ = req("GET", "/api/projects/nope/analysis")
+        check("api-analysis-unknown-404", code == 404, str(code))
+        code, _ = req("GET", f"/api/projects/{project_id}/analysis")
+        check("api-analysis-not-yet-404", code == 404, str(code))
+        # Trigger analysis, poll to done.
+        code, an = req("POST", f"/api/projects/{project_id}/analyze",
+                       body={}, headers={"X-User-Email": "phase3@test.com"})
+        check("api-analyze-202", code == 202 and an.get("job", {}).get("kind") == "analyze",
+              f"{code} {an}")
+        job_id = an["job"]["id"]
+        st = wait_job(job_id, want_status="done", timeout=240)
+        check("api-analysis-job-done", st.get("status") == "done", json.dumps(st)[:300])
+        # Read the analysis: transcript + honest no-AI status.
+        code, analysis = req("GET", f"/api/projects/{project_id}/analysis")
+        check("api-analysis-read", code == 200 and analysis.get("language") == "en",
+              f"{code} {str(analysis)[:200]}")
+        check("api-analysis-transcript", len(analysis.get("segments", [])) >= 2)
+        check("api-analysis-ai-status", analysis.get("ai_status") == "configured",
+              analysis.get("ai_status"))
+        hl = analysis.get("highlights", [])
+        check("api-analysis-highlights-real", isinstance(hl, list) and len(hl) >= 1
+              and all(0 <= h["start"] < h["end"] <= 16 for h in hl), str(hl)[:200])
+        # User picks their own clips: validated + capped at plan max (creator=5).
+        clips = [{"start": 0, "end": 10, "title": "Intro"},
+                 {"start": 100, "end": 200, "title": "Past the end"},
+                 {"start": 5, "end": 6, "title": "Too short"}]
+        code, body = req("PATCH", f"/api/projects/{project_id}/highlights", body={"selected": clips})
+        sel = body.get("selected", [])
+        check("api-highlights-saved", code == 200 and len(sel) == 1 and sel[0]["start"] == 0,
+              f"{code} {body}")
+        code, analysis = req("GET", f"/api/projects/{project_id}/analysis")
+        check("api-highlights-persist", len(analysis.get("selected", [])) == 1)
+        # All-garbage selection is rejected honestly.
+        code, body = req("PATCH", f"/api/projects/{project_id}/highlights",
+                         body={"selected": [{"start": 500, "end": 501, "title": "x"}]})
+        check("api-highlights-garbage-422", code == 422, f"{code} {body}")
+        # Analyse again (re-run) works from the analysed state.
+        code, an2 = req("POST", f"/api/projects/{project_id}/analyze",
+                        body={}, headers={"X-User-Email": "phase3@test.com"})
+        check("api-analyze-rerun-202", code == 202, f"{code} {an2}")
+        st = wait_job(an2["job"]["id"], want_status="done", timeout=240)
+        check("api-analyze-rerun-done", st.get("status") == "done", json.dumps(st)[:200])
+        # Analyse a project that is not ready yet: 422.
+        code, up2 = upload_file("tests/media/noaudio.mp4", plan="creator")
+        pid2 = up2["project"]["id"]
+        code, _ = req("POST", f"/api/projects/{pid2}/analyze", body={})
+        check("api-analyze-not-ready-422", code == 422, str(code))
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+    print(f"\nPhase 3 tests: {passed} passed, {failed} failed")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

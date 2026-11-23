@@ -1,0 +1,23 @@
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+pydantic==2.10.3
+httpx==0.28.1
+email-validator==2.2.0
+python-dotenv==1.0.1
+python-multipart==0.0.34
+boto3==1.35.0
+Pillow==10.4.0
+numpy==1.26.4
+redis==5.2.1
+# --- Pipeline deps (were installed in the dev venv but missing here,
+# so the Docker image could not transcribe, render or face-track) ---
+# faster-whisper: local STT (backend/app/stt.py). av is pinned to
+# 13.0.0 on purpose: av 19 broke faster-whisper (see docs/ARCHITECTURE.md).
+faster-whisper==1.2.1
+av==13.0.0
+# opencv-python-headless: face-centred vertical crop (backend/app/face_track.py).
+opencv-python-headless==4.10.0.84
+# NOTE: `redis` is a production dependency — backend/app/rate_limits.py
+# uses redis-py (REDIS_URL env, default redis://localhost:6379/0) for
+# the rate-limit buckets and locks, with an in-memory fallback when
+# Redis is unreachable. Tests use fakeredis, a test-only dependency.

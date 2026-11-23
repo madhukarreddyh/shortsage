@@ -1,0 +1,37 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: shortsage
+      POSTGRES_PASSWORD: shortsage
+      POSTGRES_DB: shortsage
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+  backend:
+    build: ./backend
+    environment:
+      DATABASE_URL: postgresql://shortsage:shortsage@postgres:5432/shortsage
+      REDIS_URL: redis://redis:6379/0
+    ports: ["8000:8000"]
+    depends_on: [postgres, redis]
+  worker:
+    # Builds the backend image from the repo root (worker/Dockerfile
+    # copies backend/). Same entrypoint as the backend — see the header
+    # comment in worker/Dockerfile: the queue is still in-memory, so
+    # job processing lives inside the backend container's threads and
+    # this service is a warm standby until the Redis queue migration.
+    # It is NOT a separate worker process today; do not invent one.
+    build:
+      context: .
+      dockerfile: worker/Dockerfile
+    environment:
+      DATABASE_URL: postgresql://shortsage:shortsage@postgres:5432/shortsage
+      REDIS_URL: redis://redis:6379/0
+    depends_on: [postgres, redis]
+    volumes: [tmpdata:/tmp/shortsage]
+volumes:
+  pgdata:
+  tmpdata:

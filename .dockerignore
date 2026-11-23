@@ -1,0 +1,12 @@
+# Root build context (used by worker/Dockerfile). Never ship
+# dependencies, build output, user data or VCS history into an image.
+.git/
+frontend/node_modules/
+frontend/.next/
+backend/.venv/
+backend/data/
+backend/__pycache__/
+backend/tests/
+docs/video/
+**/__pycache__/
+**/*.pyc

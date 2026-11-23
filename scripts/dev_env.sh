@@ -1,0 +1,17 @@
+export SHORTSAGE_ALERTS_DATA_DIR=/home/hatch/workspace/shortwave/backend/data
+export SHORTSAGE_AUTH_METHODS_DATA_DIR=/home/hatch/workspace/shortwave/backend/data
+export SHORTSAGE_CAPTIONS_DATA_DIR=/home/hatch/workspace/shortwave/backend/data
+export SHORTSAGE_CONNECTIONS_DATA_DIR=/home/hatch/workspace/shortwave/backend/data/connections
+export SHORTSAGE_COUNTRY_DATA_DIR=/home/hatch/workspace/shortwave/backend/data
+export SHORTSAGE_DEVICES_DATA_DIR=/home/hatch/workspace/shortwave/backend/data
+export SHORTSAGE_EMAIL_DATA_DIR=/home/hatch/workspace/shortwave/backend/data
+export SHORTSAGE_EMERGENCY_DATA_DIR=/home/hatch/workspace/shortwave/backend/data
+export SHORTSAGE_MAINTENANCE_DATA_DIR=/home/hatch/workspace/shortwave/backend/data
+export SHORTSAGE_RATE_LIMITS_DATA_DIR=/home/hatch/workspace/shortwave/backend/data
+export SHORTSAGE_RATIOS_DATA_DIR=/home/hatch/workspace/shortwave/backend/data
+export SHORTSAGE_RECOVERY_PIN_DATA_DIR=/home/hatch/workspace/shortwave/backend/data
+export SHORTSAGE_REFERRALS_DATA_DIR=/home/hatch/workspace/shortwave/backend/data
+export SHORTSAGE_SOCIAL_DATA_DIR=/home/hatch/workspace/shortwave/backend/data
+export SHORTSAGE_TERMS_DATA_DIR=/home/hatch/workspace/shortwave/backend/data
+export SHORTSAGE_TIKTOK_DATA_DIR=/home/hatch/workspace/shortwave/backend/data
+export SHORTSAGE_WATERMARK_DATA_DIR=/home/hatch/workspace/shortwave/backend/data
