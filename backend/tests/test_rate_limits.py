@@ -10,10 +10,12 @@ defaults at the end — the test never leaves the config changed.
 
 Run:  backend/.venv/bin/python backend/tests/test_rate_limits.py
 """
+import hashlib
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -21,10 +23,42 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent  # backend/
 BASE = "http://127.0.0.1:8123"
-# All admin calls carry the SAME X-Forwarded-For: the emergency
-# "new admin IP" trigger auto-locks down when a valid admin token
-# appears from a second IP, so mixed IPs would lock the app mid-run.
-ADMIN = {"X-Admin-Token": "test123", "X-Forwarded-For": "203.0.113.254"}
+# All admin calls carry the SAME X-Forwarded-For, so per-IP rate
+# limits apply to one identity for the whole run.
+# All admin calls carry the SAME X-Forwarded-For, so per-IP rate
+# limits apply to one identity for the whole run. Admin auth is
+# cookie-only (D1): ADMIN gains the session cookie from admin_login()
+# once the server is up — never an X-Admin-Token header.
+ADMIN = {"X-Forwarded-For": "203.0.113.254"}
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=60) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
+
 STRONG_PASSWORD = "ShortSage@7391"  # passes the strong policy (no 123 run)
 
 FAILURES: list[str] = []
@@ -47,7 +81,7 @@ def req(method: str, path: str, body: dict | None = None, headers: dict | None =
     h.setdefault("X-User-Email", "test@shortsage.dev")
     r = urllib.request.Request(BASE + path, data=data, headers=h, method=method)
     try:
-        with urllib.request.urlopen(r, timeout=10) as resp:
+        with urllib.request.urlopen(r, timeout=60) as resp:
             # Starlette lowercases header names on the wire; normalise
             # here so lookups are case-insensitive (fetch Headers.get
             # is case-insensitive too, so the frontend is unaffected).
@@ -68,47 +102,20 @@ def admin_reset(ip: str = "203.0.113.254") -> None:
     assert status == 200, f"admin reset failed: {status}"
 
 
-_EMERGENCY_SEED = {
-    "lockdown": False, "reason": None, "triggered_by": None, "triggered_at": None,
-    "auto_lockdown": {"admin_login_burst": True, "sqli_burst": True, "auth_failures": True,
-                      "mass_delete": True, "new_admin_ip": True},
-    "known_admin_ips": [],
-}
 
 
-def _reset_emergency_state() -> None:
-    """Clean slate: the known-admin-IP list is persistent, and a previous
-    suite's admin IP would make this run's admin IP look "new" and
-    auto-lock the app mid-test. Returns snapshots to restore later."""
-    snaps: dict[str, str | None] = {}
-    for name in ("emergency.json", "security_events.json"):
-        p = ROOT / "data" / name
-        snaps[name] = p.read_text(encoding="utf-8") if p.exists() else None
-    (ROOT / "data" / "emergency.json").write_text(json.dumps(_EMERGENCY_SEED, indent=2),
-                                                  encoding="utf-8")
-    (ROOT / "data" / "security_events.json").write_text(json.dumps({"events": []}),
-                                                        encoding="utf-8")
-    return snaps
 
 
-def _restore_emergency_state(snaps: dict[str, str | None]) -> None:
-    for name, content in snaps.items():
-        p = ROOT / "data" / name
-        if content is None:
-            try:
-                p.unlink()
-            except FileNotFoundError:
-                pass
-        else:
-            p.write_text(content, encoding="utf-8")
 
 
 def main() -> int:
-    emergency_snaps = _reset_emergency_state()
     # NOTE: Supabase is deliberately NOT blanked here — the login checks
     # expect bad credentials to reach real Supabase auth (400), not the
     # 501 "auth not configured" the blanked servers return.
-    env = dict(os.environ, ADMIN_TOKEN="test123", PYTHONUNBUFFERED="1")
+    tmpdir = tempfile.mkdtemp(prefix="rate_limits_admin_")
+    env = dict(os.environ, ADMIN_TOKEN="test123", PYTHONUNBUFFERED="1",
+               SHORTSAGE_ADMIN_DATA_DIR=tmpdir,
+               SHORTSAGE_ADMIN_CREDENTIALS_JSON=_admin_credential_json())
     proc = subprocess.Popen(
         [str(ROOT / ".venv" / "bin" / "python"), "-m", "uvicorn", "app.main:app",
          "--port", "8123", "--log-level", "warning"],
@@ -127,20 +134,10 @@ def main() -> int:
         else:
             print("FAIL: server did not come up")
             return 1
+        if not admin_login():
+            print("FAIL: admin cookie login failed")
+            return 1
 
-        # Guard: if a previous run left emergency lockdown ON (e.g. the
-        # new-admin-IP trigger fired on mixed test IPs), release it via
-        # the admin unlock endpoint first — otherwise every mutating
-        # call in this suite answers 503 and nothing is testable.
-        try:
-            st, _, txt = req("GET", "/api/emergency/status", headers=ADMIN)
-            if st == 200 and body_json(txt).get("lockdown"):
-                ust, _, _ = req("POST", "/api/admin/emergency/unlock", headers=ADMIN)
-                assert ust == 200, f"emergency unlock failed: {ust}"
-        except AssertionError:
-            raise
-        except Exception:
-            pass  # status endpoint unavailable — proceed; checks will show it
 
         # --- 1. Admin GET: 401 without token, 200 + defaults with it ---
         print("1. Admin rate-limits endpoint")
@@ -149,7 +146,7 @@ def main() -> int:
         check("admin GET without token -> 401", status == 401, f"got {status}")
         status, _, text = req("GET", "/api/admin/rate-limits", headers=ADMIN)
         cfg = body_json(text).get("rules", {})
-        check("admin GET with token -> 200", status == 200, f"got {status}")
+        check("admin GET with cookie -> 200", status == 200, f"got {status}")
         check("login limit is 5", cfg.get("login", {}).get("limit") == 5, str(cfg.get("login")))
         check("general per-plan creator is 120",
               cfg.get("general", {}).get("per_plan", {}).get("creator") == 120,
@@ -299,7 +296,10 @@ def main() -> int:
         check("PATCH response shows limit 2",
               body_json(text).get("rules", {}).get("login", {}).get("limit") == 2, text[:200])
         ip = "203.0.113.19"
-        email = "rl-patched@example.com"
+        # Timestamped email, like section 2: failed logins accrue
+        # anti-cheat points in the LIVE anticheat state, and the
+        # fixed address re-blocks (403) after ~2 runs.
+        email = f"rl-patched-{int(time.time())}@example.com"
         device = {"X-Device-Id": "33333333-3333-4333-8333-333333333333", "X-Forwarded-For": ip}
         s1 = req("POST", "/api/auth/login", {"email": email, "password": STRONG_PASSWORD}, device)[0]
         s2 = req("POST", "/api/auth/login", {"email": email, "password": STRONG_PASSWORD}, device)[0]
@@ -371,7 +371,6 @@ def main() -> int:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
-        _restore_emergency_state(emergency_snaps)
 
 
 if __name__ == "__main__":

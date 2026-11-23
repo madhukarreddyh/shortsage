@@ -2,12 +2,12 @@
 
 Rules (user requirement):
 * An admin can turn maintenance ON/OFF from /handrika (GET/PATCH
-  /api/admin/maintenance, X-Admin-Token).
+  /api/admin/maintenance, signed-in admin session cookie).
 * While ON, every public API route answers 503 with a friendly
   message + Retry-After. /api/health, /api/version, the public status
   endpoint and ALL /api/admin/* routes keep working — an admin must
   always be able to reach the switch that turns maintenance off.
-  An admin request carrying a valid X-Admin-Token bypasses the 503
+  An admin request carrying a valid session cookie bypasses the 503
   even on public routes (``allow_admin_bypass``).
 * During ANY automated update / deploy the app goes into maintenance
   FIRST, then updates, then comes back: ``begin_update()`` /
@@ -29,7 +29,11 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-DATA_DIR = Path(os.environ.get("SHORTSAGE_MAINTENANCE_DATA_DIR", "")) or Path(__file__).resolve().parent.parent / "data"
+_DATA_DIR_ENV = os.environ.get("SHORTSAGE_MAINTENANCE_DATA_DIR")
+# None-aware form: never build a Path from a possibly-empty env
+# value with an `or` fallback — an empty-string Path is truthy, so
+# it would win over the fallback and resolve CWD-relative.
+DATA_DIR = Path(_DATA_DIR_ENV) if _DATA_DIR_ENV else Path(__file__).resolve().parent.parent / "data"
 MAINTENANCE_PATH = DATA_DIR / "maintenance.json"
 
 # Safety net: maintenance auto-disables after this long unless the
@@ -189,15 +193,30 @@ def end_update() -> MaintenanceSettings:
 # --- Request-time checks (used by the middleware) ---------------------------
 def is_admin_bypass(request_headers, client_ip: str) -> bool:
     """True when this request is allowed through maintenance: a valid
-    admin token (when bypass is on) or an explicitly allowed IP."""
+    admin session cookie (when bypass is on) or an explicitly allowed IP.
+    Cookie-only admin (D1): the shortsage-admin session cookie is
+    verified via admin_auth — no header token exists any more."""
     state = load_state()
     if client_ip and client_ip in (state.allowed_ips or []):
         return True
     if not state.allow_admin_bypass:
         return False
-    expected = os.getenv("ADMIN_TOKEN")
-    token = request_headers.get("x-admin-token") if hasattr(request_headers, "get") else None
-    return bool(expected and token and token == expected)
+    from . import admin_auth as admin_auth_mod
+
+    cookie = ""
+    try:
+        cookie = str(request_headers.get("cookie") or "")
+    except Exception:
+        cookie = ""
+    token = None
+    for part in cookie.split(";"):
+        part = part.strip()
+        if part.startswith("shortsage-admin="):
+            token = part[len("shortsage-admin="):].strip()
+            break
+    if not token:
+        return False
+    return admin_auth_mod.verify_admin_session(token) is not None
 
 
 def is_active() -> bool:

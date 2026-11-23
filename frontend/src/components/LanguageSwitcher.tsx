@@ -16,7 +16,7 @@ export default function LanguageSwitcher({ onChange }: { onChange?: (l: Lang) =>
   }
   return (
     <select aria-label="Language" value={lang} onChange={(e) => pick(e.target.value as Lang)}
-      className="rounded-full border border-[#33334a] bg-[#14141f] px-3 py-2 text-sm text-white">
+      className="rounded-lg border border-[var(--ss-line-strong)] bg-[var(--ss-surface)] px-3 py-2 text-sm text-[var(--ss-text)]">
       {LANGS.map((l) => (<option key={l.code} value={l.code}>{l.label}</option>))}
     </select>
   );

@@ -209,11 +209,61 @@ def get_job(job_id: str) -> dict | None:
 
 def list_jobs(status: str | None = None, limit: int = 50) -> list[dict]:
     """All jobs, newest first — what GET /api/jobs returns. Optional
-    status filter (queued / done / failed / cancelled / paused)."""
+    status filter (queued / done / failed / cancelled)."""
     jobs = sorted(JOBS.values(), key=lambda j: j.get("started_at") or 0, reverse=True)
     if status:
         jobs = [j for j in jobs if j.get("status") == status]
     return [_public(j) for j in jobs[: max(1, min(limit, 200))]]
+
+
+def active_job_for(project_id: str | None, kind: str | None = None) -> dict | None:
+    """The newest non-terminal job for a project (optionally of one
+    kind), as the public snapshot — or None when there is none. A job
+    is active while its status is not done/failed/cancelled: the
+    worker never moves the status while it runs, so a job sitting at
+    status "queued" with an advancing stage IS running. Used by the
+    analyze endpoint so a second analyze for a project that is
+    already being analysed reuses the running job instead of starting
+    a second transcription on the same video.
+
+    RESTART RULE — a job only counts as active when it is in the
+    LIVE in-memory queue (pending or running in a worker). Jobs are
+    reloaded from jobs.json on restart but the queue itself is
+    in-memory and starts empty, so a job interrupted by a restart
+    is never picked up again; without this check it would sit
+    non-terminal forever and block every re-analysis of its project
+    (the dedupe guard would keep returning it as "reused"). Such a
+    stale job is ignored here — a fresh analyze starts a new job —
+    and the stale record stays visible in the job list as queued,
+    which is honest: it never ran. This is deliberately read-only:
+    nothing here rewrites the stored job, so a genuinely running job
+    can never be failed by mistake. The check+create in
+    trigger_analysis runs under one lock, so no second trigger can
+    slip in between create_job() and enqueue()."""
+    if not project_id:
+        return None
+    # Lazy import: queue.py never imports progress, but keep the
+    # dependency one-way anyway (progress is imported first at boot).
+    from . import queue as queue_mod
+
+    try:
+        live = queue_mod.queue_status()
+        live_ids = set(live.get("pending_job_ids") or []) | set(live.get("active_job_ids") or [])
+    except Exception:  # noqa: BLE001 — queue state must never break the lookup
+        live_ids = None  # fall back to the status-only check below
+    best = None
+    for job in JOBS.values():
+        if job.get("project_id") != project_id:
+            continue
+        if kind is not None and job.get("kind") != kind:
+            continue
+        if job.get("status") in TERMINAL:
+            continue
+        if live_ids is not None and job.get("id") not in live_ids:
+            continue  # stale: interrupted by a restart, never re-enqueued
+        if best is None or (job.get("started_at") or 0) > (best.get("started_at") or 0):
+            best = job
+    return _public(best) if best is not None else None
 
 
 def update_job_media(job_id: str, duration_sec: float | None, size_mb: float | None) -> None:
@@ -253,8 +303,6 @@ def report_progress(
         return None
     if job["status"] in TERMINAL:
         return _public(job)
-    if job["status"] == "paused":
-        return _public(job)  # frozen by emergency lockdown — nothing moves while paused
     if error:
         job["status"] = "failed"
         # Keep job["stage"] as the last real stage — the checklist shows
@@ -262,6 +310,14 @@ def report_progress(
         job["error"] = error
         job["message"] = f"Failed: {error}"
         _touch(job)
+        # Usage limits (2026-11-23): a failed job releases its held
+        # minutes — a failure never charges. Never breaks the report.
+        try:
+            from . import usage_limits as _usage_mod
+
+            _usage_mod.settle_job(job_id, success=False)
+        except Exception:  # noqa: BLE001
+            pass
         # "Task failed" bell for the job owner (never breaks the report).
         try:
             from . import notifications as _notifications_mod
@@ -312,8 +368,6 @@ def advance(job_id: str) -> dict | None:
         raise ValueError("Only demo jobs can be advanced — real jobs move only when the worker reports progress.")
     if job["status"] in TERMINAL:
         return _public(job)
-    if job["status"] == "paused":
-        return _public(job)  # frozen by emergency lockdown — nothing moves while paused
     idx = _STAGE_INDEX[job["stage"]]
     if idx + 1 >= len(STAGES):
         job["status"] = "done"
@@ -346,6 +400,21 @@ def mark_done(job_id: str, message: str | None = None) -> dict | None:
     job["percent"] = 100.0
     job["message"] = message or TERMINAL_LABELS["done"]
     _touch(job)
+    # Usage limits (2026-11-23): a finished analyze job converts its
+    # held minutes into a charge of the ACTUAL video minutes. Jobs
+    # with no usage reservation (upload/render/trim) are a no-op.
+    try:
+        from . import usage_limits as _usage_mod
+
+        if (job.get("kind") or "") == "analyze":
+            actual = None
+            try:
+                actual = round(float(job.get("duration_sec") or 0) / 60, 2)
+            except (TypeError, ValueError):
+                actual = None
+            _usage_mod.settle_job(job_id, success=True, actual_minutes=actual)
+    except Exception:  # noqa: BLE001
+        pass
     # "Task complete" bell for the job owner (never breaks the worker).
     # This is the single choke point: every worker (upload, analysis,
     # render, trim, combine) finishes through mark_done.
@@ -367,48 +436,15 @@ def cancel_job(job_id: str) -> dict | None:
         # Keep the last real stage + percent — the user sees where it stopped.
         job["message"] = TERMINAL_LABELS["cancelled"]
         _touch(job)
+        # Usage limits (2026-11-23): a cancelled job releases its
+        # held minutes — a cancellation never charges.
+        try:
+            from . import usage_limits as _usage_mod
+
+            _usage_mod.settle_job(job_id, success=False)
+        except Exception:  # noqa: BLE001
+            pass
     return _public(job)
-
-
-# --- Emergency lockdown: pause / resume (nothing is ever lost) --------------
-PAUSED_MESSAGE = "Paused — emergency lockdown. Nothing is lost; it will resume where it stopped."
-
-
-def pause_all_jobs() -> int:
-    """Freeze every in-flight job where it is: same stage, same percent.
-    The pre-pause status is stored so unlock restores it exactly.
-    Returns how many jobs were paused."""
-    count = 0
-    for job in JOBS.values():
-        if job["status"] in TERMINAL or job["status"] == "paused":
-            continue
-        job["pre_pause_status"] = job["status"]
-        job["status"] = "paused"
-        job["message"] = PAUSED_MESSAGE
-        count += 1
-    if count:
-        _save()
-    return count
-
-
-def resume_all_jobs() -> int:
-    """Resume every paused job exactly where it stopped — same stage,
-    same percent, same pre-pause status. Returns how many resumed."""
-    count = 0
-    for job in JOBS.values():
-        if job["status"] != "paused":
-            continue
-        job["status"] = job.get("pre_pause_status") or "queued"
-        job.pop("pre_pause_status", None)
-        job["message"] = _render_message(job)
-        count += 1
-    if count:
-        _save()
-    return count
-
-
-def paused_job_count() -> int:
-    return sum(1 for job in JOBS.values() if job["status"] == "paused")
 
 
 async def progress_stream(job_id: str):

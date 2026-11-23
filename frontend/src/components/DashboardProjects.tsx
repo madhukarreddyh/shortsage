@@ -15,17 +15,22 @@ export default function DashboardProjects() {
   }, []);
 
   if (error) return <p className="mt-2 text-sm text-red-300">{error}</p>;
-  if (projects === null) return <p className="mt-2 text-gray-400">Loading projects…</p>;
+  if (projects === null) return <p className="mt-2 text-[var(--ss-muted)]">Loading projects…</p>;
   if (projects.length === 0) {
-    return <p className="mt-2 text-gray-400">No projects yet. Upload your first long video and ShortSage will transcribe it, find the best moments and render vertical Shorts.</p>;
+    return (
+      <div className="mt-2">
+        <p className="text-[var(--ss-muted)]">No projects yet. Upload your first long video and ShortSage will transcribe it, find the best moments and render vertical Shorts.</p>
+        <a href="#upload" className="btn-brand mt-3 inline-flex">Upload your first video</a>
+      </div>
+    );
   }
   return (
     <ul className="mt-3 space-y-2">
       {projects.map((p) => (
         <li key={p.id}>
-          <Link href={`/dashboard/projects/${p.id}`} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#2c2c44] px-3 py-2 text-sm hover:bg-[#23233a]">
+          <Link href={`/dashboard/projects/${p.id}`} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--ss-line)] px-3 py-2 text-sm hover:bg-[var(--ss-raised)]">
             <span className="font-medium">{p.name}</span>
-            <span className="text-gray-400">
+            <span className="text-[var(--ss-muted)]">
               {p.status}
               {p.duration_sec != null ? ` · ${Math.round(p.duration_sec)}s` : ''}
               {p.plan_slug ? ` · ${p.plan_slug}` : ''}

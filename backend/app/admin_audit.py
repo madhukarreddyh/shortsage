@@ -5,7 +5,7 @@ see below) so that who did what, and when, is always reconstructable:
 
 - ``backend/data/admin_audit.log`` — this module: every admin settings /
   config / content change that had no domain log of its own (plan edits,
-  flags, pages, maintenance, emergency settings, AI keys, beta features,
+  flags, pages, maintenance, AI keys, beta features,
   ...). JSON lines, same shape as the payments audit log:
   ``{"ts", "at", "event", "email", "detail"}``. The ``email`` is the
   admin session email when the admin signed in via /handrika/login, else
@@ -18,8 +18,6 @@ see below) so that who did what, and when, is always reconstructable:
   subscriptions.py (plan set / plan cancelled).
 - ``country_audit.log`` — country.py (admin country overrides).
 - ``device_audit.log`` — devices.py (admin unbinds).
-- ``security_events.json`` — emergency.py (lockdown engaged/released,
-  intrusion triggers) and anticheat events.
 
 ``GET /api/admin/audit`` reads all of them combined, newest first
 (see :func:`list_combined`); the /handrika/audit page lists them
@@ -43,9 +41,8 @@ PAYMENTS_AUDIT_PATH = DATA_DIR / "payments_audit.log"
 CREDITS_AUDIT_PATH = DATA_DIR / "credits_audit.log"
 COUNTRY_AUDIT_PATH = DATA_DIR / "country_audit.log"
 DEVICE_AUDIT_PATH = DATA_DIR / "device_audit.log"
-SECURITY_EVENTS_PATH = DATA_DIR / "security_events.json"
 
-SOURCES = ("admin", "payments", "credits", "country", "devices", "security")
+SOURCES = ("admin", "payments", "credits", "country", "devices")
 MAX_LIMIT = 200
 
 
@@ -93,24 +90,6 @@ def _read_jsonl(path: Path) -> list[dict]:
 
 def _normalise(source: str, row: dict) -> dict:
     """One audit row from any log, in the shape the admin page shows."""
-    if source == "security":
-        # security_events.json rows: {id, type, ip, detail, auto_locked, at (float seconds)}
-        at = row.get("at") or 0
-        try:
-            ts = int(at)
-        except (TypeError, ValueError):
-            ts = 0
-        return {
-            "ts": ts,
-            "at": _now_iso(ts) if ts else "",
-            "event": str(row.get("type") or ""),
-            "source": source,
-            "email": None,
-            "detail": str(row.get("detail") or ""),
-            "order_id": None,
-            "device_id": None,
-            "ip": str(row.get("ip") or ""),
-        }
     ts = row.get("ts")
     at = row.get("at")
     if ts is None and at is not None:
@@ -141,8 +120,12 @@ def list_audit(limit: int = 100) -> list[dict]:
 def list_combined(limit: int = 100, source: str | None = None) -> list[dict]:
     """Newest audit entries across ALL logs first, capped at 200.
     ``source`` filters to one log (admin/payments/credits/country/
-    devices/security); unknown source -> empty list, never an error."""
+    devices); unknown source -> empty list, never an error."""
     limit = max(1, min(int(limit), MAX_LIMIT))
+    if source is not None and source not in SOURCES:
+        # Unknown source (e.g. the deleted "security" source) returns
+        # an empty list — never silently every log at once.
+        return []
     wanted = (source,) if source in SOURCES else SOURCES
     entries: list[dict] = []
     if "admin" in wanted:
@@ -155,12 +138,5 @@ def list_combined(limit: int = 100, source: str | None = None) -> list[dict]:
         entries.extend(_normalise("country", r) for r in _read_jsonl(COUNTRY_AUDIT_PATH))
     if "devices" in wanted:
         entries.extend(_normalise("devices", r) for r in _read_jsonl(DEVICE_AUDIT_PATH))
-    if "security" in wanted:
-        try:
-            data = json.loads(SECURITY_EVENTS_PATH.read_text(encoding="utf-8"))
-            events = data.get("events", []) if isinstance(data, dict) else []
-        except (OSError, ValueError, AttributeError):
-            events = []
-        entries.extend(_normalise("security", e) for e in events if isinstance(e, dict))
     entries.sort(key=lambda e: e["ts"], reverse=True)
     return entries[:limit]

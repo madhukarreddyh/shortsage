@@ -5,10 +5,12 @@ blanked (the local-dev identity fallback). Usage:
   python tests/test_phase3.py
 Exits 0 only when every check passes. Prints a line per check.
 """
+import hashlib
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 
@@ -16,7 +18,48 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 PORT = 8135
 BASE = f"http://127.0.0.1:{PORT}"
-ADMIN = "test123"
+ADMIN_TOKEN = "test123"
+# Admin auth is cookie-only (D1): ADMIN gains the session cookie
+# from admin_login() once the server is up — never an X-Admin-Token
+# header (that path is gone).
+ADMIN = {}
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password. The server
+    writes it to SHORTSAGE_ADMIN_DATA_DIR on first start."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN.
+    Retries: the login bucket is shared via Redis, so a sibling suite
+    can 429 a first attempt — wait a little and try again."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    for _ in range(4):
+        r = urllib.request.Request(BASE + "/api/admin/login", data=data, method="POST",
+                                   headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(r, timeout=10) as resp:
+                cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+                if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                    ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                    return True
+        except urllib.error.HTTPError as e:
+            if e.code != 429:
+                return False
+        except Exception:
+            return False
+        time.sleep(15)
+    return False
+
 
 passed = 0
 failed = 0
@@ -135,10 +178,18 @@ def main():
 
     print("== unit: provider (configured via the connected credential) ==")
     check("provider-configured-connector", ai_mod.get_provider().configured() is True)
-    hl = ai_mod.get_provider().suggest_highlights(
-        [{"start": 0, "end": 5, "text": "hi"}, {"start": 5, "end": 10, "text": "welcome to the show"}], 10, 3)
-    check("provider-suggest-real", isinstance(hl, list) and len(hl) >= 1
-          and all(0 <= h["start"] < h["end"] <= 10 for h in hl), str(hl)[:200])
+    try:
+        hl = ai_mod.get_provider().suggest_highlights(
+            [{"start": 0, "end": 5, "text": "hi"}, {"start": 5, "end": 10, "text": "welcome to the show"}], 10, 3)
+    except ValueError as e:
+        # A Gemini rate-limit (429) is an external flake, not an app
+        # bug: record it as a failure and keep going, so one flaky
+        # external call cannot abort the whole suite (STT + API below).
+        check("provider-suggest-real", False, f"Gemini rate-limited: {e}")
+        hl = None
+    if hl is not None:
+        check("provider-suggest-real", isinstance(hl, list) and len(hl) >= 1
+              and all(0 <= h["start"] < h["end"] <= 10 for h in hl), str(hl)[:200])
 
     print("== unit: STT (English, tiny model) ==")
     wav = audio_mod.extract_audio("tests/media/test_en.mp4")
@@ -151,9 +202,36 @@ def main():
           len(r["segments"]) >= 2 and all(s["end"] > s["start"] for s in r["segments"]))
     check("stt-word-timestamps", any(s.get("words") for s in r["segments"]))
 
+    print("== unit: transcription timeout + dedupe guards ==")
+    # Timeout bounds: 4x realtime, 2-min floor, 30-min ceiling.
+    from app import analysis as analysis_mod
+    check("timeout-62s-248s", analysis_mod.transcribe_timeout_sec(62) == 248.0)
+    check("timeout-floor-120s", analysis_mod.transcribe_timeout_sec(0) == 120.0)
+    check("timeout-cap-1800s", analysis_mod.transcribe_timeout_sec(900) == 1800.0)
+    # A slow decode fails with a timeout ValueError instead of hanging.
+    wav2 = audio_mod.extract_audio("tests/media/test_en.mp4")
+    orig_decode = stt_mod._transcribe_with_model
+
+    def _slow(model, path):
+        time.sleep(2)
+        return {"language": "en", "language_probability": 1.0, "segments": [], "text": ""}
+
+    stt_mod._transcribe_with_model = _slow
+    try:
+        stt_mod.transcribe(wav2, timeout_sec=0.5)
+        check("stt-timeout-raises", False, "no error raised")
+    except ValueError as e:
+        check("stt-timeout-raises", "timed out" in str(e).lower() and "retry" in str(e).lower(), str(e))
+    finally:
+        stt_mod._transcribe_with_model = orig_decode
+        os.unlink(wav2)
+
     print("== api: fresh server on :8135 ==")
-    env = dict(os.environ, ADMIN_TOKEN=ADMIN, SUPABASE_URL="",
+    env = dict(os.environ, ADMIN_TOKEN=ADMIN_TOKEN, SUPABASE_URL="",
                SUPABASE_ANON_KEY="", SUPABASE_SERVICE_KEY="")
+    admin_tmpdir = tempfile.mkdtemp(prefix="test_phase3_admin_")
+    env["SHORTSAGE_ADMIN_DATA_DIR"] = admin_tmpdir
+    env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",
          "--port", str(PORT)],
@@ -168,8 +246,9 @@ def main():
             except Exception:
                 pass
             time.sleep(0.5)
+        check("admin-login-cookie", admin_login())
         # Admin AI settings: configured via the connected credential.
-        code, body = req("GET", "/api/admin/ai", headers={"X-Admin-Token": ADMIN})
+        code, body = req("GET", "/api/admin/ai", headers=ADMIN)
         check("api-ai-status", code == 200 and body.get("configured") is True, f"{code} {body}")
         code, _ = req("GET", "/api/admin/ai")
         check("api-ai-needs-token", code == 401, str(code))
@@ -191,6 +270,12 @@ def main():
         check("api-analyze-202", code == 202 and an.get("job", {}).get("kind") == "analyze",
               f"{code} {an}")
         job_id = an["job"]["id"]
+        # A second analyze while the first is still running reuses the
+        # running job instead of starting a second transcription.
+        code, an_dup = req("POST", f"/api/projects/{project_id}/analyze",
+                           body={}, headers={"X-User-Email": "phase3@test.com"})
+        check("api-analyze-dedupe-reuses", code == 202 and an_dup.get("job", {}).get("id") == job_id
+              and an_dup.get("reused") is True, f"{code} {an_dup}")
         st = wait_job(job_id, want_status="done", timeout=240)
         check("api-analysis-job-done", st.get("status") == "done", json.dumps(st)[:300])
         # Read the analysis: transcript + honest no-AI status.

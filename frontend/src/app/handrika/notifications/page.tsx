@@ -3,7 +3,7 @@ import AdminShell from '@/components/AdminShell';
 import { useEffect, useState } from 'react';
 import {
   adminFetchNotifications, adminMarkNotificationRead, adminMarkAllNotificationsRead,
-  adminBroadcast, getAdminSession, type NotificationItem, type BroadcastResult,
+  adminBroadcast, type NotificationItem, type BroadcastResult,
 } from '@/lib/api';
 
 /** Admin notifications: the admin inbox (refunds, payments, task
@@ -42,9 +42,7 @@ export default function AdminNotificationsPage() {
 
   async function load() {
     try {
-      const session = getAdminSession();
-      if (!session) throw new Error('Sign in as admin first — go to /handrika/login.');
-      setItems(await adminFetchNotifications(session.token));
+      setItems(await adminFetchNotifications());
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not load admin notifications.');
     }
@@ -54,9 +52,7 @@ export default function AdminNotificationsPage() {
 
   async function handleRead(item: NotificationItem) {
     try {
-      const session = getAdminSession();
-      if (!session) throw new Error('Sign in as admin first.');
-      await adminMarkNotificationRead(session.token, item.id);
+      await adminMarkNotificationRead(item.id);
       setItems((prev) => prev?.map((n) => (n.id === item.id ? { ...n, read: true } : n)) ?? null);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not mark as read.');
@@ -66,9 +62,7 @@ export default function AdminNotificationsPage() {
   async function handleReadAll() {
     setError(''); setMessage('');
     try {
-      const session = getAdminSession();
-      if (!session) throw new Error('Sign in as admin first.');
-      const n = await adminMarkAllNotificationsRead(session.token);
+      const n = await adminMarkAllNotificationsRead();
       setItems((prev) => prev?.map((x) => ({ ...x, read: true })) ?? null);
       setMessage(n > 0 ? `${n} admin notification${n === 1 ? '' : 's'} marked as read.` : 'Nothing unread.');
     } catch (e) {
@@ -89,9 +83,7 @@ export default function AdminNotificationsPage() {
     }
     setBusy(true);
     try {
-      const session = getAdminSession();
-      if (!session) throw new Error('Sign in as admin first.');
-      const result = await adminBroadcast(session.token, {
+      const result = await adminBroadcast({
         audience: target, type, title: title.trim(), body: body.trim(),
         link: link.trim() || null,
       });
@@ -113,8 +105,8 @@ export default function AdminNotificationsPage() {
       {message && <p className="mb-4 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 text-sm text-emerald-300">{message}</p>}
 
       <section className="card">
-        <h2 className="text-lg font-semibold text-[#F8FAFC]">Send an announcement</h2>
-        <p className="mt-1 text-sm text-[#94A3B8]">
+        <h2 className="section-title text-[var(--ss-text)]">Send an announcement</h2>
+        <p className="mt-1 text-sm text-[var(--ss-muted)]">
           This is how a new release or a new Terms version is announced — the broadcast fans out to one notification per user.
           Email is sent only when SMTP is configured; without it, the in-app notification still delivers and the result says so honestly.
         </p>
@@ -162,7 +154,7 @@ export default function AdminNotificationsPage() {
           {busy ? 'Sending…' : 'Send broadcast'}
         </button>
         {lastResult && (
-          <p className="mt-3 text-sm text-[#94A3B8]">
+          <p className="mt-3 text-sm text-[var(--ss-muted)]">
             Delivered to {lastResult.recipients} user{lastResult.recipients === 1 ? '' : 's'} ·
             emails sent {lastResult.emails_sent} · skipped {lastResult.emails_skipped} (no SMTP) · failed {lastResult.emails_failed}
           </p>
@@ -171,29 +163,29 @@ export default function AdminNotificationsPage() {
 
       <section className="card mt-6">
         <div className="flex items-center justify-between">
-          <h2 className="text-lg font-semibold text-[#F8FAFC]">Admin inbox {unread > 0 && <span className="ml-1 rounded-full bg-[#7C3AED] px-2 py-0.5 text-xs font-semibold text-white">{unread} unread</span>}</h2>
+          <h2 className="section-title text-[var(--ss-text)]">Admin inbox {unread > 0 && <span className="ml-1 rounded-full bg-[var(--ss-ember)] px-2 py-0.5 text-xs font-semibold text-[#fff]">{unread} unread</span>}</h2>
           <button type="button" onClick={handleReadAll} className="btn-ghost text-sm">Mark all read</button>
         </div>
         {items === null ? (
-          <p className="mt-4 text-sm text-[#94A3B8]">Loading…</p>
+          <p className="mt-4 text-sm text-[var(--ss-muted)]">Loading…</p>
         ) : items.length === 0 ? (
-          <p className="mt-4 text-sm text-[#94A3B8]">No admin notifications yet. Refunds, failed payments and similar events will land here.</p>
+          <p className="mt-4 text-sm text-[var(--ss-muted)]">No admin notifications yet. Refunds, failed payments and similar events will land here.</p>
         ) : (
           <ul className="mt-4 space-y-3">
             {items.map((item) => (
-              <li key={item.id} className={`rounded-xl border p-4 ${item.read ? 'border-[#262B3D] bg-[#0F1117]' : 'border-[#7C3AED]/50 bg-[#7C3AED]/10'}`}>
+              <li key={item.id} className={`rounded-xl border p-4 ${item.read ? 'border-[var(--ss-line)] bg-[var(--ss-surface)]' : 'border-[var(--ss-ember)] bg-[var(--ss-ember-soft)]'}`}>
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="rounded-full bg-white/10 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-[#E3E1E9]">
+                      <span className="rounded-full bg-white/10 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-[var(--ss-text)]">
                         {TYPE_LABELS[item.type] ?? item.type}
                       </span>
-                      {!item.read && <span className="rounded-full bg-[#7C3AED] px-2 py-0.5 text-[11px] font-semibold text-white">New</span>}
-                      <span className="text-xs text-[#64748B]">{new Date(item.created_at).toLocaleString()}</span>
+                      {!item.read && <span className="rounded-full bg-[var(--ss-ember)] px-2 py-0.5 text-[11px] font-semibold text-[#fff]">New</span>}
+                      <span className="text-xs text-[var(--ss-faint)]">{new Date(item.created_at).toLocaleString()}</span>
                     </div>
-                    <p className="mt-2 font-semibold text-[#F8FAFC]">{item.title}</p>
-                    <p className="mt-1 text-sm text-[#94A3B8]">{item.body}</p>
-                    <p className="mt-2 text-xs text-[#64748B]">{emailStatusText(item.email_status)}</p>
+                    <p className="mt-2 font-semibold text-[var(--ss-text)]">{item.title}</p>
+                    <p className="mt-1 text-sm text-[var(--ss-muted)]">{item.body}</p>
+                    <p className="mt-2 text-xs text-[var(--ss-faint)]">{emailStatusText(item.email_status)}</p>
                   </div>
                   {!item.read && (
                     <button type="button" onClick={() => handleRead(item)} className="btn-ghost shrink-0 text-xs">Mark read</button>

@@ -3,7 +3,7 @@ import AdminShell from '@/components/AdminShell';
 import { useEffect, useState } from 'react';
 import {
   adminFetchLiveWatch, adminStopLiveWatch, adminUpdateLiveWatchSettings,
-  getAdminSession, type LiveWatchSession, type LiveWatchSettings,
+  type LiveWatchSession, type LiveWatchSettings,
 } from '@/lib/api';
 
 /** Admin — Live Watch (Phase 8A). Active sessions with per-session
@@ -23,15 +23,9 @@ export default function AdminLiveWatchPage() {
   const [confirmStop, setConfirmStop] = useState<string | null>(null);
   const [settingsDraft, setSettingsDraft] = useState<Partial<LiveWatchSettings>>({});
 
-  function token(): string {
-    const session = getAdminSession();
-    if (!session) throw new Error('Sign in as admin first — go to /handrika/login.');
-    return session.token;
-  }
-
   async function load() {
     try {
-      const d = await adminFetchLiveWatch(token());
+      const d = await adminFetchLiveWatch();
       setData(d);
       setSettingsDraft(d.settings);
     } catch (e) {
@@ -44,7 +38,7 @@ export default function AdminLiveWatchPage() {
   async function handleKill(id: string) {
     setError(''); setMessage(''); setBusy(true);
     try {
-      await adminStopLiveWatch(token(), id);
+      await adminStopLiveWatch(id);
       setConfirmStop(null);
       setMessage('Watch stopped and credits settled.');
       await load();
@@ -58,7 +52,7 @@ export default function AdminLiveWatchPage() {
   async function handleSaveSettings() {
     setError(''); setMessage(''); setBusy(true);
     try {
-      const saved = await adminUpdateLiveWatchSettings(token(), settingsDraft);
+      const saved = await adminUpdateLiveWatchSettings(settingsDraft);
       setSettingsDraft(saved);
       setMessage('Settings saved.');
       await load();
@@ -75,7 +69,7 @@ export default function AdminLiveWatchPage() {
       <input
         type="number" min={min} value={settingsDraft[key] ?? ''}
         onChange={(e) => setSettingsDraft((d) => ({ ...d, [key]: Number(e.target.value) }))}
-        className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm"
+        className="mt-1 w-full rounded-lg border border-[var(--ss-line)] bg-[var(--ss-surface)] px-3 py-2 text-sm"
       />
     </label>
   );
@@ -83,14 +77,14 @@ export default function AdminLiveWatchPage() {
   return (
     <AdminShell active="live-watch" title="Live Watch" description="Live (8B): chat polling, spike detection, rolling-buffer cutting. Cuts land as draft Shorts; the buffer is deleted when a watch ends.">
       <main className="mx-auto max-w-4xl px-4 py-8">
-        <p className="mt-1 text-sm text-zinc-400">
+        <p className="mt-1 text-sm text-[var(--ss-muted)]">
           {data && !data.feature_id && 'The beta feature live_watch does not exist yet — create it on the beta-features page (OFF by default).'}
           {data && data.feature_id && 'Beta feature live_watch exists.'}
         </p>
         {error && <p className="mt-4 rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-2 text-sm text-red-300">{error}</p>}
         {message && <p className="mt-4 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 text-sm text-emerald-300">{message}</p>}
         {data === null ? (
-          <p className="mt-6 text-sm text-zinc-400">Loading…</p>
+          <p className="mt-6 text-sm text-[var(--ss-muted)]">Loading…</p>
         ) : (
           <>
             <div className="card mt-6">
@@ -98,24 +92,24 @@ export default function AdminLiveWatchPage() {
               <p className="mt-1 text-sm">
                 {data.quota.total_units} / {data.settings.quota_daily_limit} units used — polling stops at {data.quota_stop_at} (90%).
               </p>
-              <p className="text-sm text-zinc-400">
+              <p className="text-sm text-[var(--ss-muted)]">
                 {Object.entries(data.quota.by_method).map(([m, u]) => `${m}: ${u}`).join(' • ') || 'No calls yet today.'}
                 {' '}Active watches: {data.active_count}.
               </p>
-              <p className="mt-1 text-xs text-zinc-500">This ledger is a local estimate — Google Cloud Console is the truth.</p>
+              <p className="mt-1 text-xs text-[var(--ss-faint)]">This ledger is a local estimate — Google Cloud Console is the truth.</p>
             </div>
             <div className="card mt-6">
               <h2 className="font-semibold">Sessions</h2>
               {data.sessions.length === 0 ? (
-                <p className="mt-2 text-sm text-zinc-400">No Live Watch sessions yet.</p>
+                <p className="mt-2 text-sm text-[var(--ss-muted)]">No Live Watch sessions yet.</p>
               ) : (
                 <ul className="mt-2 space-y-3">
                   {data.sessions.map((s) => (
-                    <li key={s.id} className="rounded-lg border border-zinc-700 px-3 py-2 text-sm">
+                    <li key={s.id} className="rounded-lg border border-[var(--ss-line)] px-3 py-2 text-sm">
                       <div className="flex items-center justify-between gap-3">
                         <div>
-                          <p className="font-semibold">{s.channel_title || s.video_id} <span className="text-zinc-400">({s.user_email})</span></p>
-                          <p className="text-xs text-zinc-400">
+                          <p className="font-semibold">{s.channel_title || s.video_id} <span className="text-[var(--ss-muted)]">({s.user_email})</span></p>
+                          <p className="text-xs text-[var(--ss-muted)]">
                             {s.status} • {s.mode} • quota {s.quota_used} units • {s.minutes_watched} min watched • {s.moments.length} moment(s)
                           </p>
                         </div>

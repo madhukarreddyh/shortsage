@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { Bell } from 'lucide-react';
-import { adminFetchNotifications, getAdminSession } from '@/lib/api';
+import { adminFetchNotifications } from '@/lib/api';
 import type { NotificationItem } from '@/lib/api';
 
 /** The admin bell: unread-count badge for the admin inbox +
@@ -19,10 +19,8 @@ export default function AdminNotificationBell() {
   const boxRef = useRef<HTMLDivElement>(null);
 
   async function refresh() {
-    const session = getAdminSession();
-    if (!session) return;
     try {
-      const all = await adminFetchNotifications(session.token);
+      const all = await adminFetchNotifications();
       setUnread(all.filter((n) => !n.read).length);
       setItems(all.slice(0, 8));
     } catch {
@@ -61,35 +59,35 @@ export default function AdminNotificationBell() {
         type="button"
         onClick={openDropdown}
         aria-label={unread > 0 ? `Admin notifications, ${unread} unread` : 'Admin notifications'}
-        className="relative rounded-lg p-2 text-[#94A3B8] transition hover:bg-[#181B26] hover:text-white"
+        className="relative rounded-lg p-2 text-[var(--ss-muted)] transition hover:bg-[var(--ss-raised)] hover:text-[var(--ss-text)]"
       >
         <Bell size={18} />
         {unread > 0 && (
-          <span className="absolute -right-0.5 -top-0.5 flex h-5 min-w-5 items-center justify-center rounded-full bg-[#7C3AED] px-1 text-[11px] font-semibold text-white">
+          <span className="absolute -right-0.5 -top-0.5 flex h-5 min-w-5 items-center justify-center rounded-full bg-[var(--ss-ember)] px-1 text-[11px] font-semibold text-[#fff]">
             {unread > 99 ? '99+' : unread}
           </span>
         )}
       </button>
       {open && (
-        <div className="absolute right-0 z-50 mt-2 w-80 overflow-hidden rounded-xl border border-[#262B3D] bg-[#0F1117] shadow-2xl">
-          <div className="flex items-center justify-between border-b border-[#262B3D] px-4 py-2.5">
-            <span className="text-sm font-semibold text-[#F8FAFC]">Admin notifications</span>
+        <div className="absolute right-0 z-50 mt-2 w-80 overflow-hidden rounded-xl border border-[var(--ss-line)] bg-[var(--ss-surface)] shadow-2xl">
+          <div className="flex items-center justify-between border-b border-[var(--ss-line)] px-4 py-2.5">
+            <span className="text-sm font-semibold text-[var(--ss-text)]">Admin notifications</span>
           </div>
           {loading ? (
-            <p className="px-4 py-6 text-sm text-[#94A3B8]">Loading…</p>
+            <p className="px-4 py-6 text-sm text-[var(--ss-muted)]">Loading…</p>
           ) : items.length === 0 ? (
-            <p className="px-4 py-6 text-sm text-[#94A3B8]">No admin notifications yet.</p>
+            <p className="px-4 py-6 text-sm text-[var(--ss-muted)]">No admin notifications yet.</p>
           ) : (
             <ul className="max-h-80 overflow-y-auto">
               {items.map((item) => (
-                <li key={item.id} className="border-b border-[#262B3D] last:border-0">
+                <li key={item.id} className="border-b border-[var(--ss-line)] last:border-0">
                   <Link
                     href="/handrika/notifications"
                     onClick={() => setOpen(false)}
-                    className={`block px-4 py-3 hover:bg-[#181B26] ${item.read ? '' : 'bg-[#7C3AED]/10'}`}
+                    className={`block px-4 py-3 hover:bg-[var(--ss-raised)] ${item.read ? '' : 'bg-[var(--ss-ember-soft)]'}`}
                   >
-                    <p className="text-sm font-medium text-[#F8FAFC]">{item.title}</p>
-                    <p className="mt-0.5 line-clamp-2 text-xs text-[#94A3B8]">{item.body}</p>
+                    <p className="text-sm font-medium text-[var(--ss-text)]">{item.title}</p>
+                    <p className="mt-0.5 line-clamp-2 text-xs text-[var(--ss-muted)]">{item.body}</p>
                   </Link>
                 </li>
               ))}
@@ -98,7 +96,7 @@ export default function AdminNotificationBell() {
           <Link
             href="/handrika/notifications"
             onClick={() => setOpen(false)}
-            className="block border-t border-[#262B3D] px-4 py-2.5 text-center text-sm text-[#A78BFA] hover:text-[#C4B5FD]"
+            className="block border-t border-[var(--ss-line)] px-4 py-2.5 text-center text-sm text-[var(--ss-ember)] hover:text-[var(--ss-ember)]"
           >
             Open admin inbox
           </Link>

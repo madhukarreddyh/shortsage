@@ -5,7 +5,7 @@ import { ShieldAlert } from 'lucide-react';
 import {
   fetchAnticheat, fetchAnticheatEvents, fetchAnticheatSettings, adminUnblockIdentity,
   adminUpdateAnticheatSettings,
-  getAdminSession, type AnticheatSummary, type AnticheatEvent,
+  type AnticheatSummary, type AnticheatEvent,
 } from '@/lib/api';
 
 const RULE_LABELS: Record<string, string> = {
@@ -43,12 +43,10 @@ export default function AdminAnticheat() {
   const load = useCallback(async () => {
     setError('');
     try {
-      const session = getAdminSession();
-      if (!session) throw new Error('Sign in as admin first — go to /handrika/login.');
       const [s, ev, settings] = await Promise.all([
-        fetchAnticheat(session.token),
-        fetchAnticheatEvents(session.token, 50),
-        fetchAnticheatSettings(session.token),
+        fetchAnticheat(),
+        fetchAnticheatEvents(50),
+        fetchAnticheatSettings(),
       ]);
       setSummary(s);
       setEvents(ev);
@@ -67,9 +65,7 @@ export default function AdminAnticheat() {
   async function unblock(identity: string) {
     setBusy(true); setError(''); setMessage('');
     try {
-      const session = getAdminSession();
-      if (!session) throw new Error('Sign in as admin first — go to /handrika/login.');
-      const detail = await adminUnblockIdentity(session.token, identity);
+      const detail = await adminUnblockIdentity(identity);
       setMessage(detail);
       await load();
     } catch (e) {
@@ -81,9 +77,7 @@ export default function AdminAnticheat() {
   async function saveThreshold() {
     setBusy(true); setError(''); setMessage('');
     try {
-      const session = getAdminSession();
-      if (!session) throw new Error('Sign in as admin first — go to /handrika/login.');
-      const saved = await adminUpdateAnticheatSettings(session.token, threshold);
+      const saved = await adminUpdateAnticheatSettings(threshold);
       setThreshold(saved.auto_ban_after_blocks);
       setMessage(`Auto-ban threshold saved: an account auto-bans after ${saved.auto_ban_after_blocks} temporary block${saved.auto_ban_after_blocks === 1 ? '' : 's'}.`);
       await load();
@@ -97,11 +91,11 @@ export default function AdminAnticheat() {
 
   return (
     <AdminShell active="anticheat" title="Anti-cheat">
-      <div className="mt-2 flex gap-3 rounded-xl border border-[#F59E0B]/30 bg-[#F59E0B]/5 p-4">
-        <ShieldAlert size={20} className="mt-0.5 shrink-0 text-[#F59E0B]" />
-        <p className="text-sm leading-relaxed text-gray-300">
+      <div className="mt-2 flex gap-3 rounded-xl border border-[var(--ss-warn)] bg-[var(--ss-warn)]/5 p-4">
+        <ShieldAlert size={20} className="mt-0.5 shrink-0 text-[var(--ss-warn)]" />
+        <p className="text-sm leading-relaxed text-[var(--ss-text)]">
           Abuse signals, flagged identities and temporary blocks. Scores are heuristics for a human to review —
-          <strong className="text-white"> not verdicts</strong>. A score of 50+ flags an identity for review; 100+ auto-blocks it for
+          <strong className="text-[var(--ss-text)]"> not verdicts</strong>. A score of 50+ flags an identity for review; 100+ auto-blocks it for
           1 hour only. IP signals can only flag, never block. After {summary?.auto_ban_after_blocks ?? threshold} temporary blocks an
           email account auto-bans (reason: repeated violations) — unban it from the Users page. Permanent action other than that
           auto-ban is always your decision, never automatic.
@@ -109,8 +103,8 @@ export default function AdminAnticheat() {
       </div>
 
       <section className="card mt-6 p-5">
-        <h2 className="text-lg font-semibold">Auto-ban threshold</h2>
-        <p className="mt-1 text-sm text-gray-400">
+        <h2 className="section-title">Auto-ban threshold</h2>
+        <p className="mt-1 text-sm text-[var(--ss-muted)]">
           How many temporary blocks an email account gets before it auto-bans. The first blocks still last 1 hour each — nothing
           changes until the threshold is reached. Saved on the server, effective immediately for the next block.
         </p>
@@ -145,26 +139,26 @@ export default function AdminAnticheat() {
           { label: 'Total events', value: totals.events_total },
         ].map((c) => (
           <div key={c.label} className="card p-5">
-            <p className="text-2xl font-semibold tabular-nums text-white">{c.value}</p>
-            <p className="mt-1 text-xs font-medium uppercase tracking-wide text-[#94A3B8]">{c.label}</p>
+            <p className="stat-num tabular-nums">{c.value}</p>
+            <p className="mt-1 text-xs font-medium uppercase tracking-wide text-[var(--ss-muted)]">{c.label}</p>
           </div>
         ))}
       </div>
 
       <section className="card mt-6 p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-lg font-semibold">Active blocks ({summary?.active_blocks.length ?? 0})</h2>
+          <h2 className="section-title">Active blocks ({summary?.active_blocks.length ?? 0})</h2>
           <button className="btn-ghost" onClick={load} disabled={busy}>Refresh</button>
         </div>
         {!loaded ? (
-          <p className="mt-4 text-sm text-gray-400">Loading…</p>
+          <p className="mt-4 text-sm text-[var(--ss-muted)]">Loading…</p>
         ) : (summary?.active_blocks.length ?? 0) === 0 ? (
-          <p className="mt-4 text-sm text-gray-400">No one is blocked right now.</p>
+          <p className="mt-4 text-sm text-[var(--ss-muted)]">No one is blocked right now.</p>
         ) : (
           <div className="mt-4 overflow-x-auto">
             <table className="w-full min-w-[560px] text-left text-sm">
               <thead>
-                <tr className="border-b border-white/10 text-gray-400">
+                <tr className="border-b border-white/10 text-[var(--ss-muted)]">
                   <th className="py-2 pr-3 font-medium">Identity</th>
                   <th className="py-2 pr-3 font-medium">Score</th>
                   <th className="py-2 pr-3 font-medium">Blocked until</th>
@@ -176,7 +170,7 @@ export default function AdminAnticheat() {
                   <tr key={b.identity} className="border-b border-white/5">
                     <td className="py-3 pr-3 font-mono text-xs">{b.identity}</td>
                     <td className="py-3 pr-3">{b.score}</td>
-                    <td className="py-3 pr-3 text-gray-400">{b.blocked_until_iso}</td>
+                    <td className="py-3 pr-3 text-[var(--ss-muted)]">{b.blocked_until_iso}</td>
                     <td className="py-3">
                       <button className="btn-primary px-3 py-1 text-xs" onClick={() => unblock(b.identity)} disabled={busy}>
                         Unblock
@@ -191,16 +185,16 @@ export default function AdminAnticheat() {
       </section>
 
       <section className="card mt-6 p-5">
-        <h2 className="text-lg font-semibold">Flagged for review ({summary?.flagged.length ?? 0})</h2>
+        <h2 className="section-title">Flagged for review ({summary?.flagged.length ?? 0})</h2>
         {!loaded ? (
-          <p className="mt-4 text-sm text-gray-400">Loading…</p>
+          <p className="mt-4 text-sm text-[var(--ss-muted)]">Loading…</p>
         ) : (summary?.flagged.length ?? 0) === 0 ? (
-          <p className="mt-4 text-sm text-gray-400">Nothing flagged. A flag means &ldquo;look at this&rdquo; — it is not proof of abuse.</p>
+          <p className="mt-4 text-sm text-[var(--ss-muted)]">Nothing flagged. A flag means &ldquo;look at this&rdquo; — it is not proof of abuse.</p>
         ) : (
           <div className="mt-4 overflow-x-auto">
             <table className="w-full min-w-[560px] text-left text-sm">
               <thead>
-                <tr className="border-b border-white/10 text-gray-400">
+                <tr className="border-b border-white/10 text-[var(--ss-muted)]">
                   <th className="py-2 pr-3 font-medium">Identity</th>
                   <th className="py-2 pr-3 font-medium">Score</th>
                   <th className="py-2 pr-3 font-medium">Signals</th>
@@ -212,7 +206,7 @@ export default function AdminAnticheat() {
                   <tr key={f.identity} className="border-b border-white/5">
                     <td className="py-3 pr-3 font-mono text-xs">{f.identity}</td>
                     <td className="py-3 pr-3">{f.score}</td>
-                    <td className="py-3 pr-3 text-gray-400">{f.flags.map(ruleLabel).join(', ')}</td>
+                    <td className="py-3 pr-3 text-[var(--ss-muted)]">{f.flags.map(ruleLabel).join(', ')}</td>
                     <td className="py-3">{f.blocked_until ? `Until ${fmtTime(f.blocked_until)}` : 'No'}</td>
                   </tr>
                 ))}
@@ -223,16 +217,16 @@ export default function AdminAnticheat() {
       </section>
 
       <section className="card mt-6 p-5">
-        <h2 className="text-lg font-semibold">Recent events ({events.length})</h2>
+        <h2 className="section-title">Recent events ({events.length})</h2>
         {!loaded ? (
-          <p className="mt-4 text-sm text-gray-400">Loading…</p>
+          <p className="mt-4 text-sm text-[var(--ss-muted)]">Loading…</p>
         ) : events.length === 0 ? (
-          <p className="mt-4 text-sm text-gray-400">No anti-cheat events recorded yet.</p>
+          <p className="mt-4 text-sm text-[var(--ss-muted)]">No anti-cheat events recorded yet.</p>
         ) : (
           <div className="mt-4 overflow-x-auto">
             <table className="w-full min-w-[560px] text-left text-sm">
               <thead>
-                <tr className="border-b border-white/10 text-gray-400">
+                <tr className="border-b border-white/10 text-[var(--ss-muted)]">
                   <th className="py-2 pr-3 font-medium">Time</th>
                   <th className="py-2 pr-3 font-medium">Signal</th>
                   <th className="py-2 pr-3 font-medium">Identity</th>
@@ -242,10 +236,10 @@ export default function AdminAnticheat() {
               <tbody>
                 {events.map((e, i) => (
                   <tr key={`${e.ts}-${i}`} className="border-b border-white/5 align-top">
-                    <td className="whitespace-nowrap py-3 pr-3 text-gray-400">{fmtTime(e.ts)}</td>
+                    <td className="whitespace-nowrap py-3 pr-3 text-[var(--ss-muted)]">{fmtTime(e.ts)}</td>
                     <td className="py-3 pr-3">{ruleLabel(e.rule)}</td>
                     <td className="py-3 pr-3 font-mono text-xs">{e.identity}</td>
-                    <td className="py-3 text-gray-400">{e.detail}</td>
+                    <td className="py-3 text-[var(--ss-muted)]">{e.detail}</td>
                   </tr>
                 ))}
               </tbody>

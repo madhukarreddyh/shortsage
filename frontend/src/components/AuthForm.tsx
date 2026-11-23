@@ -1,7 +1,7 @@
 'use client';
 import { useEffect, useState } from 'react';
 import { Turnstile } from '@marsidev/react-turnstile';
-import { applyReferral, authErrorMessage, authRequest, COUNTRY_OPTIONS, fetchAuthMethods, fetchGeoCountry, fetchTurnstileSiteKey, setUserCountry } from '@/lib/api';
+import { authErrorMessage, authRequest, COUNTRY_OPTIONS, fetchAuthMethods, fetchGeoCountry, fetchPublicReferralInfo, fetchTurnstileSiteKey, setUserCountry, type PublicReferralInfo } from '@/lib/api';
 import { savePendingCountry, saveSession, takePendingCountry } from '@/lib/auth';
 import PasswordStrengthMeter, { passwordIsStrong } from './PasswordStrengthMeter';
 
@@ -20,6 +20,7 @@ export default function AuthForm({ mode }: { mode: 'login' | 'register' }) {
   const [needsVerification, setNeedsVerification] = useState(false);
   const [resendMsg, setResendMsg] = useState('');
   const [refCode, setRefCode] = useState('');
+  const [refInfo, setRefInfo] = useState<PublicReferralInfo | null>(null);
   const [nextPath, setNextPath] = useState('/dashboard');
   // 4-digit recovery PIN (MPIN): shown at register while the PIN
   // system is enabled (admin toggle). Defaults to ON until the
@@ -45,7 +46,11 @@ export default function AuthForm({ mode }: { mode: 'login' | 'register' }) {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const code = params.get('ref') ?? '';
-    if (code.trim()) setRefCode(code.trim().toUpperCase());
+    if (code.trim()) {
+      setRefCode(code.trim().toUpperCase());
+      // Live reward numbers for the banner (never hardcoded).
+      fetchPublicReferralInfo().then(setRefInfo).catch(() => {});
+    }
     // After login, go back where the user was headed (?next=/dashboard/…).
     // Same-site paths only — anything else falls back to /dashboard.
     const next = params.get('next') ?? '';
@@ -100,22 +105,13 @@ export default function AuthForm({ mode }: { mode: 'login' | 'register' }) {
     try { await setUserCountry(picked); } catch { /* locked/already set — Settings shows the saved value */ }
   }
 
-  async function applyReferralCode(): Promise<string> {
-    if (!refCode) return '';
-    try {
-      return await applyReferral(refCode, email);
-    } catch (e) {
-      return `Referral code could not be applied: ${e instanceof Error ? e.message : 'invalid code'}.`;
-    }
-  }
-
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     const v = validate();
     if (v) { setError(v); setMessage(''); return; }
     setBusy(true); setError(''); setMessage(''); setBanned('');
     const path = mode === 'login' ? '/api/auth/login' : '/api/auth/register';
-    const body = mode === 'login' ? { email, password } : { name, email, password, agreed_to_terms: true, ...(pinEnabled ? { pin } : {}) };
+    const body = mode === 'login' ? { email, password } : { name, email, password, agreed_to_terms: true, ...(pinEnabled ? { pin } : {}), ...(refCode ? { referral_code: refCode } : {}) };
     if (turnstileToken) (body as Record<string, unknown>).turnstile_token = turnstileToken;
     let res;
     try {
@@ -149,8 +145,9 @@ export default function AuthForm({ mode }: { mode: 'login' | 'register' }) {
     const session = saveSession(res.data);
     if (session) {
       await applyPendingCountry();
-      const note = mode === 'register' ? await applyReferralCode() : '';
-      setMessage(note ? `${res.detail} ${note}` : res.detail);
+      // A referral note (applied, paid, or rejected) is already
+      // inside res.detail — the server applies the code at signup.
+      setMessage(res.detail);
       window.location.href = nextPath;
       return;
     }
@@ -160,8 +157,6 @@ export default function AuthForm({ mode }: { mode: 'login' | 'register' }) {
       // No session yet (email confirmation pending): remember the
       // country pick so the first login after verification saves it.
       savePendingCountry(country);
-      const note = await applyReferralCode();
-      if (note) setMessage(`${res.detail} ${note}`);
     }
   }
 
@@ -206,7 +201,9 @@ export default function AuthForm({ mode }: { mode: 'login' | 'register' }) {
       )}
       {mode === 'register' && refCode && (
         <p className="mb-4 rounded-lg border border-violet-500/40 bg-violet-500/10 p-3 text-sm text-violet-200">
-          Referred by code <strong>{refCode}</strong> — you will earn 15 credits + 15 minutes once you verify your email, and your referrer earns 30 + 30.
+          Referred by code <strong>{refCode}</strong> — {refInfo
+            ? <>you will earn {refInfo.referee_reward_credits} credits + {refInfo.referee_reward_minutes} minutes once your email is confirmed, and your referrer earns {refInfo.referrer_reward_credits} credits + {refInfo.referrer_reward_minutes} minutes.</>
+            : <>you and your referrer both earn bonus credits and minutes once your email is confirmed.</>}
         </p>
       )}
       <form onSubmit={submit} className="space-y-4" noValidate>

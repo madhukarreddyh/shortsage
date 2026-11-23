@@ -1,6 +1,13 @@
 import type { Metadata } from 'next';
+import { Inter, Space_Grotesk } from 'next/font/google';
 import './globals.css';
 import SiteChrome from '@/components/SiteChrome';
+
+// Identity v2 type pairing: Space Grotesk for display/headings,
+// Inter for body. Loaded via next/font (self-hosted at build time);
+// the CSS falls back to system-ui if a font is unavailable.
+const inter = Inter({ subsets: ['latin'], variable: '--font-inter', display: 'swap' });
+const spaceGrotesk = Space_Grotesk({ subsets: ['latin'], variable: '--font-display', display: 'swap', weight: ['500', '600', '700'] });
 
 export const metadata: Metadata = {
   metadataBase: new URL(process.env.NEXT_PUBLIC_APP_URL ?? 'https://shortsage.example.com'),
@@ -17,7 +24,17 @@ export const metadata: Metadata = {
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en">
+    <html lang="en" suppressHydrationWarning className={`${inter.variable} ${spaceGrotesk.variable}`}>
+      <head>
+        {/* Apply the saved theme before first paint so the page never
+            flashes dark when the user chose light (or vice versa).
+            Default is dark: no class means dark. */}
+        <script
+          dangerouslySetInnerHTML={{
+            __html: `(function(){try{var t=localStorage.getItem('shortsage-theme');if(t==='light'){document.documentElement.classList.add('light');}else{document.documentElement.classList.remove('light');}}catch(e){}})();`,
+          }}
+        />
+      </head>
       <body>
         <SiteChrome>{children}</SiteChrome>
       </body>

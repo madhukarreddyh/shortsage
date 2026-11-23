@@ -3,7 +3,7 @@ export const metadata = pageMeta({ title: 'Acceptable Use Policy | ShortSage', d
 export default function AcceptableUse() {
   return (<div className="mx-auto max-w-3xl px-4 py-14 prose prose-invert"><h1 className="text-3xl font-bold">Acceptable Use Policy</h1>
   <p className="mt-2 text-sm text-gray-400">Last updated: 22 November 2026</p>
-  <p className="mt-4 text-gray-300">ShortSage is for turning your own long videos into short clips. In plain words: <strong>use the service fairly, lawfully, and only with content you have the right to use.</strong> Breaking these rules can lead to suspension or termination of your account.</p>
+  <p className="mt-4 text-gray-300">ShortSage is for turning your own long videos into short clips. In plain words: <strong>use the service fairly, lawfully, and only with content you have the right to use.</strong> Breaking these rules can lead to suspension or termination of your account. We apply fair-use limits to protect the service for everyone. These limits may change.</p>
 
   <h2 className="mt-8 text-xl font-semibold">Lawful and honest use</h2>
   <ul className="list-disc pl-5 text-gray-300">

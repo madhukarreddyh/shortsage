@@ -38,7 +38,40 @@ WEBHOOK_PORT = 8163
 FAKE_RZP_PORT = 8164
 BASE = f"http://127.0.0.1:{PORT}"
 WEBHOOK_URL = f"http://127.0.0.1:{WEBHOOK_PORT}/hook"
-ADMIN = {"X-Admin-Token": "test123"}
+ADMIN_TOKEN = "test123"
+# Admin auth is cookie-only (D1): ADMIN gains the session cookie
+# from admin_login() once the server is up — never an X-Admin-Token
+# header (that path is gone).
+ADMIN = {}
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password. The server
+    writes it to SHORTSAGE_ADMIN_DATA_DIR on first start."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
 
 # Test secrets (fake only — never real keys).
 RZP_WEBHOOK_SECRET = "whsec_test_razorpay"
@@ -168,7 +201,7 @@ class FakeRazorpayHandler(BaseHTTPRequestHandler):
                 body = {}
             receipt = str(body.get("receipt") or "x")
             return self._json(200, {"id": f"rzp_{receipt}",
-                                    "amount": body.get("amount", 29900),
+                                    "amount": body.get("amount", 39900),
                                     "currency": body.get("currency", "INR"),
                                     "status": "created"})
         return self._json(404, {"error": "unknown fake endpoint"})
@@ -180,12 +213,14 @@ class FakeRazorpayHandler(BaseHTTPRequestHandler):
 def start_server(port, tmp):
     kill_stale_server(port)
     env = dict(os.environ)
-    env["ADMIN_TOKEN"] = "test123"
+    env["ADMIN_TOKEN"] = ADMIN_TOKEN
+    env["SHORTSAGE_ADMIN_DATA_DIR"] = str(tmp)
+    env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
     env["SUPABASE_URL"] = ""
     env["SUPABASE_ANON_KEY"] = ""
     env["SUPABASE_SERVICE_KEY"] = ""
     for name in ("CREDITS", "SUBSCRIPTIONS", "FLAGS", "VERSIONS", "PAYMENTS",
-                 "CONNECTIONS", "YOUTUBE", "TIKTOK", "EMERGENCY", "ALERTS"):
+                 "CONNECTIONS", "YOUTUBE", "TIKTOK", "ALERTS"):
         env[f"SHORTSAGE_{name}_DATA_DIR"] = str(tmp)
     env["SHORTSAGE_PLANS_FILE"] = str(tmp / "plans.json")
     env["PAYMENTS_RAZORPAY_BASE_URL"] = f"http://127.0.0.1:{FAKE_RZP_PORT}"
@@ -220,6 +255,7 @@ def main():
     proc = None
     try:
         proc = start_server(PORT, tmp)
+        check("admin-login-cookie", admin_login())
 
         # ---- phase A: unconfigured state is honest -----------------------
         print("== phase A: unconfigured ==")
@@ -321,51 +357,17 @@ def main():
                   and "card" not in blob.lower() and "aw-pay@shortsage.test" not in blob,
                   blob[:300])
 
-        # ---- phase E: lockdown fires an alert -----------------------------
-        print("== phase E: lockdown ==")
-        code, body = req("POST", "/api/admin/emergency/lockdown",
-                         {"reason": "alert test lockdown"}, headers=ADMIN)
-        check("aw-lockdown-200", code == 200 and body.get("lockdown") is True, f"{code} {body}")
-        lock_payload = wait_for_event("lockdown_engaged")
-        check("aw-lockdown-fired",
-              lock_payload is not None and lock_payload.get("app") == "ShortSage"
-              and "alert test lockdown" in str(lock_payload.get("summary", ""))
-              and lock_payload.get("triggered_by") == "admin",
-              f"{lock_payload}")
-        code, body = req("POST", "/api/admin/emergency/unlock", headers=ADMIN)
-        check("aw-unlock-200", code == 200 and body.get("lockdown") is False, f"{code} {body}")
-
         # ---- phase F: disabled switch + unconfigured => no fire ----------
         print("== phase F: disabled / unconfigured ==")
         code, body = req("PATCH", "/api/admin/alerts", {"enabled": False}, headers=ADMIN)
         check("aw-disable-200", code == 200 and body.get("enabled") is False, f"{code} {body}")
         code, body = req("POST", "/api/admin/alerts/test", headers=ADMIN)
         check("aw-test-disabled-409", code == 409, f"{code} {body}")
-        before = count_events("lockdown_engaged")
-        code, body = req("POST", "/api/admin/emergency/lockdown",
-                         {"reason": "alert test while disabled"}, headers=ADMIN)
-        check("aw-lockdown-while-disabled-200", code == 200 and body.get("lockdown") is True,
-              f"{code} {body}")
-        time.sleep(1.5)
-        check("aw-disabled-no-fire", count_events("lockdown_engaged") == before,
-              f"before={before} after={count_events('lockdown_engaged')}")
-        code, body = req("POST", "/api/admin/emergency/unlock", headers=ADMIN)
-        check("aw-unlock-2-200", code == 200 and body.get("lockdown") is False, f"{code} {body}")
         code, body = req("PATCH", "/api/admin/alerts", {"webhook_url": "", "enabled": True}, headers=ADMIN)
         check("aw-clear-url-200", code == 200 and body.get("configured") is False, f"{code} {body}")
         check("aw-secret-file-gone", not secret_file.exists())
         code, body = req("POST", "/api/admin/alerts/test", headers=ADMIN)
         check("aw-test-cleared-409", code == 409, f"{code} {body}")
-        before = count_events("lockdown_engaged")
-        code, body = req("POST", "/api/admin/emergency/lockdown",
-                         {"reason": "alert test while unconfigured"}, headers=ADMIN)
-        check("aw-lockdown-while-unconfigured-200", code == 200 and body.get("lockdown") is True,
-              f"{code} {body}")
-        time.sleep(1.5)
-        check("aw-unconfigured-no-fire", count_events("lockdown_engaged") == before,
-              f"before={before} after={count_events('lockdown_engaged')}")
-        code, body = req("POST", "/api/admin/emergency/unlock", headers=ADMIN)
-        check("aw-unlock-3-200", code == 200 and body.get("lockdown") is False, f"{code} {body}")
 
         # ---- phase G: unreachable URL never breaks the flow ---------------
         print("== phase G: unreachable receiver ==")
@@ -377,12 +379,6 @@ def main():
               code == 200 and body.get("delivered") is False and body.get("status") is None
               and isinstance(body.get("detail"), str) and body["detail"],
               f"{code} {body}")
-        code, body = req("POST", "/api/admin/emergency/lockdown",
-                         {"reason": "alert test unreachable"}, headers=ADMIN)
-        check("aw-lockdown-unreachable-still-200",
-              code == 200 and body.get("lockdown") is True, f"{code} {body}")
-        code, body = req("POST", "/api/admin/emergency/unlock", headers=ADMIN)
-        check("aw-unlock-4-200", code == 200 and body.get("lockdown") is False, f"{code} {body}")
     finally:
         if proc is not None:
             proc.terminate()

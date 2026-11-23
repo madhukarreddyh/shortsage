@@ -28,16 +28,21 @@ Flow (all real, nothing faked):
      continues in Phase 3 (transcription, highlights, rendering).
      The percent sits still until Phase 3 work actually happens.
 """
+import logging
 import os
 import tempfile
+import time
 import uuid
 
 from fastapi import UploadFile
 
+from . import job_timings as job_timings_mod
 from . import media as media_mod
 from . import progress as progress_mod
 from . import projects as projects_mod
 from . import queue as queue_mod
+
+logger = logging.getLogger("shortsage.uploads")
 from . import security as security_mod
 from . import storage as storage_mod
 from .plans import get_plan
@@ -68,9 +73,12 @@ async def accept_upload(
     # Stream to a temp file, enforcing the size cap as bytes arrive.
     # (validate_upload_file also checks the final size — this is the
     # early stop so a 5 GB upload does not have to finish first.)
-    max_bytes = plan.max_file_mb * 1024 * 1024
+    # The stream time is the job's `download_upload` stage — recorded
+    # on the job below, once the job exists.
+    max_bytes = plan.max_upload_mb * 1024 * 1024
     tmp_fd, tmp_path = tempfile.mkstemp(prefix="shortsage-upload-", suffix=".tmp")
     size_bytes = 0
+    _upload_t0 = time.monotonic()
     try:
         with os.fdopen(tmp_fd, "wb") as out:
             while True:
@@ -80,8 +88,8 @@ async def accept_upload(
                 size_bytes += len(chunk)
                 if size_bytes > max_bytes:
                     raise ValueError(
-                        f"File is too big: over {plan.max_file_mb} MB "
-                        f"(max {plan.max_file_mb} MB on the {plan.name} plan)."
+                        f"File is too big: over {plan.max_upload_mb} MB "
+                        f"(max {plan.max_upload_mb} MB on the {plan.name} plan)."
                     )
                 out.write(chunk)
     except BaseException:
@@ -90,9 +98,10 @@ async def accept_upload(
         except OSError:
             pass
         raise
+    _upload_seconds = time.monotonic() - _upload_t0
 
     try:
-        checked = security_mod.validate_upload_file(filename, content_type, size_bytes, plan.max_file_mb)
+        checked = security_mod.validate_upload_file(filename, content_type, size_bytes, plan.max_upload_mb)
     except ValueError:
         try:
             os.unlink(tmp_path)
@@ -169,6 +178,13 @@ async def accept_upload(
         demo=False,
     )
     projects_mod.attach_source(project_id, job_id=job["id"])
+    # Benchmark: the upload stream measured above is this job's
+    # `download_upload` stage (the bytes landing on disk).
+    job_timings_mod.record_stage(
+        job["id"], "download_upload", _upload_seconds,
+        meta={"size_mb": round(size_bytes / (1024 * 1024), 2)},
+        kind="upload", project_id=project_id, user_email=user_email,
+        video_name=project_name)
     queued = queue_mod.enqueue(job["id"])
     return {
         "project": projects_mod.get_project(project_id),
@@ -190,7 +206,19 @@ def process_upload_job(job_id: str) -> None:
     """Queue-worker step for one uploaded video: report the upload
     done, ffprobe the stored file, enforce the plan duration cap.
     Runs in a worker thread — never on a request. Failures fail the
-    job with the real reason and clean up the stored file."""
+    job with the real reason and clean up the stored file. The
+    ``finally`` closes out the job's timing record on every path
+    (success or failure) so failed jobs are timed too."""
+    job = progress_mod.JOBS.get(job_id)
+    if job is None:
+        return
+    try:
+        _process_upload_job_inner(job_id)
+    finally:
+        job_timings_mod.finish_job(job_id)
+
+
+def _process_upload_job_inner(job_id: str) -> None:
     job = progress_mod.JOBS.get(job_id)
     if job is None:
         return
@@ -215,7 +243,11 @@ def process_upload_job(job_id: str) -> None:
             with os.fdopen(tmp_fd, "wb") as out:
                 out.write(storage.read_bytes(key))
             local_path = tmp_path
-        probe = media_mod.probe_video(local_path)
+        # Benchmark: the source download (remote backends) is part of
+        # the ffprobe stage's wall time only when a download happens;
+        # the probe itself is timed here.
+        with job_timings_mod.stage_timer(job_id, "ffprobe"):
+            probe = media_mod.probe_video(local_path)
     except ValueError as e:
         progress_mod.report_progress(job_id, "validating", error=str(e))
         storage.delete(key)
@@ -228,23 +260,24 @@ def process_upload_job(job_id: str) -> None:
             except OSError:
                 pass
     plan = get_plan(project.get("plan_slug") or "starter")
-    try:
-        media_mod.check_duration(
-            probe["duration_sec"], plan.max_duration_min if plan else 15,
-            plan.name if plan else "Starter",
+    with job_timings_mod.stage_timer(job_id, "validation"):
+        try:
+            media_mod.check_duration(
+                probe["duration_sec"], plan.max_video_minutes if plan else 15,
+                plan.name if plan else "Free",
+            )
+        except ValueError as e:
+            progress_mod.report_progress(job_id, "validating", error=str(e))
+            storage.delete(key)
+            projects_mod.set_status(project_id, "failed")
+            return
+        progress_mod.update_job_media(job_id, probe["duration_sec"], round(probe["size_bytes"] / (1024 * 1024), 2))
+        projects_mod.attach_source(
+            project_id,
+            duration_sec=probe["duration_sec"],
+            width=probe["width"],
+            height=probe["height"],
         )
-    except ValueError as e:
-        progress_mod.report_progress(job_id, "validating", error=str(e))
-        storage.delete(key)
-        projects_mod.set_status(project_id, "failed")
-        return
-    progress_mod.update_job_media(job_id, probe["duration_sec"], round(probe["size_bytes"] / (1024 * 1024), 2))
-    projects_mod.attach_source(
-        project_id,
-        duration_sec=probe["duration_sec"],
-        width=probe["width"],
-        height=probe["height"],
-    )
     projects_mod.set_status(project_id, "ready")
     progress_mod.report_progress(
         job_id,
@@ -261,32 +294,55 @@ def process_upload_job(job_id: str) -> None:
 def process_job(job_id: str) -> None:
     """Queue-worker dispatcher: routes by the job's kind. Upload jobs
     are validated (Phase 2); analysis jobs are transcribed and
-    highlighted (Phase 3)."""
+    highlighted (Phase 3). Any unexpected exception from a worker
+    step fails the job with the real reason — a worker thread must
+    never die silently and leave a job frozen at its last percent
+    (live incident 2026-11-23: a stalled transcription left the job
+    at "Transcribing 37%" forever with no error anywhere)."""
     job = progress_mod.JOBS.get(job_id)
     if job is None:
         return
-    if job.get("kind") == "analyze":
-        from . import analysis as analysis_mod
+    try:
+        if job.get("kind") == "analyze":
+            from . import analysis as analysis_mod
 
-        analysis_mod.process_analysis_job(job_id)
-    elif job.get("kind") == "render":
-        from . import render as render_mod
+            analysis_mod.process_analysis_job(job_id)
+        elif job.get("kind") == "render":
+            from . import render as render_mod
 
-        render_mod.process_render_job(job_id)
-    elif job.get("kind") == "trim":
-        from . import clips_editor as clips_editor_mod
+            render_mod.process_render_job(job_id)
+        elif job.get("kind") == "trim":
+            from . import clips_editor as clips_editor_mod
 
-        clips_editor_mod.process_trim_job(job_id)
-    elif job.get("kind") == "combine":
-        from . import combine as combine_mod
+            clips_editor_mod.process_trim_job(job_id)
+        elif job.get("kind") == "restyle":
+            from . import clips_editor as clips_editor_mod
 
-        combine_mod.process_combine_job(job_id)
-    elif job.get("kind") == "live_cut":
-        from . import live_watch_capture as live_watch_capture_mod
+            clips_editor_mod.process_restyle_job(job_id)
+        elif job.get("kind") == "clean":
+            from . import clip_clean as clip_clean_mod
 
-        live_watch_capture_mod.process_live_cut_job(job_id)
-    else:
-        process_upload_job(job_id)
+            clip_clean_mod.process_clean_job(job_id)
+        elif job.get("kind") == "combine":
+            from . import combine as combine_mod
+
+            combine_mod.process_combine_job(job_id)
+        elif job.get("kind") == "live_cut":
+            from . import live_watch_capture as live_watch_capture_mod
+
+            live_watch_capture_mod.process_live_cut_job(job_id)
+        else:
+            process_upload_job(job_id)
+    except Exception as e:  # noqa: BLE001 — fail the job honestly, never hang it
+        logger.exception("job %s failed unexpectedly", job_id)
+        current = progress_mod.JOBS.get(job_id)
+        stage = (current or {}).get("stage") or "queued"
+        if stage not in progress_mod._STAGE_INDEX:
+            stage = "queued"
+        progress_mod.report_progress(
+            job_id, stage,
+            error=f"Processing failed unexpectedly — please retry. Detail: {e}",
+        )
 
 
 # The queue workers call this handler for every enqueued job.

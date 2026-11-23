@@ -19,6 +19,11 @@ class RegisterRequest(BaseModel):
     # refuses registration without it (422) and records the agreement
     # in terms_agreements.json after sign-up succeeds.
     agreed_to_terms: bool = False
+    # Referral code from a ?ref=CODE link, applied server-side at
+    # signup (see register()). Never trusted from anywhere else: the
+    # standalone /api/referrals/apply endpoint only accepts the
+    # signed-in user's own identity.
+    referral_code: str | None = None
     # Cloudflare Turnstile token from the login/register widget.
     # Required by the backend ONLY when Turnstile is configured;
     # otherwise ignored (no bot check exists until keys are set).
@@ -61,7 +66,6 @@ class AdminLoginRequest(BaseModel):
 
 
 class AdminLoginResponse(BaseModel):
-    token: str
     email: str
     expires_in: int
 
@@ -164,7 +168,9 @@ class SmtpSettingsUpdate(BaseModel):
 
 class ReferralApplyRequest(BaseModel):
     code: str = Field(..., min_length=1, max_length=32)
-    referee_email: str | None = None
+    # No referee_email any more: the referee is always the signed-in
+    # caller (see referrals_apply). Accepting an email from the body
+    # let anyone attach their code to somebody else's account.
     device_id: str | None = None
 
 
@@ -294,10 +300,14 @@ class RenderRequest(BaseModel):
     caption_code are optional — the saved ratio choice (or the 9:16
     default) and the analysis language are used when omitted.
     clip_titles optionally narrows the render to a subset of the
-    saved selection, matched by title."""
+    saved selection, matched by title. caption_only / crop_only mark
+    a re-render that changes only captions or the crop: it never
+    re-runs transcription and never charges transcription minutes."""
     ratio_id: str | None = Field(default=None, max_length=20)
     caption_code: str | None = Field(default=None, max_length=20)
     clip_titles: list[str] | None = Field(default=None, max_length=20)
+    caption_only: bool = False
+    crop_only: bool = False
 
 
 class ClipDurationRequest(BaseModel):
@@ -390,10 +400,116 @@ class YoutubeExchangeRequest(BaseModel):
 
 class YoutubePublishRequest(BaseModel):
     """Publish one rendered clip to YouTube. Privacy defaults to
-    private — the app never publishes publicly without being told."""
+    private — the app never publishes publicly without being told.
+    Hashtags are YouTube tags (at most 30, from the clip's social
+    text unless the user edits them)."""
     title: str | None = Field(default=None, max_length=100)
     description: str | None = Field(default=None, max_length=5000)
     privacy: str = Field(default="private", max_length=20)
+    tags: list[str] = Field(default_factory=list)
+
+
+class CleanClipRequest(BaseModel):
+    """Clean one rendered clip: remove silences and/or filler words.
+    Both off is a 422 — the preview tells the user what would
+    change first. Strength: gentle / normal / strong."""
+    remove_silence: bool = False
+    remove_fillers: bool = False
+    strength: str = Field(default="normal", max_length=20)
+
+
+class FillerWordsUpdate(BaseModel):
+    """Admin replaces one language's filler list. Plain words only,
+    at most 200 — the list is what the cleaner is allowed to cut."""
+    words: list[str] = Field(default_factory=list)
+
+
+class PublishSettingsUpdate(BaseModel):
+    """Admin patch for the publish + cleaning settings. Every field
+    is optional; only the fields sent change. Ranges are checked by
+    the settings store (422 with a plain message)."""
+    youtube_audit_status: str | None = Field(default=None, max_length=20)
+    youtube_daily_quota_units: int | None = None
+    youtube_max_uploads_per_user_per_day: int | None = None
+    youtube_auto_post_enabled: bool | None = None
+    silence_threshold_db: float | None = None
+    silence_min_seconds: float | None = None
+    silence_padding_seconds: float | None = None
+    max_remove_share: float | None = None
+    min_clip_seconds: float | None = None
+    # Phase 3 — per-platform review/audit status, kill switches,
+    # daily post budgets, per-user daily caps, scheduler, signed URLs.
+    instagram_review_status: str | None = Field(default=None, max_length=20)
+    facebook_review_status: str | None = Field(default=None, max_length=20)
+    tiktok_audit_status: str | None = Field(default=None, max_length=20)
+    instagram_auto_post_enabled: bool | None = None
+    facebook_auto_post_enabled: bool | None = None
+    tiktok_auto_post_enabled: bool | None = None
+    instagram_daily_budget_posts: int | None = None
+    facebook_daily_budget_posts: int | None = None
+    tiktok_daily_budget_posts: int | None = None
+    instagram_max_uploads_per_user_per_day: int | None = None
+    facebook_max_uploads_per_user_per_day: int | None = None
+    tiktok_max_uploads_per_user_per_day: int | None = None
+    scheduler_enabled: bool | None = None
+    signed_url_ttl_minutes: int | None = None
+    max_scheduled_posts_default: int | None = None
+
+
+class MetaClientRequest(BaseModel):
+    """Admin stores the Meta developer app credentials (app ID + app
+    secret from developers.facebook.com) used for per-user Instagram
+    and Facebook connections. Write-only — no GET ever returns the
+    secret."""
+    app_id: str = Field(..., min_length=1, max_length=200)
+    app_secret: str = Field(..., min_length=1, max_length=200)
+
+
+class MetaExchangeRequest(BaseModel):
+    """The auth code from the Meta consent redirect URL (the code sits
+    in the address bar). provider is "instagram" (Instagram Login)
+    or "facebook" (Facebook Login). state must be the one-time token
+    issued to this user by GET /api/connections/meta/auth-url."""
+    code: str = Field(..., min_length=1, max_length=500)
+    provider: str = Field(default="instagram", max_length=20)
+    redirect_uri: str = Field(default="", max_length=500)
+    state: str = Field(default="", max_length=200)
+
+
+class MetaSelectPageRequest(BaseModel):
+    """After the Meta code exchange, the user picks which Page to
+    publish to (Facebook) or which linked Instagram account (via the
+    Page). page_id must be one of the Pages from the exchange."""
+    page_id: str = Field(..., min_length=1, max_length=100)
+
+
+class PublishRequest(BaseModel):
+    """Publish one rendered clip to any platform, now or scheduled.
+    platform: youtube | instagram | facebook | tiktok. scheduled_for
+    (ISO timestamp) + timezone schedule it instead of posting now.
+    privacy: YouTube private/unlisted/public; TikTok SELF_ONLY /
+    MUTUAL_FOLLOW_FRIENDS / FOLLOWER_OF_CREATOR / PUBLIC_TO_EVERYONE
+    (Instagram/Facebook Reels are always public). TikTok's audit UX:
+    commercial_content + music_consent + is_aigc are shown in the
+    dialog and stored on the job."""
+    platform: str = Field(default="youtube", max_length=20)
+    title: str | None = Field(default=None, max_length=100)
+    description: str | None = Field(default=None, max_length=5000)
+    privacy: str = Field(default="private", max_length=30)
+    tags: list[str] = Field(default_factory=list)
+    page_id: str | None = Field(default=None, max_length=100)
+    commercial_content: bool = False
+    music_consent: bool = True
+    is_aigc: bool = False
+    idempotency_key: str | None = Field(default=None, max_length=100)
+    scheduled_for: str | None = Field(default=None, max_length=40)
+    timezone: str | None = Field(default=None, max_length=60)
+
+
+class RescheduleRequest(BaseModel):
+    """Move a scheduled job to a new time (must be in the future)."""
+    scheduled_for: str = Field(..., min_length=1, max_length=40)
+    timezone: str | None = Field(default=None, max_length=60)
 
 
 class InstagramPublishRequest(BaseModel):
@@ -477,7 +593,9 @@ class GatewayPriorityUpdate(BaseModel):
 
 class GatewayKeysUpdate(BaseModel):
     """Admin saves gateway keys. Only the fields for that gateway
-    are accepted; everything is write-only and stored 0600."""
+    are accepted; everything is write-only and stored 0600.
+    `enabled` switches the gateway on/off without touching keys."""
+    enabled: bool | None = Field(default=None)
     key_id: str | None = Field(default=None, max_length=200)
     key_secret: str | None = Field(default=None, max_length=500)
     app_id: str | None = Field(default=None, max_length=200)

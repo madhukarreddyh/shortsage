@@ -5,10 +5,12 @@ ADMIN_TOKEN=<redacted> and Supabase blanked:
   python tests/test_clip_duration.py
 Exits 0 only when every check passes. Prints a line per check.
 """
+import hashlib
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 
@@ -16,7 +18,40 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 PORT = 8153
 BASE = f"http://127.0.0.1:{PORT}"
-ADMIN = "test123"
+ADMIN_TOKEN = "test123"
+# Admin auth is cookie-only (D1): ADMIN gains the session cookie
+# from admin_login() once the server is up — never an X-Admin-Token
+# header (that path is gone).
+ADMIN = {}
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password. The server
+    writes it to SHORTSAGE_ADMIN_DATA_DIR on first start."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
 USER = "test@shortsage.dev"
 
 passed = 0
@@ -197,8 +232,11 @@ def main():
     check("trim-max-const", editor_mod.MAX_CLIP_SEC == 180.0, str(editor_mod.MAX_CLIP_SEC))
 
     print("== api: fresh server on :8153 ==")
-    env = dict(os.environ, ADMIN_TOKEN=ADMIN, SUPABASE_URL="",
+    admin_tmpdir = tempfile.mkdtemp(prefix="clipdur_admin_")
+    env = dict(os.environ, ADMIN_TOKEN=ADMIN_TOKEN, SUPABASE_URL="",
                SUPABASE_ANON_KEY="", SUPABASE_SERVICE_KEY="")
+    env["SHORTSAGE_ADMIN_DATA_DIR"] = admin_tmpdir
+    env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",
          "--port", str(PORT)],
@@ -213,19 +251,31 @@ def main():
             except Exception:
                 pass
             time.sleep(0.5)
+        check("admin-login-cookie", admin_login())
         code, _ = req_json("POST", "/api/admin/rate-limits/reset",
-                           body={}, headers={"X-Admin-Token": ADMIN})
+                           body={}, headers=ADMIN)
         check("api-rate-reset", code == 200, str(code))
-        # Same top-up pattern as test_phase4: the shared render user
-        # has a monthly ledger that runs dry across suites.
-        code, _ = req_json("POST", "/api/admin/credits/grant",
+        # WEEKLY-ONLY (2026-11-23): the monthly credits grant is
+        # disabled by design — POST /api/admin/credits/grant is a 422
+        # telling the admin to grant Extra minutes via
+        # POST /api/admin/users/{id}/grant-minutes instead (same
+        # pattern as test_phase4). Grant the shared user Extra
+        # minutes so the analyze below has headroom even if the
+        # weekly allowance ran dry across suites.
+        code, body = req_json("POST", "/api/admin/credits/grant",
                            body={"email": USER, "minutes": 0, "clips": 100,
                                  "reason": "test suite top-up"},
-                           headers={"X-Admin-Token": ADMIN})
-        check("api-credits-topup", code == 200, str(code))
+                           headers=ADMIN)
+        check("api-credits-topup-weekly-disabled", code == 422
+              and "weekly-only" in str(body.get("detail", "")), f"{code} {body}")
+        code, _ = req_json("POST", f"/api/admin/users/{USER}/grant-minutes",
+                           body={"minutes": 60, "source": "promo", "expiry_days": 90,
+                                 "reason": "test suite top-up"},
+                           headers=ADMIN)
+        check("api-grant-minutes-topup", code == 200, str(code))
         code, body = req_json("POST", f"/api/admin/users/{USER}/plan",
                               body={"plan_slug": "creator", "billing": "monthly"},
-                              headers={"X-Admin-Token": ADMIN})
+                              headers=ADMIN)
         check("api-set-creator-plan", code == 200, f"{code} {body}")
 
         # Duration endpoint guards (no project needed for the 401).
@@ -238,11 +288,17 @@ def main():
 
         # A ~120s video: loop the 15s test clip 8x so a saved clip
         # can genuinely exceed a lowered max (a 15s video cannot).
+        # Upload as USER (test@shortsage.dev), the same identity
+        # every other call in this suite uses: render enforces
+        # project ownership (_check_clip_owner — a signed-in user
+        # renders only their own projects), so uploading as a
+        # different user (the old duration@test.com default) 403s
+        # at render time.
         looped = "/tmp/duration_loop.mp4"
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-stream_loop", "7",
                         "-i", "tests/media/test_en.mp4", "-c", "copy", looped],
                        check=True, timeout=60)
-        code, up = upload_file(looped, plan="creator")
+        code, up = upload_file(looped, plan="creator", email=USER)
         check("api-upload-202", code == 202, f"{code} {up}")
         pid = up["project"]["id"]
         wait_project_ready(pid)
@@ -259,7 +315,13 @@ def main():
         # Analyse at 90s: the record carries the max + recommendation.
         code, an = req_json("POST", f"/api/projects/{pid}/analyze", body={})
         check("api-analyze-202", code == 202, f"{code} {an}")
-        st = wait_job(an["job"]["id"], want_status="done")
+        # Transcribing this 120s loop takes >300s on this 1.5-CPU VM
+        # even alone (the first 300s wait expired mid-transcription
+        # in the alone run; the same job finished during the second
+        # wait) — the app-side transcribe timeout is 480s for this
+        # length, so wait up to 600s. wait_job returns early on
+        # "failed", so a genuinely failed job does not hang here.
+        st = wait_job(an["job"]["id"], want_status="done", timeout=600)
         check("api-analyze-done", st.get("status") == "done", json.dumps(st)[:300])
         code, analysis = req_json("GET", f"/api/projects/{pid}/analysis")
         check("api-analysis-max-90", code == 200 and analysis.get("max_clip_sec") == 90,
@@ -279,7 +341,7 @@ def main():
         check("api-duration-set-30", code == 200, str(code))
         code, an = req_json("POST", f"/api/projects/{pid}/analyze", body={})
         check("api-reanalyze-202", code == 202, f"{code} {an}")
-        st = wait_job(an["job"]["id"], want_status="done")
+        st = wait_job(an["job"]["id"], want_status="done", timeout=600)
         check("api-reanalyze-done", st.get("status") == "done", json.dumps(st)[:300])
         code, analysis = req_json("GET", f"/api/projects/{pid}/analysis")
         check("api-reanalysis-max-30", code == 200 and analysis.get("max_clip_sec") == 30,
@@ -328,7 +390,7 @@ def main():
             check("api-trim-under-180-202", code == 202, f"{code} {body}")
         # Back to free Starter so the shared user is left clean.
         code, _ = req_json("POST", f"/api/admin/users/{USER}/cancel",
-                           headers={"X-Admin-Token": ADMIN})
+                           headers=ADMIN)
         check("api-cancel-to-starter", code == 200, str(code))
     finally:
         proc.terminate()

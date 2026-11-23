@@ -12,24 +12,38 @@ Every paid plan has both a monthly and a yearly price. The pricing page has
 a Monthly / Yearly toggle: yearly shows the full-year total, the per-month
 equivalent, and a "Save X%" badge.
 
-| Plan | Monthly | Yearly (20% off default) | Yearly per month |
+| Plan | Monthly | Yearly (16.6667% off — pay for 10 months, get 12) | Yearly per month |
 |---|---|---|---|
-| Starter | ₹0 / $0 | ₹0 / $0 (yearly off — free forever) | ₹0 / $0 |
-| Creator | ₹299 / $4.99 | ₹2,870/yr / $47.90/yr | ₹239/mo / $3.99/mo |
-| Studio Pro | ₹799 / $12.99 | ₹7,670/yr / $124.70/yr | ₹639/mo / $10.39/mo |
-| Enterprise | ₹2,499 / $39.99 | ₹23,990/yr / $383.90/yr | ₹1,999/mo / $31.99/mo |
+| Free | ₹0 / $0 | ₹0 / $0 (yearly off — free forever) | ₹0 / $0 |
+| Creator | ₹399 / $5.99 | ₹3,990/yr / $59.90/yr | ₹332/mo / $4.99/mo |
+| Studio Pro | ₹999 / $14.99 | ₹9,990/yr / $149.90/yr | ₹832/mo / $12.49/mo |
+| Business | ₹2,499 / $39.99 (custom pricing — contact form, no checkout) | ₹24,990/yr / $399.90/yr | ₹2,082/mo / $33.32/mo |
+
+The yearly total is exactly 10× the monthly price: the discount is
+100/6 = 16.6667% (stored as 16.6667 so the total lands exactly on
+10× after rounding, for every plan and currency). The badge shows
+the rounded value — "Save 17%".
 
 Admin controls per plan (`/handrika/plans` → Yearly billing):
-- `yearly_discount_pct` (0–50, default 20) — the discount applied to 12× monthly.
+- `yearly_discount_pct` (0–50, default 16.6667) — the discount applied to 12× monthly. 16.6667% is "pay for 10 months, get 12" (10/12 = 100/6; the badge rounds it to "Save 17%").
 - `yearly_price_inr` / `yearly_price_usd` — optional direct override. Leave
   empty and the yearly price is auto-calculated as
   `monthly × 12 × (1 − discount/100)`; enter a value to override it.
 - `yearly_enabled` toggle — turns the yearly option on/off for that plan
-  (Starter ships with yearly off, since it is free).
+  (Free ships with yearly off, since it is free).
 
 The API returns the effective yearly totals on every plan
 (`yearly_total_inr`, `yearly_total_usd`, `yearly_monthly_inr`,
 `yearly_monthly_usd`), so the frontend never re-implements the maths.
+
+Two more admin fields drive the pricing page:
+- `pricing_mode` — `"fixed"` (normal checkout) or `"contact"` (custom
+  pricing: the card shows "Custom pricing", the button goes to
+  `/contact?plan=business`, and payment orders are refused server-side).
+  Business uses `"contact"`.
+- `most_popular` — the pricing pages show the "Most popular" badge on
+  the plan carrying this flag (at most one; the server clears the flag
+  on every other plan when one is set). Studio Pro is most popular.
 
 ## Clip cap — max 20 highlights per video, plan-dependent
 No video ever generates more than 20 clips, on any plan. The backend
@@ -37,10 +51,10 @@ rejects a larger request with 422 (`POST /api/clips/validate`).
 
 | Plan | Max clips per video | Clips / month |
 |---|---|---|
-| Starter | 3 | 10 |
+| Free | 3 | 10 |
 | Creator | 5 | 60 |
 | Studio Pro | 10 | 200 |
-| Enterprise | 20 | Unlimited within minutes |
+| Business | 20 | Unlimited within minutes |
 
 ## Export quality — maximum per plan (never upscaled)
 Quality is the **maximum** export resolution for the plan. A clip renders at
@@ -48,14 +62,47 @@ source resolution when the source is lower — **never upscaled beyond source**.
 
 | Plan | Export quality |
 |---|---|
-| Starter | 720p (720x1280) |
+| Free | 720p (720x1280) |
 | Creator | 1080p (1080x1920) |
-| Studio Pro | Up to 4K (2160x3840 vertical) |
-| Enterprise | Up to 4K (2160x3840 vertical) |
+| Studio Pro | 2160p (2160x3840 vertical) |
+| Business | 2160p (2160x3840 vertical) |
 
-The admin plan form offers exactly these three quality levels: 720p / 1080p / up to 4K.
+The admin plan form offers exactly these three quality levels: 720p / 1080p / 2160p.
 
-## 1. Starter — Free — ₹0 / $0
+**Display rule:** the plan's real quality cap can be 2160p (4K), but
+no customer-facing plan display ever prints a label above 1080p —
+the card checklist and the compare table both cap at 1080p through
+one helper (`displayQuality()` in pricing-utils.ts), and the literal
+"4K" text never appears on a pricing/upgrade page. The backend
+render cap and the 4K credit multiplier are untouched.
+
+## Offers (server-side, admin-configurable)
+
+Offers live in `backend/data/offers.json` (module `backend/app/offers.py`,
+admin page `/handrika/offers`, public endpoint `GET /api/offers`).
+The client never sends an amount or an offer id — order creation
+(`payments.py`) applies an active offer itself.
+
+**Launch offer** (`launch-first-month-free`, seeded enabled, no end
+date): "Buy one year, get the first month free". It applies to a
+FIRST yearly purchase only — never a renewal, never a second yearly
+purchase (the server checks the subscription history and the paid
+orders). It stacks with the yearly discount: the first year costs
+9× monthly (yearly 10× minus 1 free month); renewals stay at 10×.
+
+| Plan | First year (offer) | Renewal (standard yearly) |
+|---|---|---|
+| Creator | ₹3,591 / $53.91 | ₹3,990 / $59.90 |
+| Studio Pro | ₹8,991 / $134.91 | ₹9,990 / $149.90 |
+
+The order records the offer (`months_free: 1`, base amount, discount)
+so the order summary shows the free-month line and the reduced total,
+and the webhook amount check runs against the discounted amount.
+An offer is active only while enabled and before its `ends_at` (null
+= no end); the pricing page shows the "First month free" badge on
+the yearly option only while an offer is active.
+
+## 1. Free — ₹0 / $0
 - 30 processing minutes / month
 - 10 clips / month, max 3 clips per video
 - Max video 15 min, 500 MB
@@ -64,7 +111,7 @@ The admin plan form offers exactly these three quality levels: 720p / 1080p / up
 - 1 project active at a time, standard subtitles (English), no translation
 - Community support
 
-## 2. Creator — ₹299/mo / $4.99/mo
+## 2. Creator — ₹399/mo / $5.99/mo
 - 180 minutes / month
 - 60 clips / month, max 5 clips per video
 - Max video 30 min, 1 GB
@@ -74,32 +121,32 @@ The admin plan form offers exactly these three quality levels: 720p / 1080p / up
 - Titles + hashtags + descriptions, ZIP download
 - Email support
 
-## 3. Studio Pro — ₹799/mo / $12.99/mo
+## 3. Studio Pro — ₹999/mo / $14.99/mo
 - 600 minutes / month
 - 200 clips / month, max 10 clips per video
 - Max video 60 min, 2 GB
-- Up to 4K exports, no watermark
+- 2160p exports, no watermark
 - Storage 50 GB, retention **you pick: 30 / 60 / 90 days or Permanent** (default 90)
 - Translation (EN/HI/TE), custom fonts, brand kit, logo overlay
 - Priority queue, subtitle editor, batch (3 videos)
 - Priority support
 
-## 4. Enterprise — ₹2,499/mo / $39.99/mo (custom on request)
+## 4. Business — custom pricing (contact form, no checkout)
 - 2,000 minutes / month (top-up available)
 - Unlimited clips within minutes, max 20 clips per video
 - Max video 120 min, 5 GB
-- Up to 4K exports, highest quality
+- 2160p exports, highest quality
 - Storage 200 GB, retention **Permanent by default** — or pick 30 / 60 / 90 / 180 days
 - Team seats (5 included), API access, SSO (later), dedicated worker priority
 - Custom retention, custom branding, SLA, account manager
 
-## Watermark — forced ON for Starter + Creator, OFF for Pro + Enterprise
+## Watermark — forced ON for Free + Creator, OFF for Pro + Business
 | Plan | Watermark |
 |---|---|
-| Starter (Free) | **ON** — ShortSage text + logo, burned into the pixels |
-| Creator (₹299 / $4.99) | **ON** — ShortSage text + logo, burned into the pixels |
-| Studio Pro (₹799 / $12.99) | **OFF** — no watermark |
-| Enterprise (₹2,499 / $39.99) | **OFF** — no watermark |
+| Free | **ON** — ShortSage text + logo, burned into the pixels |
+| Creator (₹399 / $5.99) | **ON** — ShortSage text + logo, burned into the pixels |
+| Studio Pro (₹999 / $14.99) | **OFF** — no watermark |
+| Business | **OFF** — no watermark |
 
 The per-plan switch is the `watermark` field in `backend/data/plans.json`
 (admin toggles it in `/handrika/plans`, PATCH `/api/admin/plans/{slug}`).
@@ -169,10 +216,10 @@ Captions ship in 26 languages: English, Hindi, Telugu, Tamil, Kannada, Marathi, 
 Availability depends on plan:
 | Plan | Captions |
 |---|---|
-| Starter | English standard subtitles only |
+| Free | English standard subtitles only |
 | Creator | English, Hindi, Telugu captions |
 | Studio Pro | All enabled languages + translation (EN/HI/TE and more) |
-| Enterprise | All enabled languages + translation |
+| Business | All enabled languages + translation |
 
 ## Credit rules (configurable in admin)
 - Transcription: 1 credit / minute of source
@@ -188,10 +235,10 @@ Availability depends on plan:
 
 | Plan | Default retention | User can pick |
 |---|---|---|
-| Starter | 7 days | 7 days only (fixed) |
+| Free | 7 days | 7 days only (fixed) |
 | Creator | 30 days | 7 / 14 / 30 days |
 | Studio Pro | 90 days | 30 / 60 / 90 days / Permanent |
-| Enterprise | Permanent | 30 / 60 / 90 / 180 days / Permanent |
+| Business | Permanent | 30 / 60 / 90 / 180 days / Permanent |
 
 - Change it per project: dashboard project view → retention dropdown →
   `PATCH /api/projects/{id}/retention`. The API validates the choice against

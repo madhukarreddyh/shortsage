@@ -33,7 +33,28 @@ sys.path.insert(0, str(BACKEND))
 
 PORT = 8161
 BASE = f"http://127.0.0.1:{PORT}"
-ADMIN = {"X-Admin-Token": "test123"}
+ADMIN = {}
+# Admin auth is cookie-only (D1): ADMIN gains the session cookie
+# from admin_login() once the server is up — never an X-Admin-Token
+# header (that path is gone). The credential itself is seeded
+# in-process below (set_admin_credential) into the same tmp dir the
+# server reads, so no bootstrap JSON is needed here.
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
 ADMIN_EMAIL = "admin@test.com"
 ADMIN_PASSWORD = "Admin@7391"  # strong: 8+, capital/small/number/special
 
@@ -138,7 +159,7 @@ def main():
             "records": records, "balances": {}}))
 
     seed_referrals(
-        [{"code": "AUDIT01", "referrer_email": "referrer@test.com",
+        [{"id": "audit-rec-1", "code": "AUDIT01", "referrer_email": "referrer@test.com",
           "referee_email": "referee@test.com", "status": "rewarded",
           "upgrade_bonus_paid": False, "created_at": 1, "rewarded_at": 1}],
         codes={"AUDIT01": "referrer@test.com"},
@@ -148,6 +169,10 @@ def main():
     os.environ["SHORTSAGE_ADMIN_DATA_DIR"] = str(tmp)
     os.environ["SHORTSAGE_ADMIN_AUDIT_DATA_DIR"] = str(tmp)
     os.environ["SHORTSAGE_REFERRALS_DATA_DIR"] = str(tmp)
+    # Task 3: reward_on_verification also writes minute buckets —
+    # isolate those in tmp too, or they land in live
+    # backend/data/minute_buckets.json.
+    os.environ["SHORTSAGE_TOPUPS_DATA_DIR"] = str(tmp)
     from app import admin_auth as aa  # noqa: E402
     from app import referrals as referrals_mod  # noqa: E402
     aa.set_admin_credential(ADMIN_EMAIL, ADMIN_PASSWORD)
@@ -157,7 +182,7 @@ def main():
     # reward_on_verification pays credits from referrals' own store,
     # bypassing credits.py — before the fix it left no audit trail.
     seed_referrals(
-        [{"code": "AUDIT02", "referrer_email": "referrer2@test.com",
+        [{"id": "audit-rec-2", "code": "AUDIT02", "referrer_email": "referrer2@test.com",
           "referee_email": "referee2@test.com", "status": "pending_verification",
           "upgrade_bonus_paid": False, "created_at": 1, "rewarded_at": None}])
     reward = referrals_mod.reward_on_verification("referee2@test.com")
@@ -165,7 +190,7 @@ def main():
     audit_lines = (tmp / "admin_audit.log").read_text() if (tmp / "admin_audit.log").exists() else ""
     check("referral-reward-audited", '"referral_reward_paid"' in audit_lines, audit_lines[-300:])
     seed_referrals(
-        [{"code": "AUDIT01", "referrer_email": "referrer@test.com",
+        [{"id": "audit-rec-1", "code": "AUDIT01", "referrer_email": "referrer@test.com",
           "referee_email": "referee@test.com", "status": "rewarded",
           "upgrade_bonus_paid": False, "created_at": 1, "rewarded_at": 1}],
         codes={"AUDIT01": "referrer@test.com"},
@@ -181,10 +206,14 @@ def main():
     for var in ("CREDITS", "SUBSCRIPTIONS", "FLAGS", "VERSIONS", "PAYMENTS",
                 "CONNECTIONS", "YOUTUBE", "TIKTOK", "ADMIN_AUDIT", "ADMIN",
                 "WATERMARK", "RATIOS", "CAPTIONS", "EMAIL", "RATE_LIMITS",
-                "MAINTENANCE", "EMERGENCY", "REFERRALS", "DEVICES",
+                "MAINTENANCE", "REFERRALS", "DEVICES",
                 "AUTH_METHODS", "RECOVERY_PIN", "COUNTRY", "TURNSTILE",
                 "AI_PROVIDERS", "CUSTOM_AI", "BETA", "PAGES", "SOCIAL",
-                "NOTIFICATIONS", "ANTICHEAT"):
+                # WEEKLY-ONLY: the admin top-up grant and the per-user
+                # limit overrides live in usage_limits.py, whose store
+                # defaults to the live backend/data/ — point it at tmp
+                # too, or those two calls would write live files.
+                "NOTIFICATIONS", "ANTICHEAT", "TOPUPS", "USAGE_LIMITS"):
         env[f"SHORTSAGE_{var}_DATA_DIR"] = str(tmp)
     env["SHORTSAGE_PLANS_FILE"] = str(tmp / "plans.json")
     proc = subprocess.Popen(
@@ -203,6 +232,7 @@ def main():
         check("server-up", up)
         if not up:
             raise RuntimeError("server did not come up")
+        check("admin-login-cookie", admin_login())
 
         # --- Audit read endpoint: auth + shape -------------------------
         code, _ = req("GET", "/api/admin/audit")
@@ -218,23 +248,48 @@ def main():
         check("admin-login-wrong-401", code == 401, f"got {code} {body}")
         code, body = req("POST", "/api/admin/login",
                          {"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD})
-        check("admin-login-ok", code == 200 and bool(body.get("token")), f"{code} {body}")
-        session_token = body.get("token", "")
-        code, _ = req("GET", "/api/admin/audit",
-                      headers={"X-Admin-Token": session_token})
-        check("audit-read-session-token-ok", code == 200, f"got {code}")
+        check("admin-login-ok", code == 200 and body.get("email") == ADMIN_EMAIL
+              and isinstance(body.get("expires_in"), int), f"{code} {body}")
+        # M7: the token is no longer returned in the body — the session
+        # cookie is already in ADMIN from admin_login() above.
+        code, _ = req("GET", "/api/admin/audit", headers=ADMIN)
+        check("audit-read-session-cookie-ok", code == 200, f"got {code}")
         audit_snapshot()
         check("admin-login-audited", audit_has("admin_login_success", "admin"))
 
         # --- Already-audited money/plan paths (regression) ------------
-        code, _ = req("POST", "/api/admin/credits/grant",
+        # WEEKLY-ONLY (2026-11-23): the monthly credits grant/adjust
+        # are disabled by design — both are a 422 telling the admin to
+        # grant Extra minutes instead. The weekly-only equivalents
+        # that DO write audit rows are grant-minutes (event
+        # "topup_minutes_granted", source "admin"), the admin top-up
+        # grant (event "user_topup_granted", source "admin") and the
+        # per-user limit overrides (event
+        # "user_limit_overrides_set", source "admin") — those are
+        # what this section now verifies as audited.
+        code, body = req("POST", "/api/admin/credits/grant",
                       {"email": "user1@test.com", "minutes": 30, "clips": 2, "reason": "audit test"},
                       headers=ADMIN)
-        check("credits-grant-200", code == 200, f"got {code}")
-        code, _ = req("POST", "/api/admin/credits/adjust",
+        check("credits-grant-weekly-disabled", code == 422
+              and "weekly-only" in str(body.get("detail", "")), f"got {code} {body}")
+        code, body = req("POST", "/api/admin/credits/adjust",
                       {"email": "user1@test.com", "minutes_delta": -5, "clips_delta": 0, "reason": "audit test"},
                       headers=ADMIN)
-        check("credits-adjust-200", code == 200, f"got {code}")
+        check("credits-adjust-weekly-disabled", code == 422
+              and "weekly-only" in str(body.get("detail", "")), f"got {code} {body}")
+        code, _ = req("POST", "/api/admin/users/user1@test.com/grant-minutes",
+                      {"minutes": 30, "source": "promo", "expiry_days": 90, "reason": "audit test"},
+                      headers=ADMIN)
+        check("grant-minutes-200", code == 200, f"got {code}")
+        code, _ = req("POST", "/api/admin/users/user1@test.com/topup",
+                      {"minutes": 15, "expires_at": int(time.time()) + 30 * 86400,
+                       "reason": "audit test"},
+                      headers=ADMIN)
+        check("user-topup-200", code == 200, f"got {code}")
+        code, _ = req("PUT", "/api/admin/users/user1@test.com/overrides",
+                      {"weekly_minutes": 500, "reason": "audit test"},
+                      headers=ADMIN)
+        check("user-overrides-200", code == 200, f"got {code}")
         code, body = req("GET", "/api/admin/plans", headers=ADMIN)
         slugs = [p.get("slug") for p in body] if code == 200 else []
         check("plans-list", code == 200 and "creator" in slugs, f"{code} {slugs}")
@@ -257,8 +312,9 @@ def main():
         code, _ = req("POST", "/api/admin/devices/deviceuser@test.com/unbind", headers=ADMIN)
         check("device-unbind-200", code == 200, f"got {code}")
         audit_snapshot()
-        check("credits-grant-audited", audit_has("grant", "credits"))
-        check("credits-adjust-audited", audit_has("adjust", "credits"))
+        check("grant-minutes-audited", audit_has("topup_minutes_granted", "admin"))
+        check("user-topup-audited", audit_has("user_topup_granted", "admin"))
+        check("user-overrides-audited", audit_has("user_limit_overrides_set", "admin"))
         check("user-plan-set-audited", audit_has("plan_set", "credits"))
         check("user-plan-cancel-audited", audit_has("plan_canceled", "credits"))
         check("gateway-priority-audited", audit_has("priority_updated", "payments"))
@@ -383,20 +439,12 @@ def main():
         check("referral-disable-audited", audit_has("referral_code_disabled", "admin"))
         check("referral-enable-audited", audit_has("referral_code_enabled", "admin"))
 
-        # --- Rate limits / emergency / maintenance -----------------------
+        # --- Rate limits / maintenance -----------------------------------
         code, _ = req("PATCH", "/api/admin/rate-limits",
                       {"rules": {"login": {"limit": 5}}}, headers=ADMIN)
         check("rate-limits-patch-200", code == 200, f"got {code}")
         code, _ = req("POST", "/api/admin/rate-limits/reset", headers=ADMIN)
         check("rate-limits-reset-200", code == 200, f"got {code}")
-        code, _ = req("PATCH", "/api/admin/emergency",
-                      {"reason": "audit test"}, headers=ADMIN)
-        check("emergency-patch-200", code == 200, f"got {code}")
-        code, _ = req("POST", "/api/admin/emergency/lockdown",
-                      {"reason": "audit test lockdown"}, headers=ADMIN)
-        check("lockdown-200", code == 200, f"got {code}")
-        code, _ = req("POST", "/api/admin/emergency/unlock", headers=ADMIN)
-        check("unlock-200", code == 200, f"got {code}")
         code, _ = req("PATCH", "/api/admin/maintenance",
                       {"message": "Audit test maintenance"}, headers=ADMIN)
         check("maintenance-patch-200", code == 200, f"got {code}")
@@ -407,9 +455,6 @@ def main():
         audit_snapshot()
         check("rate-limits-patch-audited", audit_has("rate_limits_updated", "admin"))
         check("rate-limits-reset-audited", audit_has("rate_limits_reset", "admin"))
-        check("emergency-patch-audited", audit_has("emergency_settings_updated", "admin"))
-        check("lockdown-audited", audit_has("lockdown_engaged", "security"))
-        check("unlock-audited", audit_has("lockdown_released", "security"))
         check("maintenance-patch-audited", audit_has("maintenance_updated", "admin"))
         check("maintenance-begin-audited", audit_has("maintenance_update_begun", "admin"))
         check("maintenance-end-audited", audit_has("maintenance_update_ended", "admin"))
@@ -478,7 +523,7 @@ def main():
         check("audit-newest-first", ts_list == sorted(ts_list, reverse=True),
               f"{ts_list[:10]}")
         check("audit-has-all-sources",
-              {"admin", "payments", "credits", "country", "devices", "security"} <= {e.get("source") for e in events},
+              {"admin", "payments", "credits", "country", "devices"} <= {e.get("source") for e in events},
               f"{sorted({e.get('source') for e in events})}")
         code, body = req("GET", "/api/admin/audit?limit=200&source=payments", headers=ADMIN)
         pay_events = body.get("events", []) if code == 200 else []

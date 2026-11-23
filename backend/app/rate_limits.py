@@ -2,7 +2,7 @@
 
 Defaults live in ``backend/data/rate_limits.json`` (tracked config, like
 plans.json). Admins change them at GET/PATCH /api/admin/rate-limits
-(X-Admin-Token); changes take effect on the very next request — the
+(signed-in admin session cookie); changes take effect on the very next request — the
 config is re-read from disk on every check, the same pattern plans use.
 
 How it works:
@@ -23,10 +23,9 @@ How it works:
 - The login rule (and verify-reset-code) also LOCKS the identity for
   ``lock_seconds`` once the limit is hit: further attempts get 429
   with the remaining lock time until it expires.
-- /api/health, /api/version, /api/emergency/status,
-  /api/maintenance/status and CORS preflights (OPTIONS) are never
-  limited — uptime checks and the alarm/maintenance banner polls
-  must not trip the limiter.
+- /api/health, /api/version, /api/maintenance/status and CORS
+  preflights (OPTIONS) are never limited — uptime checks and the
+  maintenance banner poll must not trip the limiter.
 
 Storage: Redis when reachable (``REDIS_URL`` env, default
 ``redis://localhost:6379/0``; docker-compose sets
@@ -110,7 +109,11 @@ _REDIS_DOWN_UNTIL: float = 0.0
 _REDIS_WARNED_AT: float = 0.0
 _REDIS_LOCK = threading.Lock()
 
-DATA_DIR = Path(os.environ.get("SHORTSAGE_RATE_LIMITS_DATA_DIR", "")) or Path(__file__).resolve().parent.parent / "data"
+_DATA_DIR_ENV = os.environ.get("SHORTSAGE_RATE_LIMITS_DATA_DIR")
+# None-aware form: never build a Path from a possibly-empty env
+# value with an `or` fallback — an empty-string Path is truthy, so
+# it would win over the fallback and resolve CWD-relative.
+DATA_DIR = Path(_DATA_DIR_ENV) if _DATA_DIR_ENV else Path(__file__).resolve().parent.parent / "data"
 RATE_LIMITS_PATH = DATA_DIR / "rate_limits.json"
 
 # Fallback seed if rate_limits.json is ever deleted — mirrors the JSON store.
@@ -134,10 +137,18 @@ _SEED: dict = {
                               "description": "Password-strength checks: 30 per minute per IP."},
         "upload": {"limit": 5, "window_seconds": 3600, "lock_seconds": 0, "enabled": True,
                    "description": "Upload initiations: 5 per hour per user."},
+        "render": {"limit": 60, "window_seconds": 3600, "lock_seconds": 0, "enabled": True,
+                   "description": "Render starts: 60 per hour per user AND per IP (fair-use safety limits, 2026-11-23)."},
+        "rerender": {"limit": 60, "window_seconds": 3600, "lock_seconds": 0, "enabled": True,
+                     "description": "Re-render / trim starts: 60 per hour per user AND per IP (fair-use safety limits, 2026-11-23)."},
+        "regenerate": {"limit": 60, "window_seconds": 3600, "lock_seconds": 0, "enabled": True,
+                       "description": "Re-analysis / regenerate starts: 60 per hour per user AND per IP (fair-use safety limits, 2026-11-23)."},
+        "contact": {"limit": 5, "window_seconds": 3600, "lock_seconds": 0, "enabled": True,
+                    "description": "Contact-form submissions: 5 per hour per IP."},
         "admin": {"limit": 30, "window_seconds": 60, "lock_seconds": 0, "enabled": True,
                   "description": "Admin endpoints: 30 per minute per IP."},
         "general": {"limit": 60, "window_seconds": 60, "lock_seconds": 0, "enabled": True,
-                    "description": "General API: per minute per user, by plan (Starter 60, Creator 120, Studio Pro 300, Enterprise 1000).",
+                    "description": "General API: per minute per user, by plan (Free 60, Creator 120, Studio Pro 300, Business 1000).",
                     "per_plan": {"starter": 60, "creator": 120, "studio-pro": 300, "enterprise": 1000}},
     },
 }
@@ -312,7 +323,11 @@ def _read_raw() -> dict:
 
 def load_config() -> dict:
     """Full config: {"version", "note", "rules": {key: RateLimitRule}}.
-    Falls back to the in-code seed when the file is missing/empty."""
+    Falls back to the in-code seed when the file is missing/empty.
+    Seed rules missing from an existing file are merged in (an old
+    config predating a new rule — e.g. "contact" — must not leave
+    that endpoint unlimited). Existing rules are never overwritten:
+    an admin's edited limits always win over the seed."""
     raw = _read_raw()
     rules = raw.get("rules") or {}
     if not rules:
@@ -323,6 +338,12 @@ def load_config() -> dict:
             parsed[key] = RateLimitRule(**value)
         except Exception:
             continue
+    for key, value in _SEED["rules"].items():
+        if key not in parsed:
+            try:
+                parsed[key] = RateLimitRule(**value)
+            except Exception:
+                continue
     return {"version": raw.get("version", 1), "note": raw.get("note", _SEED["note"]), "rules": parsed}
 
 
@@ -469,14 +490,13 @@ def _rule_for(request: Request) -> str | None:
     path = request.url.path
     if path in ("/api/health", "/api/version"):
         return None
-    # Status polls are the alarm/maintenance heartbeat: the frontend
-    # banner polls /api/emergency/status every 5 s on every page, and
-    # LiveProgress polls every 2 s when SSE is down. If those polls
+    # The maintenance status poll is the maintenance heartbeat:
+    # LiveProgress polls every 2 s when SSE is down. If that poll
     # counted against the per-IP general bucket, a busy page could
     # fill its own bucket and then get 429 on the very poll that
-    # would show the lockdown banner — hiding the alarm exactly when
-    # it matters. Status reads are tiny and read-only; exempt them.
-    if path in ("/api/emergency/status", "/api/maintenance/status"):
+    # would show the maintenance banner. Status reads are tiny and
+    # read-only; exempt them.
+    if path == "/api/maintenance/status":
         return None
     if not path.startswith("/api/"):
         return None
@@ -488,6 +508,8 @@ def _rule_for(request: Request) -> str | None:
         return "register"
     if request.method == "POST" and path == "/api/auth/forgot-password":
         return "forgot-password"
+    if request.method == "POST" and path == "/api/contact":
+        return "contact"
     if request.method == "POST" and path == "/api/auth/verify-reset-code":
         return "verify-reset-code"
     if request.method == "POST" and path == "/api/auth/verify-pin":
@@ -498,6 +520,12 @@ def _rule_for(request: Request) -> str | None:
         return "password-strength"
     if path.startswith("/api/upload"):
         return "upload"
+    if request.method == "POST" and path.startswith("/api/projects/") and path.endswith("/analyze"):
+        return "regenerate"
+    if request.method == "POST" and path.startswith("/api/projects/") and path.endswith("/render"):
+        return "render"
+    if request.method == "POST" and path.startswith("/api/clips/") and path.endswith("/trim"):
+        return "rerender"
     if path.startswith("/api/admin"):
         return "admin"
     return "general"
@@ -599,6 +627,24 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 anticheat_mod.record_event(
                     "rate_limit_burst", anticheat_mod.ip_key(ip), "Rate limit: general")
                 return _blocked_response(rule_key, result)
+        elif rule_key in ("upload", "render", "rerender", "regenerate"):
+            # Fair-use endpoints are limited per user AND per IP: both
+            # buckets must allow the request (a bot rotating accounts
+            # from one IP still trips the IP bucket; one account
+            # hammering from many IPs still trips its own bucket).
+            result = check(rule_key, f"ip:{ip}", rule)
+            if not result.allowed:
+                anticheat_mod.record_event(
+                    "rate_limit_burst", anticheat_mod.ip_key(ip), f"Rate limit: {rule_key}")
+                return _blocked_response(rule_key, result)
+            user = (request.headers.get("X-User-Email") or "").strip().lower()
+            if user:
+                result_user = check(rule_key, f"user:{user}", rule)
+                if not result_user.allowed:
+                    anticheat_mod.record_event(
+                        "rate_limit_burst", anticheat_mod.ip_key(ip), f"Rate limit: {rule_key}")
+                    return _blocked_response(rule_key, result_user)
+                result = result_user
         else:
             identity = f"ip:{ip}"
             result = check(rule_key, identity, rule)

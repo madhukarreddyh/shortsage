@@ -19,7 +19,7 @@ AI: Provider abstraction — `AIProvider` interface. Gemini (default, user Googl
 > NOTE (admin-only): the provider name "Gemini" above is admin/developer configuration only — it must never appear in any user-facing place (site pages, dashboard, emails, API responses, SEO text). Users see only generic wording such as "ShortSage AI" / "AI highlights".
 STT: Provider abstraction — `TranscriptionProvider`. Default: faster-whisper (self-hosted, CPU, models small/medium, free). Optional: Google Cloud STT V1 with admin monthly free-quota cap + auto-fallback to faster-whisper. Hosted provider only when enabled.
 Feature rollout / auto-update: `feature_flags` + `app_versions` tables. Admin sets rollout % / beta users / plan gate. Frontend fetches flags. GitHub release → version check endpoint → deploy → health check → auto-rollback to previous version on failure.
-Admin: hidden path `/handrika` (not /admin), server-side role check, 2FA-ready, IP allowlist option, audit log. **Separate admin login (2026-11-22):** `/handrika/login` (email + password, `POST /api/admin/login` → 24h HMAC session token; `backend/app/admin_auth.py`, hash-only credential in gitignored `backend/data/admin_credentials.json`); `require_admin` accepts the session token or the raw ADMIN_TOKEN; 5 wrong tries lock the email 10 min. **Test-suite lesson:** a suite that deliberately makes ~10 failed admin attempts trips the emergency auto-lockdown (admin-login burst) — disable that trigger for the run and restore it after; never leave the app locked.
+Admin: hidden path `/handrika` (not /admin), server-side role check, 2FA-ready, IP allowlist option, audit log. **Separate admin login (2026-11-22):** `/handrika/login` (email + password, `POST /api/admin/login` → 24h HMAC session token; `backend/app/admin_auth.py`, hash-only credential in gitignored `backend/data/admin_credentials.json`); `require_admin` accepts the session token or the raw ADMIN_TOKEN; 5 wrong tries lock the email 10 min. **Test-suite lesson:** a suite that deliberately makes ~10 failed admin attempts trips the per-email lockout above (5 wrong tries lock that email for 10 min) — use a different test email per run.
 
 Flow: Browser → Next.js → FastAPI → Postgres (job) → Redis queue → Worker (FFprobe → audio → STT → Gemini → clip select → FFmpeg 1080x1920 → subtitles → validate → R2) → Postgres status → Frontend poll.
 
@@ -282,40 +282,15 @@ app goes into maintenance FIRST, then updates, then comes back:
 
 ## Emergency lockdown + intrusion alarm
 
-Code: `backend/app/emergency.py`, state in `backend/data/emergency.json`,
-events in `backend/data/security_events.json`. Admin UI: `/handrika/emergency`.
-Frontend: `EmergencyBanner.tsx` (red banner on every page while locked down)
-+ `/emergency-alarm.mp3` (generated two-tone siren, 6 s, loopable — built
-with numpy + ffmpeg, no copyrighted sound).
-
-**Triggers** (counted per IP in sliding windows by `EmergencyMiddleware`;
-each can auto-engage lockdown or be switched off per trigger by the admin):
-admin-login burst (10 failed admin-token attempts / 1 min), SQL-injection
-burst (3 SQLi-shaped requests / 1 min), mass auth failures (50 HTTP 401/403
-/ 1 min), mass deletes (5 DELETEs / 1 min), admin token from a new IP (the
-first admin IP bootstraps the known list).
-
-**While lockdown is ON:** the app still opens and read-only GETs keep
-working (plans, health, project lists, job progress) so users see their
-data is safe. EVERY mutating API call (register, login, upload, render,
-payments, admin edits, delete) answers **503** "ShortSage is in emergency
-lockdown — everything is paused, nothing is lost." All in-flight jobs are
-PAUSED (status `paused`, percent frozen where it honestly stopped);
-`POST /api/admin/emergency/unlock` resumes them exactly where they stopped
-— never deleted, never failed. `/api/admin/*`, `/api/health`,
-`/api/version` and `/api/emergency/status` are never blocked by lockdown.
-
-**Alarm:** the admin emergency page has a "Sound the alarm" button that
-loops the siren. Audio only ever starts after a click — browsers block
-autoplay. Users see a speaker icon + "Alarm active" in the banner; no
-sound is autoplayed for them.
-
-**Honest limit (Phase 7):** the in-app alarm + event log are real now.
-Out-of-band WEBHOOK alerts are built (Phase 7A, `backend/app/alerts.py`):
-the admin saves one webhook URL at `/handrika/alerts` and lockdown +
-payment failures POST a small JSON payload there (event + summary +
-timestamp, no secrets). SIEM integration and phone/email paging are
-still not built — nobody is paged by phone or email today.
+Removed 2026-11-23: the emergency lockdown system was deleted
+(`backend/app/emergency.py`, `backend/data/emergency.json`,
+`backend/data/security_events.json`, the `/handrika/emergency` admin
+page, `EmergencyBanner.tsx`, `/emergency-alarm.mp3`). There is no
+lockdown mode, no intrusion alarm, and no `/api/admin/emergency/*`
+or `/api/emergency/status` endpoint. Admin-login abuse is handled by
+the per-email lockout (5 wrong tries lock that email for 10 min) and
+the rate limits above. Out-of-band webhook alerts for payment
+failures still exist (Phase 7A, `backend/app/alerts.py`).
 
 ## F. Hosting plan
 Cheap start: Frontend Vercel free, Backend Railway/Render $5-7, Worker same VPS / Railway (CPU 2vCPU/4GB), Supabase free, R2 free tier (10GB), Redis Upstash free. Scale workers horizontally. No GPU needed.

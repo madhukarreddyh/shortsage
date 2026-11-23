@@ -1,23 +1,24 @@
 """Follow-up test pass for ShortSage (stdlib only).
 
 Covers what landed AFTER the deep-test final run: video ratios,
-maintenance mode, live progress, and the emergency loopback fix
-(2026-11-21: a localhost admin call must never fire the "new admin
-IP" auto-lockdown). Also unit-checks the FFmpeg ratio filter math
-(never upscale, even dims) and the real-job advance refusal.
+maintenance mode and live progress. Also unit-checks the FFmpeg
+ratio filter math (never upscale, even dims) and the real-job
+advance refusal.
 
 Starts a fresh uvicorn on a scratch port (hunts from 8141) with a
 per-run ADMIN_TOKEN. Saves + restores ratios.json, maintenance.json,
-emergency.json, jobs.json and clip_ratios.json, so the repo is left
+jobs.json and clip_ratios.json, so the repo is left
 exactly as it was found. No Supabase calls are made (register/login
 are never hit here).
 
 Run:  backend/.venv/bin/python backend/tests/test_followup.py
 """
+import hashlib
 import json
 import os
 import socket
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -33,7 +34,40 @@ sys.path.insert(0, str(ROOT))  # for unit-level imports (ratios, progress)
 FAILURES: list[str] = []
 CHECKS = 0
 ADMIN_TOKEN = "fu-" + uuid.uuid4().hex[:10]
-ADMIN = {"X-Admin-Token": ADMIN_TOKEN, "X-Forwarded-For": "203.0.113.99"}
+# Admin auth is cookie-only (D1): ADMIN gains the session cookie
+# from admin_login() once the server is up — never an X-Admin-Token
+# header (that path is gone). The X-Forwarded-For stays: the
+# admin calls in this suite are keyed to that test IP.
+ADMIN = {"X-Forwarded-For": "203.0.113.99"}
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password. The server
+    writes it to SHORTSAGE_ADMIN_DATA_DIR on first start."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
 RUN_ID = uuid.uuid4().hex[:8]
 
 
@@ -86,8 +120,8 @@ def body_json(text: str) -> dict:
 
 # --- state snapshots (restored in finally) ----------------------------------
 SNAPSHOTS: dict[str, str | None] = {}
-for _name in ("ratios.json", "maintenance.json", "emergency.json", "jobs.json",
-              "clip_ratios.json", "security_events.json"):
+for _name in ("ratios.json", "maintenance.json", "jobs.json",
+              "clip_ratios.json"):
     _p = DATA / _name
     SNAPSHOTS[_name] = _p.read_text(encoding="utf-8") if _p.exists() else None
 
@@ -104,27 +138,16 @@ def restore_state() -> None:
             p.write_text(content, encoding="utf-8")
 
 
-_EMERGENCY_SEED = {
-    "lockdown": False, "reason": None, "triggered_by": None, "triggered_at": None,
-    "auto_lockdown": {"admin_login_burst": True, "sqli_burst": True, "auth_failures": True,
-                      "mass_delete": True, "new_admin_ip": True},
-    "known_admin_ips": [],
-}
 
 
-def reset_emergency_state() -> None:
-    """Clean slate for the run: the known-admin-IP list is persistent,
-    and a previous suite's admin IP would make THIS run's admin IP look
-    "new" and auto-lock the app mid-test. The trigger itself is still
-    exercised in section E; this only gives the run a known start."""
-    (DATA / "emergency.json").write_text(json.dumps(_EMERGENCY_SEED, indent=2), encoding="utf-8")
-    (DATA / "security_events.json").write_text(json.dumps({"events": []}), encoding="utf-8")
 
 
 def main() -> int:
-    reset_emergency_state()
+    admin_tmpdir = tempfile.mkdtemp(prefix="followup_admin_")
     env = dict(os.environ, ADMIN_TOKEN=ADMIN_TOKEN, PYTHONUNBUFFERED="1",
                SUPABASE_URL="", SUPABASE_ANON_KEY="", SUPABASE_SERVICE_KEY="")
+    env["SHORTSAGE_ADMIN_DATA_DIR"] = admin_tmpdir
+    env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
     proc = subprocess.Popen(
         [str(ROOT / ".venv" / "bin" / "python"), "-m", "uvicorn", "app.main:app",
          "--port", str(PORT), "--log-level", "warning"],
@@ -144,13 +167,9 @@ def main() -> int:
             print(proc.stdout.read() if proc.stdout else "")
             return 1
 
-        # Make sure no leftover lockdown from an earlier run blocks us.
-        st, _, txt = req("GET", "/api/emergency/status", headers=ADMIN)
-        if st == 200 and body_json(txt).get("lockdown"):
-            ust, _, _ = req("POST", "/api/admin/emergency/unlock", headers=ADMIN)
-            assert ust == 200, f"unlock failed: {ust}"
 
         # =====================================================================
+        check("admin-login-cookie", admin_login())
         print("A. Video ratios (API)")
         # =====================================================================
         status, _, text = req("GET", "/api/ratios")
@@ -263,7 +282,10 @@ def main() -> int:
         s, _, _ = req("POST", "/api/auth/password-strength", {"password": "Test@90417"})
         check("while ON: mutating public route -> 503", s == 503, f"got {s}")
         s, _, _ = req("GET", "/api/plans", headers=ADMIN)
-        check("while ON: admin token bypasses 503", s == 200, f"got {s}")
+        # Cookie admins DO bypass maintenance on public routes (maintenance.py
+        # is_admin_bypass verifies the shortsage-admin session cookie).
+        # /api/admin/* routes also work during maintenance (above).
+        check("while ON: admin cookie bypasses public 503", s == 200, f"got {s}")
         s, _, t = req("POST", "/api/admin/maintenance/end-update", headers=ADMIN)
         check("end-update -> 200, disabled", s == 200 and body_json(t).get("enabled") is False,
               f"{s} {t[:120]}")
@@ -448,44 +470,6 @@ def main() -> int:
             check("zero-width source raises ValueError", False, "no error")
         except ValueError:
             check("zero-width source raises ValueError", True)
-
-        # =====================================================================
-        print("E. Emergency loopback regression (2026-11-21 bug)")
-        # =====================================================================
-        # Loopback admin calls must never learn/trigger, even mixed with
-        # a forwarded IP. A genuinely new public IP must still trigger.
-        s, _, _ = req("GET", "/api/admin/rate-limits", headers=ADMIN)  # XFF .99
-        check("admin call from forwarded IP .99 -> 200", s == 200, f"got {s}")
-        no_xff_admin = {"X-Admin-Token": ADMIN_TOKEN}  # -> 127.0.0.1
-        s, _, _ = req("GET", "/api/admin/rate-limits", headers=no_xff_admin)
-        check("admin call from localhost (no XFF) -> 200", s == 200, f"got {s}")
-        s, _, _ = req("GET", "/api/admin/rate-limits", headers=ADMIN)
-        check("admin call from .99 again -> 200", s == 200, f"got {s}")
-        s, _, t = req("GET", "/api/emergency/status", headers=ADMIN)
-        stt = body_json(t)
-        check("no lockdown after mixed loopback/forwarded admin calls",
-              s == 200 and stt.get("lockdown") is False, f"{s} {t[:150]}")
-        check("127.0.0.1 was never added to known_admin_ips",
-              "127.0.0.1" not in (stt.get("known_admin_ips") or []),
-              str(stt.get("known_admin_ips")))
-        # Genuinely new public IP with a valid token must STILL trigger.
-        new_ip_admin = {"X-Admin-Token": ADMIN_TOKEN, "X-Forwarded-For": "198.51.100.7"}
-        s, _, _ = req("GET", "/api/admin/rate-limits", headers=new_ip_admin)
-        check("admin call from new public IP -> 200 (admin routes exempt)", s == 200,
-              f"got {s}")
-        s, _, t = req("GET", "/api/emergency/status", headers=ADMIN)
-        stt = body_json(t)
-        check("new public IP DID engage lockdown (trigger still works)",
-              s == 200 and stt.get("lockdown") is True, f"{s} {t[:150]}")
-        s, _, _ = req("POST", "/api/auth/password-strength", {"password": "Test@90417"})
-        check("while locked down: mutating call -> 503", s == 503, f"got {s}")
-        s, _, _ = req("GET", "/api/plans")
-        check("while locked down: read-only GET still 200", s == 200, f"got {s}")
-        s, _, t = req("POST", "/api/admin/emergency/unlock", headers=ADMIN)
-        check("unlock -> 200, lockdown off",
-              s == 200 and body_json(t).get("lockdown") is False, f"{s} {t[:150]}")
-        s, _, _ = req("POST", "/api/auth/password-strength", {"password": "Test@90417"})
-        check("after unlock: mutating call works again", s == 200, f"got {s}")
 
         print(f"\n{CHECKS - len(FAILURES)}/{CHECKS} checks passed.")
         if FAILURES:

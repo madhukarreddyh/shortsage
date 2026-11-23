@@ -73,13 +73,83 @@ def _save_json_0600(path: Path, data: dict) -> None:
     os.replace(tmp, path)
 
 
+def _encrypt_oauth_record(record: dict) -> dict:
+    """Encrypt the token fields of the owner's OAuth record before
+    it touches the disk (same Fernet scheme as connections.py)."""
+    from . import connections as connections_mod
+
+    out = dict(record)
+    for field in ("refresh_token", "access_token"):
+        if out.get(field):
+            out[field] = connections_mod.encrypt_token(str(out[field]), DATA_DIR)
+    return out
+
+
+def _decrypt_oauth_record(record: dict) -> dict:
+    """Decrypt the token fields of a loaded OAuth record (in-memory
+    only). Legacy plaintext values pass through unchanged."""
+    from . import connections as connections_mod
+
+    out = dict(record)
+    for field in ("refresh_token", "access_token"):
+        if out.get(field):
+            try:
+                out[field] = connections_mod.decrypt_token(str(out[field]), DATA_DIR)
+            except Exception:  # noqa: BLE001 — a bad token decrypts to '' (re-connect)
+                out[field] = ""
+    return out
+
+
+def _save_oauth(record: dict) -> None:
+    _save_json_0600(OAUTH_PATH, _encrypt_oauth_record(record))
+
+
+def _encrypt_client_record(record: dict) -> dict:
+    """Encrypt the client secret (the client id is not sensitive)."""
+    from . import connections as connections_mod
+
+    out = dict(record)
+    if out.get("client_secret"):
+        out["client_secret"] = connections_mod.encrypt_token(str(out["client_secret"]), DATA_DIR)
+    return out
+
+
+def _decrypt_client_record(record: dict) -> dict:
+    from . import connections as connections_mod
+
+    out = dict(record)
+    if out.get("client_secret"):
+        try:
+            out["client_secret"] = connections_mod.decrypt_token(str(out["client_secret"]), DATA_DIR)
+        except Exception:  # noqa: BLE001 — a bad secret decrypts to '' (re-save the client)
+            out["client_secret"] = ""
+    return out
+
+
+def revoke_token(refresh_token: str) -> bool:
+    """Revoke a refresh token at Google (best effort — returns False
+    when Google cannot be reached; the caller still deletes the
+    local record). Never raises."""
+    clean = (refresh_token or "").strip()
+    if not clean:
+        return False
+    body = urllib.parse.urlencode({"token": clean}).encode()
+    req = urllib.request.Request("https://oauth2.googleapis.com/revoke", data=body, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status == 200
+    except Exception:  # noqa: BLE001 - revoke is best effort
+        return False
+
+
 def get_client() -> dict:
-    """OAuth client id/secret: env first, else the stored file."""
+    """OAuth client id/secret: env first, else the stored file
+    (the secret is encrypted at rest)."""
     client_id = (os.getenv("YOUTUBE_CLIENT_ID") or "").strip()
     client_secret = (os.getenv("YOUTUBE_CLIENT_SECRET") or "").strip()
     if client_id and client_secret:
         return {"client_id": client_id, "client_secret": client_secret}
-    stored = _load_json(CLIENT_PATH)
+    stored = _decrypt_client_record(_load_json(CLIENT_PATH))
     return {
         "client_id": str(stored.get("client_id") or "").strip(),
         "client_secret": str(stored.get("client_secret") or "").strip(),
@@ -92,7 +162,7 @@ def set_client(client_id: str, client_secret: str) -> dict:
     clean_secret = (client_secret or "").strip()
     if not clean_id or not clean_secret:
         raise ValueError("Both client_id and client_secret are required.")
-    _save_json_0600(CLIENT_PATH, {"client_id": clean_id, "client_secret": clean_secret})
+    _save_json_0600(CLIENT_PATH, _encrypt_client_record({"client_id": clean_id, "client_secret": clean_secret}))
     return {"client_id": clean_id}
 
 
@@ -155,18 +225,18 @@ def exchange_code(code: str) -> dict:
         "scope": str(data.get("scope") or SCOPE),
         "stored_at": int(time.time()),
     }
-    _save_json_0600(OAUTH_PATH, record)
+    _save_oauth(record)
     channel = get_channel_title()
     if channel:
         record["channel_title"] = channel
-        _save_json_0600(OAUTH_PATH, record)
+        _save_oauth(record)
     return {"channel_title": channel or ""}
 
 
 def get_oauth() -> dict:
-    """Stored tokens (refresh token never leaves this module except
-    to Google's token endpoint)."""
-    return _load_json(OAUTH_PATH)
+    """Stored tokens, decrypted in memory (refresh token never
+    leaves this module except to Google's token endpoint)."""
+    return _decrypt_oauth_record(_load_json(OAUTH_PATH))
 
 
 def is_connected() -> bool:
@@ -201,7 +271,7 @@ def _credentials():
             raise ValueError("The YouTube connection expired or was revoked — sign in with the channel's Google account again.") from e
         tokens["access_token"] = creds.token or ""
         tokens["expires_at"] = int(time.time()) + 3600
-        _save_json_0600(OAUTH_PATH, tokens)
+        _save_oauth(tokens)
     return creds
 
 
@@ -269,14 +339,15 @@ def exchange_code_for_user(user_email: str, code: str) -> dict:
         "scope": str(data.get("scope") or SCOPE),
     }
     connections_mod.save_youtube(user_email, tokens)
-    channel = ""
+    info = {"id": "", "title": ""}
     try:
-        channel = get_channel_title_for_user(user_email)
+        info = get_channel_info_for_user(user_email)
     except Exception:  # noqa: BLE001 - channel lookup is best effort
-        channel = ""
-    if channel:
-        connections_mod.save_youtube(user_email, tokens, account_name=channel)
-    return {"channel_title": channel}
+        info = {"id": "", "title": ""}
+    if info.get("title"):
+        connections_mod.save_youtube(user_email, tokens, account_name=info["title"],
+                                     account_id=info.get("id") or "")
+    return {"channel_title": info.get("title") or ""}
 
 
 def _proxy_http():
@@ -343,17 +414,28 @@ def _youtube_service(creds):
     return build("youtube", "v3", http=AuthorizedHttp(creds, http=_proxy_http()))
 
 
-def get_channel_title_for_user(user_email: str) -> str:
-    """Best-effort channel title for one user's connected YouTube
-    account ('' when the lookup fails — never raises)."""
+def get_channel_info_for_user(user_email: str) -> dict:
+    """Best-effort channel id + title for one user's connected
+    YouTube account ({'id': '', 'title': ''} when the lookup fails —
+    never raises)."""
     try:
         youtube = _youtube_service(_credentials_for_user(user_email))
         resp = youtube.channels().list(part="snippet", mine=True).execute()
-        resp = youtube.channels().list(part="snippet", mine=True).execute()
         items = resp.get("items") or []
-        return str((items[0].get("snippet") or {}).get("title") or "")
+        if not items:
+            return {"id": "", "title": ""}
+        return {
+            "id": str(items[0].get("id") or ""),
+            "title": str((items[0].get("snippet") or {}).get("title") or ""),
+        }
     except Exception:  # noqa: BLE001 - channel lookup is best effort
-        return ""
+        return {"id": "", "title": ""}
+
+
+def get_channel_title_for_user(user_email: str) -> str:
+    """Best-effort channel title for one user's connected YouTube
+    account ('' when the lookup fails — never raises)."""
+    return get_channel_info_for_user(user_email).get("title") or ""
 
 
 def get_channel_title() -> str:
@@ -379,8 +461,11 @@ def upload_video_as_user(user_email: str, file_path: str, title: str, descriptio
 def _upload_with_credentials(creds, file_path: str, title: str, description: str = "",
                              privacy: str = "private", tags: list | None = None) -> dict:
     """Shared upload core: resumable upload with the given credentials.
-    Returns {video_id, url, title, privacy}. Raises ValueError with
-    plain words on failure."""
+    Returns {video_id, url, title, privacy, actual_privacy}.
+    ``actual_privacy`` is what YouTube really set (an app awaiting
+    approval may be forced to private even when public was asked
+    for) — the caller must compare it with the requested privacy.
+    Raises ValueError with plain words on failure."""
     clean_title = (title or "ShortSage clip").strip()[:100] or "ShortSage clip"
     clean_privacy = privacy if privacy in PRIVACY_OPTIONS else "private"
     if not os.path.isfile(file_path):
@@ -412,11 +497,13 @@ def _upload_with_credentials(creds, file_path: str, title: str, description: str
     video_id = str((response or {}).get("id") or "")
     if not video_id:
         raise ValueError("YouTube upload finished but returned no video id.")
+    actual_privacy = str(((response or {}).get("status") or {}).get("privacyStatus") or clean_privacy)
     return {
         "video_id": video_id,
         "url": f"https://youtu.be/{video_id}",
         "title": clean_title,
         "privacy": clean_privacy,
+        "actual_privacy": actual_privacy,
     }
 
 

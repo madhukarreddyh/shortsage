@@ -1,10 +1,19 @@
 'use client';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   fetchPlans, fetchSubscription, fetchPaymentGateways, createPaymentOrder, fetchPaymentOrder,
-  finalizePaymentOrder, fetchMyBetaFeatures,
-  type Plan, type SubscriptionInfo, type PaymentGatewayInfo, type PaymentOrderResult, type BetaFeature,
+  finalizePaymentOrder, fetchMyBetaFeatures, resolveCurrency,
+  fetchActiveOffers, fetchBillingMe, loadRazorpayCheckout, subscribeBilling, verifyBillingCheckout,
+  adminMe,
+  type BillingMe, type Plan, type SubscriptionInfo, type PaymentGatewayInfo, type PaymentOrderResult, type BetaFeature,
 } from '@/lib/api';
+import PricingGrid from '@/components/pricing/PricingGrid';
+import OrderSummary from '@/components/pricing/OrderSummary';
+import StickyPayBar from '@/components/pricing/StickyPayBar';
+import CompareTable from '@/components/pricing/CompareTable';
+import FaqAccordion from '@/components/pricing/FaqAccordion';
+import PricingCta from '@/components/pricing/PricingCta';
+import { formatMoney, isFreePlan, planTotal, type Billing, type Currency } from '@/components/pricing/pricing-utils';
 
 /** Upgrade / pay for a plan — SERVER-ONLY pricing. The page only
  *  displays prices the server returns (plans + order responses) and
@@ -12,12 +21,18 @@ import {
  *  computes, sends or trusts an amount, price, currency or discount
  *  from the client. One fresh Idempotency-Key is generated per
  *  checkout attempt and reused only when retrying that same attempt.
- *  Test/sandbox mode only: no real payment is taken here. */
+ *  Test/sandbox mode only: no real payment is taken here.
+ *
+ *  Gateways shown are only the ones that are configured AND enabled
+ *  AND accept the user's currency (India/INR: the INR gateways;
+ *  international/USD: Stripe + PayPal). */
 export default function UpgradePage() {
   const [plans, setPlans] = useState<Plan[] | null>(null);
   const [sub, setSub] = useState<SubscriptionInfo | null>(null);
   const [gateways, setGateways] = useState<PaymentGatewayInfo[] | null>(null);
-  const [billing, setBilling] = useState<'monthly' | 'yearly'>('monthly');
+  const [billing, setBilling] = useState<Billing>('monthly');
+  const [currency, setCurrency] = useState<Currency>('INR');
+  const [isAdmin, setIsAdmin] = useState(false);
   const [planSlug, setPlanSlug] = useState('');
   const [gateway, setGateway] = useState('');
   const [phone, setPhone] = useState('');
@@ -28,6 +43,21 @@ export default function UpgradePage() {
   const [order, setOrder] = useState<PaymentOrderResult | null>(null);
   const [orderStatus, setOrderStatus] = useState('');
   const [betaFeatures, setBetaFeatures] = useState<BetaFeature[] | null>(null);
+  const [offerActive, setOfferActive] = useState(false);
+  const [billingMe, setBillingMe] = useState<BillingMe | null>(null);
+  const [subscribeBusy, setSubscribeBusy] = useState(false);
+  const [subscribeStatus, setSubscribeStatus] = useState<'idle' | 'checkout' | 'activating' | 'active' | 'failed'>('idle');
+  const [subscribeMsg, setSubscribeMsg] = useState('');
+
+  // Launch offer: the order summary shows the "first month free"
+  // hint while the server says an offer is active. The offer itself
+  // is applied server-side at order creation — this only decides
+  // whether the hint is shown.
+  useEffect(() => {
+    fetchActiveOffers()
+      .then((offers) => setOfferActive(offers.some((o) => o.kind === 'first_yearly_month_free')))
+      .catch(() => setOfferActive(false));
+  }, []);
 
   useEffect(() => {
     // Beta features are a separate, best-effort load: a failure here
@@ -42,21 +72,39 @@ export default function UpgradePage() {
     })();
   }, []);
 
+  // Currency + plans resolve together: the single resolver
+  // (locked country > region choice > IP geo > timezone > INR)
+  // picks the currency, and the plans are fetched FOR that
+  // country — the server nulls the other currency's prices, so
+  // the page can only ever show this currency.
   useEffect(() => {
     (async () => {
       try {
-        const [p, s, g] = await Promise.all([fetchPlans(), fetchSubscription(), fetchPaymentGateways()]);
+        const resolved = await resolveCurrency();
+        setCurrency(resolved.currency);
+        const [p, s, g] = await Promise.all([fetchPlans(resolved.country), fetchSubscription(), fetchPaymentGateways()]);
         setPlans(p);
         setSub(s);
         setGateways(g);
-        const current = s.plan_slug || 'starter';
-        setPlanSlug(current);
-        const firstConfigured = g.find((x) => x.configured);
-        if (firstConfigured) setGateway(firstConfigured.gateway);
+        setPlanSlug(s.plan_slug || 'starter');
+        // Razorpay subscription state (tolerant — a failure here
+        // must never block the plans).
+        try {
+          setBillingMe(await fetchBillingMe());
+        } catch {
+          setBillingMe(null);
+        }
       } catch (e) {
         setError(e instanceof Error ? e.message : 'Could not load plans.');
       }
     })();
+  }, []);
+
+  // Admin-only: the "no gateway configured" help line is shown only
+  // to an admin. A best-effort adminMe() — a 401 just means "not an
+  // admin" and is not an error.
+  useEffect(() => {
+    adminMe().then(() => setIsAdmin(true)).catch(() => setIsAdmin(false));
   }, []);
 
   // Return from PayPal / PhonePe: the server captures the payment
@@ -83,6 +131,24 @@ export default function UpgradePage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Only gateways that are configured AND enabled AND accept the
+  // user's currency are ever offered. Unconfigured or disabled
+  // gateways are not listed at all.
+  const availableGateways = useMemo(
+    () => (gateways ?? []).filter((g) => g.configured && g.enabled !== false && g.currencies.includes(currency)),
+    [gateways, currency],
+  );
+
+  // Keep the picked gateway valid as the list changes (currency
+  // resolving, admin toggling a gateway off). Defaults to the first
+  // available gateway.
+  useEffect(() => {
+    if (!gateways) return;
+    if (!availableGateways.some((g) => g.gateway === gateway)) {
+      setGateway(availableGateways[0]?.gateway ?? '');
+    }
+  }, [availableGateways, gateway, gateways]);
+
   function pickPlan(slug: string) {
     setPlanSlug(slug);
     setOrder(null);
@@ -101,7 +167,7 @@ export default function UpgradePage() {
     setMessage('');
   }
 
-  function pickBilling(b: 'monthly' | 'yearly') {
+  function pickBilling(b: Billing) {
     setBilling(b);
     setOrder(null);
     setOrderStatus('');
@@ -115,8 +181,15 @@ export default function UpgradePage() {
     // A disabled plan is still listed, but the upgrade click must say
     // so plainly. The server enforces the same rule (payments.py).
     const sel = (plans ?? []).find((p) => p.slug === planSlug) ?? null;
-    if (sel && !sel.enabled) {
+    if (sel && !sel.is_active) {
       setError('This plan is disabled. Please choose another plan.');
+      setMessage('');
+      return;
+    }
+    // A "contact" plan is never checked out — it goes to the
+    // contact form. The server refuses such orders too.
+    if (sel && sel.pricing_mode === 'contact') {
+      setError('This plan is sold by talking to us — please use the contact form instead of checkout.');
       setMessage('');
       return;
     }
@@ -137,6 +210,70 @@ export default function UpgradePage() {
     setBusy(false);
   }
 
+  /** Subscribe with Razorpay (auto-renew): create the subscription
+   *  server-side, open Razorpay Checkout with the subscription id,
+   *  verify the checkout, then poll /billing/me until the webhook
+   *  activates the plan ("Activating your plan..."). The plan is
+   *  granted only by the webhook — never by this page. */
+  async function subscribeWithRazorpay() {
+    if (!planSlug) return;
+    setSubscribeBusy(true);
+    setSubscribeStatus('checkout');
+    setSubscribeMsg('');
+    setError('');
+    try {
+      const sub = await subscribeBilling(planSlug, billing);
+      const Razorpay = await loadRazorpayCheckout();
+      if (!Razorpay) throw new Error('Razorpay Checkout could not be loaded. Please try again.');
+      const rzp = new Razorpay({
+        key: sub.key_id,
+        subscription_id: sub.razorpay_subscription_id,
+        name: 'ShortSage',
+        description: `${selected?.name ?? planSlug} — ${billing} subscription (auto-renews)`,
+        handler: async (resp: { razorpay_payment_id: string; razorpay_subscription_id: string; razorpay_signature: string }) => {
+          try {
+            await verifyBillingCheckout(resp.razorpay_payment_id, resp.razorpay_subscription_id, resp.razorpay_signature);
+            setSubscribeStatus('activating');
+            setSubscribeMsg('Payment received, activating your plan...');
+            // Poll until the webhook activates the subscription
+            // (up to ~30s); a slow webhook just means waiting longer.
+            let active = false;
+            for (let i = 0; i < 15; i++) {
+              await new Promise((r) => setTimeout(r, 2000));
+              try {
+                const me = await fetchBillingMe();
+                setBillingMe(me);
+                if (me.subscription?.status === 'active' && me.plan_slug === planSlug) {
+                  active = true;
+                  break;
+                }
+              } catch {
+                /* keep polling */
+              }
+            }
+            if (active) {
+              setSubscribeStatus('active');
+              setSubscribeMsg('Your plan is now active — it renews automatically.');
+            } else {
+              setSubscribeStatus('activating');
+              setSubscribeMsg('Payment received — activation is taking longer than usual. Check your profile in a moment; the plan activates once the payment is confirmed.');
+            }
+          } catch (e) {
+            setSubscribeStatus('failed');
+            setSubscribeMsg(e instanceof Error ? e.message : 'Could not verify the payment. Please try again.');
+          }
+          setSubscribeBusy(false);
+        },
+        modal: { ondismiss: () => { setSubscribeBusy(false); if (subscribeStatus === 'checkout') setSubscribeStatus('idle'); } },
+      });
+      rzp.open();
+    } catch (e) {
+      setSubscribeStatus('failed');
+      setSubscribeMsg(e instanceof Error ? e.message : 'Could not start the subscription. Please try again.');
+      setSubscribeBusy(false);
+    }
+  }
+
   async function refreshOrder() {
     if (!order) return;
     setBusy(true); setError('');
@@ -149,191 +286,251 @@ export default function UpgradePage() {
     setBusy(false);
   }
 
-  function priceLine(plan: Plan): string {
-    if (billing === 'yearly' && plan.yearly_enabled) {
-      return `₹${plan.yearly_monthly_inr} / $${plan.yearly_monthly_usd} per month, billed yearly (₹${plan.yearly_total_inr} / $${plan.yearly_total_usd})`;
-    }
-    return `₹${plan.price_inr} / $${plan.price_usd} per month`;
-  }
-
   if (!plans || !sub || !gateways) {
     return (
-      <div>
-        <h1 className="text-2xl font-bold md:text-3xl">Upgrade plan</h1>
+      <div className="pb-24 md:pb-0">
+        <h1 className="page-title">Upgrade plan</h1>
         {error
-          ? <p role="alert" className="mt-4 rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-300">{error}</p>
-          : <p className="mt-4 text-gray-400">Loading plans…</p>}
+          ? <p role="alert" className="alert-bad mt-4">{error}</p>
+          : <p className="text-muted mt-4">Loading plans…</p>}
       </div>
     );
   }
 
   const selected = plans.find((p) => p.slug === planSlug) ?? null;
-  const isFree = selected !== null && selected.price_inr === 0 && selected.price_usd === 0;
+  const isFree = selected !== null && isFreePlan(selected);
+  const isContact = selected !== null && selected.pricing_mode === 'contact';
   const isCurrent = selected !== null && sub.plan_slug === selected.slug && sub.billing === billing;
-  const configuredGateways = gateways.filter((g) => g.configured);
-  const selectedGateway = gateways.find((g) => g.gateway === gateway) ?? null;
+  const canPay = selected !== null && !isFree && !isContact && !isCurrent && selected.is_active
+    && availableGateways.length > 0 && gateway !== '';
+  const totalLabel = selected
+    ? (isContact ? 'Custom pricing' : isFree ? 'Free' : formatMoney(planTotal(selected, billing, currency), currency))
+    : '';
 
   return (
-    <div>
-      <h1 className="text-2xl font-bold md:text-3xl">Upgrade plan</h1>
-      <p className="mt-1 text-gray-400">
-        Your current plan is <strong className="text-gray-200">{sub.plan_name}</strong>
-        {sub.billing ? ` (${sub.billing})` : ''}. Prices below come from the server — what you pay is decided by the server, never by this page.
-      </p>
+    <div className="pb-24 md:pb-0">
+      <div className="pricing-section rounded-2xl p-4 sm:p-6">
+        <h1 className="page-title">Upgrade plan</h1>
+        <p className="lede mt-1">Start free. Upgrade when you need more.</p>
+        <p className="text-muted mt-1 text-sm">
+          Your plan gives you a set number of processing minutes each week. Unused minutes do not roll over — weekly minutes reset
+          at the start of your billing-anchored week.
+        </p>
+        <p className="text-muted mt-1 text-sm">
+          Your current plan is <strong>{sub.plan_name}</strong>
+          {sub.billing ? ` (${sub.billing})` : ''}. Prices below come from the server — what you pay is decided by the server, never by this page.
+        </p>
 
-      {error && <p role="alert" className="mt-4 rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-300">{error}</p>}
-      {message && <p role="status" className="mt-4 rounded-lg border border-green-500/40 bg-green-500/10 p-3 text-sm text-green-300">{message}</p>}
+        {error && <p role="alert" className="alert-bad mt-4">{error}</p>}
+        {message && <p role="status" className="alert-ok mt-4">{message}</p>}
 
-      <div className="mt-6 flex gap-2" role="group" aria-label="Billing period">
-        <button type="button" onClick={() => pickBilling('monthly')} className={billing === 'monthly' ? 'btn-primary' : 'btn-ghost'} aria-pressed={billing === 'monthly'}>Monthly</button>
-        <button type="button" onClick={() => pickBilling('yearly')} className={billing === 'yearly' ? 'btn-primary' : 'btn-ghost'} aria-pressed={billing === 'yearly'}>
-          Yearly{plans.some((p) => p.yearly_enabled && p.yearly_discount_pct > 0) ? ` — save up to ${Math.max(...plans.map((p) => p.yearly_discount_pct))}%` : ''}
-        </button>
-      </div>
-
-      <div className="mt-4 grid gap-4 md:grid-cols-2 lg:grid-cols-4">
-        {plans.map((plan) => {
-          const active = plan.slug === planSlug;
-          const current = sub.plan_slug === plan.slug;
-          return (
-            <button
-              key={plan.slug}
-              type="button"
-              onClick={() => pickPlan(plan.slug)}
-              aria-pressed={active}
-              className={`card p-5 text-left transition ${active ? 'border-[#7C3AED] ring-1 ring-[#7C3AED]' : 'hover:border-[#7C3AED]/60'} ${plan.enabled ? '' : 'opacity-60'}`}
-            >
-              <p className="font-semibold text-white">{plan.name}{current ? ' (current)' : ''}{!plan.enabled && (
-                <span className="ml-2 rounded-full bg-gray-600 px-2 py-0.5 align-middle text-[11px] font-semibold text-white">Disabled</span>
-              )}</p>
-              <p className="mt-2 text-lg font-bold text-white">{priceLine(plan)}</p>
-              {billing === 'yearly' && plan.yearly_enabled && plan.yearly_discount_pct > 0 && (
-                <p className="mt-1 text-xs font-semibold text-green-300">Save {plan.yearly_discount_pct}% with yearly billing</p>
-              )}
-              <p className="mt-2 text-sm text-gray-400">{plan.minutes_monthly} min / month · {plan.clips_per_month} clips / month</p>
-              <p className="mt-1 text-sm text-gray-400">Up to {plan.clips_per_video} clips per video · {plan.quality}</p>
-              {(plan.features ?? []).slice(0, 3).map((f) => (
-                <p key={f} className="mt-1 text-xs text-gray-500">• {f}</p>
-              ))}
-            </button>
-          );
-        })}
-      </div>
-
-      {(betaFeatures ?? []).length > 0 && (
-        <section className="card mt-6 p-6" aria-label="Beta features you are testing">
-          <h2 className="text-lg font-semibold">Beta features you&rsquo;re testing</h2>
-          <p className="mt-1 text-sm text-gray-400">
-            Early access to features still being tried out. A feature marked Beta is still being tested;
-            one without the badge has been released to everyone.
-          </p>
-          <ul className="mt-4 space-y-3">
-            {betaFeatures!.map((f) => (
-              <li key={f.id} className="rounded-lg border border-white/10 bg-white/[0.03] p-4">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-semibold text-white">{f.name}</span>
-                  {f.status === 'beta' && (
-                    <span className="rounded-full bg-violet-600 px-2 py-0.5 text-[11px] font-semibold text-white">Beta</span>
-                  )}
-                </div>
-                {f.description && <p className="mt-1 text-sm text-gray-400">{f.description}</p>}
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
-
-      <div className="card mt-6 p-6">
-        <h2 className="text-lg font-semibold">Pay with</h2>
-        {configuredGateways.length === 0 && (
-          <p className="mt-2 text-sm text-amber-300">No payment gateway is configured yet — the admin needs to add gateway keys in the admin panel before anyone can pay.</p>
-        )}
-        <div className="mt-3 space-y-2">
-          {gateways.map((g) => (
-            <label key={g.gateway} className={`flex items-start gap-3 rounded-lg border p-3 text-sm ${g.configured ? 'border-[#262B3D] cursor-pointer' : 'border-[#262B3D] opacity-60'}`}>
-              <input
-                type="radio"
-                name="gateway"
-                value={g.gateway}
-                checked={gateway === g.gateway}
-                disabled={!g.configured}
-                onChange={() => pickGateway(g.gateway)}
-                className="mt-1"
-              />
-              <span>
-                <strong>{g.name}</strong>
-                <span className="text-gray-400"> — {g.currencies.join(', ')}{g.configured ? '' : ' · not configured'}</span>
-              </span>
-            </label>
-          ))}
+        <div className="mt-6">
+          <PricingGrid
+            plans={plans}
+            currency={currency}
+            mode="dashboard"
+            currentSlug={sub.plan_slug}
+            currentBilling={sub.billing}
+            selectedSlug={planSlug}
+            onSelect={pickPlan}
+            onBillingChange={pickBilling}
+          />
         </div>
 
-        {gateway === 'easybuzz' && (
-          <div className="mt-3">
-            <label className="label" htmlFor="upgrade-phone">Phone number (required by Easybuzz)</label>
-            <input
-              id="upgrade-phone"
-              className="input"
-              type="tel"
-              value={phone}
-              onChange={(e) => setPhone(e.target.value)}
-              placeholder="10-digit mobile number"
-              autoComplete="tel"
-            />
-            <p className="mt-1 text-xs text-gray-500">Easybuzz needs a phone number to start the payment. It is sent to the server only — never used for pricing.</p>
-          </div>
+        {(betaFeatures ?? []).length > 0 && (
+          <section className="pricing-card mt-6 p-6" aria-label="Beta features you are testing">
+            <h2 className="section-title">Beta features you&rsquo;re testing</h2>
+            <p className="text-muted mt-1 text-sm">
+              Early access to features still being tried out. A feature marked Beta is still being tested;
+              one without the badge has been released to everyone.
+            </p>
+            <ul className="mt-4 space-y-3">
+              {betaFeatures!.map((f) => (
+                <li key={f.id} className="rounded-[10px] border border-[color:var(--ss-line)] bg-[color:var(--ss-raised)] p-4">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold">{f.name}</span>
+                    {f.status === 'beta' && (
+                      <span className="chip chip-brand">Beta</span>
+                    )}
+                  </div>
+                  {f.description && <p className="text-muted mt-1 text-sm">{f.description}</p>}
+                </li>
+              ))}
+            </ul>
+          </section>
         )}
 
-        {selected && !selected.enabled && (
-          <p role="alert" className="mt-5 rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-300">This plan is disabled. Please choose another plan.</p>
-        )}
-        {selected && !isFree && !isCurrent && (
-          <button id="checkout-pay" className="btn-primary mt-5" onClick={() => checkout(false)} disabled={busy || !gateway || !selectedGateway?.configured}>
-            {busy ? 'Creating order…' : `Pay for ${selected.name} (${billing})`}
-          </button>
-        )}
-        {selected && isFree && (
-          <p className="mt-5 text-sm text-gray-300">The {selected.name} plan is free — no payment needed.</p>
-        )}
-        {selected && isCurrent && (
-          <p className="mt-5 text-sm text-gray-300">This is your current plan{ billing === sub.billing ? '' : ' — pick the other billing period above to switch billing'}. Pick a different plan to upgrade.</p>
-        )}
-        {order && (
-          <div className="mt-5 rounded-lg border border-[#262B3D] p-4">
-            <p className="text-sm font-semibold text-white">Order {order.order.order_id}</p>
-            <p className="mt-1 text-sm text-gray-300">
-              Amount (from the server): <strong className="text-white">{order.order.amount_major} {order.order.currency}</strong>
-              {' · '}Status: <strong className="text-white">{orderStatus || order.order.status}</strong>
-              {' · '}Gateway: {order.gateway_used ?? order.order.gateway}
+        {isContact ? (
+          <div className="pricing-card mt-6 p-6" id="contact-section">
+            <h2 className="section-title">Talk to us</h2>
+            <p className="text-muted mt-2 text-sm">
+              {selected?.name} is custom-priced for agencies, teams and high-volume creators — there is no checkout
+              for this plan. Tell us how much video you process and we will reply within 1 to 2 working days.
             </p>
-            {order.fallback_used && (
-              <p className="mt-1 text-sm text-amber-300">
-                Your picked gateway ({order.requested_gateway}) was not available, so this order was placed with {order.gateway_used} instead.
-              </p>
-            )}
-            {order.order.gateway_order_id && (
-              <p className="mt-1 text-xs text-gray-500">Gateway order: {order.order.gateway_order_id}</p>
-            )}
-            {(typeof order.checkout.approve_url === 'string' || typeof order.checkout.redirect_url === 'string' || typeof order.checkout.pay_url === 'string') && (
-              <p className="mt-3">
-                <a
-                  className="btn-primary inline-block"
-                  href={String(order.checkout.approve_url ?? order.checkout.redirect_url ?? order.checkout.pay_url)}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  Continue to payment
-                </a>
-              </p>
-            )}
-            <p className="mt-2 text-xs text-gray-500">Test mode — no real payment is taken. The plan activates only after a verified payment. If the payment page did not open or the submit failed, press “Try again” — it reuses the same order instead of creating a second one.</p>
-            <div className="mt-3 flex gap-2">
-              <button type="button" className="btn-ghost" onClick={() => checkout(true)} disabled={busy}>Try again (same order)</button>
-              <button type="button" className="btn-ghost" onClick={refreshOrder} disabled={busy}>Refresh order status</button>
-            </div>
+            <a href={`/contact?plan=${selected?.slug ?? 'business'}`} className="btn-brand mt-5 inline-flex justify-center">
+              Contact us
+            </a>
           </div>
+        ) : (
+        <div className="pricing-card mt-6 p-6" id="payment-section">
+          <h2 className="section-title">Pay with</h2>
+          {availableGateways.length === 0 ? (
+            <div className="mt-3">
+              <p className="text-muted text-sm">Payments are opening soon.</p>
+              {isAdmin && (
+                <p className="text-warn mt-1 text-sm">No payment gateway is enabled and configured for {currency} yet — add gateway keys in /handrika/payments and switch the gateway on.</p>
+              )}
+            </div>
+          ) : (
+            <div className="mt-3 space-y-2" role="radiogroup" aria-label="Payment gateway">
+              {availableGateways.map((g) => (
+                <label key={g.gateway} className="flex cursor-pointer items-start gap-3 rounded-[10px] border border-[color:var(--ss-line)] p-3 text-sm hover:border-[color:var(--ss-ember)]">
+                  <input
+                    type="radio"
+                    name="gateway"
+                    value={g.gateway}
+                    checked={gateway === g.gateway}
+                    onChange={() => pickGateway(g.gateway)}
+                    className="mt-1 accent-[color:var(--ss-ember)]"
+                  />
+                  <span>
+                    <strong>{g.name}</strong>
+                    <span className="text-muted"> — {g.currencies.join(', ')}</span>
+                  </span>
+                </label>
+              ))}
+            </div>
+          )}
+
+          {gateway === 'easybuzz' && (
+            <div className="mt-4">
+              <label className="field-label" htmlFor="upgrade-phone">Phone number (required by Easybuzz)</label>
+              <input
+                id="upgrade-phone"
+                className="field"
+                type="tel"
+                value={phone}
+                onChange={(e) => setPhone(e.target.value)}
+                placeholder="10-digit mobile number"
+                autoComplete="tel"
+              />
+              <p className="text-faint mt-1 text-xs">Easybuzz needs a phone number to start the payment. It is sent to the server only — never used for pricing.</p>
+            </div>
+          )}
+
+          <div className="mt-5">
+            <OrderSummary plan={selected} billing={billing} currency={currency} order={order} offerActive={offerActive} />
+          </div>
+
+          {currency === 'INR' && billingMe?.razorpay_configured && selected && !isFree && !isContact && !isCurrent && (
+            <div className="mt-5 rounded-[10px] border border-[color:var(--ss-line)] p-4">
+              <p className="text-sm font-semibold">Subscribe with Razorpay — auto-renews</p>
+              <p className="text-muted mt-1 text-sm">
+                Your plan renews automatically. You can cancel anytime. Banks may send a notice before each charge.
+              </p>
+              <button
+                type="button"
+                className="btn-brand mt-3"
+                disabled={subscribeBusy || subscribeStatus === 'active'}
+                onClick={subscribeWithRazorpay}
+              >
+                {subscribeBusy
+                  ? (subscribeStatus === 'activating' ? 'Activating your plan…' : 'Opening Razorpay…')
+                  : subscribeStatus === 'active'
+                    ? 'Subscribed — plan active'
+                    : `Subscribe to ${selected.name} (${billing})`}
+              </button>
+              {subscribeMsg && (
+                <p role="status" className={`mt-2 text-sm ${subscribeStatus === 'failed' ? 'text-red-300' : 'text-[var(--ss-muted)]'}`}>
+                  {subscribeMsg}
+                  {subscribeStatus === 'failed' && (
+                    <button type="button" className="ml-2 underline" onClick={subscribeWithRazorpay}>Try again</button>
+                  )}
+                </p>
+              )}
+            </div>
+          )}
+          {currency === 'INR' && billingMe && !billingMe.razorpay_configured && selected && !isFree && !isContact && (
+            <p className="text-muted mt-5 text-sm">Razorpay subscriptions are opening soon — the one-time payment options above still work.</p>
+          )}
+
+          {selected && !selected.is_active && (
+            <p role="alert" className="alert-bad mt-5">This plan is disabled. Please choose another plan.</p>
+          )}
+          {selected && !isFree && !isCurrent && (
+            <button id="checkout-pay" className="btn-brand mt-5" onClick={() => checkout(false)} disabled={busy || !canPay}>
+              {busy ? 'Creating order…' : `Pay for ${selected.name} (${billing})`}
+            </button>
+          )}
+          {selected && isFree && !isCurrent && (
+            <p className="text-muted mt-5 text-sm">The {selected.name} plan is free — no payment needed.</p>
+          )}
+          {selected && isCurrent && (
+            <p className="text-muted mt-5 text-sm">This is your current plan. Pick a different plan — or the other billing period above — to change it.</p>
+          )}
+          {order && (
+            <div className="mt-5 rounded-[10px] border border-[color:var(--ss-line)] p-4">
+              <p className="text-sm font-semibold">Order {order.order.order_id}</p>
+              <p className="text-muted mt-1 text-sm">
+                Amount (from the server): <strong>{order.order.amount_major} {order.order.currency}</strong>
+                {' · '}Status: <strong>{orderStatus || order.order.status}</strong>
+                {' · '}Gateway: {order.gateway_used ?? order.order.gateway}
+              </p>
+              {order.fallback_used && (
+                <p className="text-warn mt-1 text-sm">
+                  Your picked gateway ({order.requested_gateway}) was not available, so this order was placed with {order.gateway_used} instead.
+                </p>
+              )}
+              {order.order.gateway_order_id && (
+                <p className="text-faint mt-1 text-xs">Gateway order: {order.order.gateway_order_id}</p>
+              )}
+              {(typeof order.checkout.approve_url === 'string' || typeof order.checkout.redirect_url === 'string' || typeof order.checkout.pay_url === 'string') && (
+                <p className="mt-3">
+                  <a
+                    className="btn-brand inline-block"
+                    href={String(order.checkout.approve_url ?? order.checkout.redirect_url ?? order.checkout.pay_url)}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Continue to payment
+                  </a>
+                </p>
+              )}
+              <p className="text-faint mt-2 text-xs">Test mode — no real payment is taken. The plan activates only after a verified payment. If the payment page did not open or the submit failed, press “Try again” — it reuses the same order instead of creating a second one.</p>
+              <div className="mt-3 flex gap-2">
+                <button type="button" className="btn-outline" onClick={() => checkout(true)} disabled={busy}>Try again (same order)</button>
+                <button type="button" className="btn-outline" onClick={refreshOrder} disabled={busy}>Refresh order status</button>
+              </div>
+            </div>
+          )}
+        </div>
         )}
       </div>
+
+      <CompareTable plans={plans} />
+      <FaqAccordion plans={plans} gateways={gateways ?? []} />
+      <PricingCta mode="dashboard" />
+
+      {selected && isContact && !isCurrent && (
+        <StickyPayBar
+          planName={selected.name}
+          totalLabel={totalLabel}
+          disabled={false}
+          busy={false}
+          onPay={() => {}}
+          actionLabel="Contact us"
+          actionHref={`/contact?plan=${selected.slug}`}
+        />
+      )}
+      {selected && !isFree && !isContact && !isCurrent && (
+        <StickyPayBar
+          planName={`${selected.name} (${billing})`}
+          totalLabel={totalLabel}
+          disabled={!canPay}
+          busy={busy}
+          onPay={() => checkout(false)}
+        />
+      )}
     </div>
   );
 }

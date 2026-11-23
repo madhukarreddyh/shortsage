@@ -18,6 +18,7 @@ the API server use SEPARATE temp dirs — the unit part stores fake
 tokens, the server part stays unconnected on purpose.
 """
 
+import hashlib
 import json
 import math
 import os
@@ -32,7 +33,40 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 PORT = 8149
 BASE = f"http://127.0.0.1:{PORT}"
-ADMIN = "test123"
+ADMIN_TOKEN = "test123"
+# Admin auth is cookie-only (D1): ADMIN gains the session cookie
+# from admin_login() once the server is up — never an X-Admin-Token
+# header (that path is gone).
+ADMIN = {}
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password. The server
+    writes it to SHORTSAGE_ADMIN_DATA_DIR on first start."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
 
 passed = 0
 failed = 0
@@ -145,14 +179,28 @@ def kill_stale_server(port):
     time.sleep(1)
 
 
-def start_server(tiktok_dir, conn_dir):
+def start_server(tiktok_dir, conn_dir, usage_dir):
+    admin_tmpdir = tempfile.mkdtemp(prefix="tiktok_admin_")
     env = dict(os.environ)
-    env["ADMIN_TOKEN"] = ADMIN
+    env["ADMIN_TOKEN"] = ADMIN_TOKEN
+    env["SHORTSAGE_ADMIN_DATA_DIR"] = admin_tmpdir
+    env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
     env["SUPABASE_URL"] = ""
     env["SUPABASE_ANON_KEY"] = ""
     env["SUPABASE_SERVICE_KEY"] = ""
     env["SHORTSAGE_TIKTOK_DATA_DIR"] = tiktok_dir
     env["SHORTSAGE_CONNECTIONS_DATA_DIR"] = conn_dir
+    # Isolate the usage-limits stores (render_log.json, usage_ledger.json):
+    # without this the server reads the LIVE backend/data/render_log.json,
+    # and the render safety check keys off the caller's identity email —
+    # the shared test@shortsage.dev (Starter, 600 render-sec/day) had
+    # already used 639.7s today from other suites, so POST /render
+    # failed 422 RENDER_TIME_BUDGET and every downstream check
+    # (render-done, has-clip, the three publish checks on an empty
+    # clip_id -> 404) cascaded from it. Same pattern as
+    # test_safety_limits / test_daily_weekly_limits.
+    env["SHORTSAGE_USAGE_LIMITS_DATA_DIR"] = usage_dir
+    env["SHORTSAGE_TOPUPS_DATA_DIR"] = usage_dir
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",
          "--port", str(PORT)],
@@ -426,17 +474,18 @@ def main():
 
     print("== api: fresh server on :8149 ==")
     kill_stale_server(PORT)
-    with tempfile.TemporaryDirectory() as td_api, tempfile.TemporaryDirectory() as td_conn_api:
-        proc = start_server(td_api, td_conn_api)
+    with tempfile.TemporaryDirectory() as td_api, tempfile.TemporaryDirectory() as td_conn_api, tempfile.TemporaryDirectory() as td_usage_api:
+        proc = start_server(td_api, td_conn_api, td_usage_api)
         try:
             code, h = req("GET", "/api/health")
             check("api-health", code == 200, f"{code} {h}")
+            check("admin-login-cookie", admin_login())
 
             code, st = req("GET", "/api/publish/tiktok/status")
             check("api-status-unconfigured", code == 200 and st.get("connected") is False
                   and st.get("client_configured") is False, json.dumps(st))
 
-            hdrs = {"X-Admin-Token": ADMIN}
+            hdrs = ADMIN
             code, body = req("POST", "/api/admin/publish/tiktok/client",
                              {"client_key": "awa6c5dfuk57uuqa", "client_secret": "test-secret-not-real"})
             check("api-client-401-no-token", code in (401, 403), f"{code}")
@@ -483,11 +532,20 @@ def main():
             check("api-analyze-202", code == 202, f"{code} {an}")
             job = wait_job((an.get("job") or {}).get("id", ""))
             check("api-analyze-done", job.get("status") == "done", json.dumps(job)[:200])
-            code, ren = req("POST", f"/api/projects/{pid}/render", {})
+            code, ren = req("POST", f"/api/projects/{pid}/render", {},
+                            headers={"X-User-Email": "tiktok@test.com"})
             check("api-render-202", code == 202, f"{code} {ren}")
-            job = wait_job((ren.get("job") or {}).get("id", ""))
+            # Render as the project owner (tiktok@test.com, like the
+            # upload/analyze calls above): the render safety check,
+            # plan and credits all key off the identity email, so the
+            # shared default test@shortsage.dev must not be used here.
+            # If the accept failed there is no job id — fail fast
+            # instead of polling an empty id for the full 300 s.
+            render_job_id = (ren.get("job") or {}).get("id", "")
+            job = wait_job(render_job_id) if render_job_id else {}
             check("api-render-done", job.get("status") == "done", json.dumps(job)[:200])
-            code, clips = req("GET", f"/api/projects/{pid}/clips")
+            code, clips = req("GET", f"/api/projects/{pid}/clips",
+                              headers={"X-User-Email": "tiktok@test.com"})
             clip_list = clips.get("clips", []) if isinstance(clips, dict) else []
             check("api-has-clip", len(clip_list) > 0, json.dumps(clips)[:200])
             clip_id = clip_list[0].get("id", "") if clip_list else ""

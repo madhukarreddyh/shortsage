@@ -12,5 +12,5 @@ const items = [
   { icon: ShieldCheck, t: 'Private by default', d: 'Private storage, signed download URLs, and automatic deletion after your plan retention period.' },
 ];
 export default function Features() {
-  return (<div className="mx-auto max-w-6xl px-4 py-14"><h1 className="text-3xl font-bold md:text-4xl">AI Video Repurposing Features</h1><p className="mt-3 max-w-2xl text-gray-400">Everything in the pipeline is real: transcription, AI selection, FFmpeg rendering and validated MP4 output.</p><div className="mt-8 grid gap-4 md:grid-cols-2">{items.map((i) => (<article key={i.t} className="card p-6"><i.icon className="text-violet-400" /><h2 className="mt-3 text-lg font-semibold">{i.t}</h2><p className="mt-1 text-gray-400">{i.d}</p></article>))}</div></div>);
+  return (<div className="mx-auto max-w-6xl px-4 py-6"><h1 className="page-title md:text-4xl">AI Video Repurposing Features</h1><p className="mt-3 max-w-2xl text-[var(--ss-muted)]">Everything in the pipeline is real: transcription, AI selection, FFmpeg rendering and validated MP4 output.</p><div className="mt-8 grid gap-4 md:grid-cols-2">{items.map((i) => (<article key={i.t} className="surface p-6"><i.icon className="text-brand" /><h2 className="mt-3 section-title">{i.t}</h2><p className="mt-1 text-[var(--ss-muted)]">{i.d}</p></article>))}</div></div>);
 }

@@ -75,7 +75,14 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-DATA_DIR = Path(os.environ.get("SHORTSAGE_TIKTOK_DATA_DIR", "")) or Path(__file__).resolve().parent.parent / "data"
+from app.connections import DATA_DIR as _CONNECTIONS_DATA_DIR
+from app.connections import decrypt_token, encrypt_token
+
+_DATA_DIR_ENV = os.environ.get("SHORTSAGE_TIKTOK_DATA_DIR")
+# None-aware form: never build a Path from a possibly-empty env
+# value with an `or` fallback — an empty-string Path is truthy, so
+# it would win over the fallback and resolve CWD-relative.
+DATA_DIR = Path(_DATA_DIR_ENV) if _DATA_DIR_ENV else Path(__file__).resolve().parent.parent / "data"
 CLIENT_PATH = DATA_DIR / "tiktok_client.json"
 OAUTH_PATH = DATA_DIR / "tiktok_oauth.json"
 
@@ -84,6 +91,7 @@ TOKEN_URL = "https://open.tiktokapis.com/v2/oauth/token/"
 INIT_URL = "https://open.tiktokapis.com/v2/post/publish/video/init/"
 STATUS_URL = "https://open.tiktokapis.com/v2/post/publish/status/fetch/"
 USER_INFO_URL = "https://open.tiktokapis.com/v2/user/info/"
+CREATOR_INFO_URL = "https://open.tiktokapis.com/v2/post/publish/creator_info/query/"
 
 # Direct Post needs video.publish. video.upload is the app's other
 # Content Posting API scope (draft/inbox uploads); user.info.basic lets
@@ -139,9 +147,14 @@ def get_client() -> dict:
     if client_key and client_secret:
         return {"client_key": client_key, "client_secret": client_secret}
     stored = _load_json(CLIENT_PATH)
+    stored_secret = str(stored.get("client_secret") or "")
+    try:
+        client_secret = decrypt_token(stored_secret, _CONNECTIONS_DATA_DIR)
+    except Exception:  # noqa: BLE001 — a bad record decrypts to '' (re-save)
+        client_secret = ""
     return {
         "client_key": str(stored.get("client_key") or "").strip(),
-        "client_secret": str(stored.get("client_secret") or "").strip(),
+        "client_secret": client_secret,
     }
 
 
@@ -151,7 +164,9 @@ def set_client(client_key: str, client_secret: str) -> dict:
     clean_secret = (client_secret or "").strip()
     if not clean_key or not clean_secret:
         raise ValueError("Both client_key and client_secret are required.")
-    _save_json_0600(CLIENT_PATH, {"client_key": clean_key, "client_secret": clean_secret})
+    _save_json_0600(CLIENT_PATH, {
+        "client_key": clean_key,
+        "client_secret": encrypt_token(clean_secret, _CONNECTIONS_DATA_DIR)})
     return {"client_key": clean_key}
 
 
@@ -597,6 +612,38 @@ def _publish_with_token(access_token: str, file_path: str, title: str, privacy: 
         "title": clean_title,
         "privacy": clean_privacy,
     }
+
+
+def get_creator_info(access_token: str) -> dict:
+    """The creator's current posting settings (TikTok's audit UX
+    rules): nickname, the privacy levels this creator may pick,
+    and the max video length. The publish dialog shows these before
+    the user presses Post. Raises ValueError with plain words when
+    TikTok refuses. Returns {"creator_nickname", "creator_username",
+    "privacy_level_options", "max_video_post_duration_sec", ...}."""
+    data = _post_json(CREATOR_INFO_URL, {}, access_token)
+    info = data.get("data") or {}
+    if not isinstance(info, dict):
+        raise ValueError("TikTok answered in a form I cannot read.")
+    options = info.get("privacy_level_options") or []
+    if not isinstance(options, list) or not options:
+        options = list(PRIVACY_OPTIONS)
+    return {
+        "creator_nickname": str(info.get("creator_nickname") or ""),
+        "creator_username": str(info.get("creator_username") or ""),
+        "creator_avatar_url": str(info.get("creator_avatar_url") or ""),
+        "privacy_level_options": [str(o) for o in options],
+        "comment_disabled": bool(info.get("comment_disabled", False)),
+        "duet_disabled": bool(info.get("duet_disabled", False)),
+        "stitch_disabled": bool(info.get("stitch_disabled", False)),
+        "max_video_post_duration_sec": int(info.get("max_video_post_duration_sec") or 0),
+    }
+
+
+def get_creator_info_for_user(user_email: str) -> dict:
+    """Creator info for the calling user's own TikTok connection
+    (fresh token first). Raises ValueError when not connected."""
+    return get_creator_info(_access_token_for_user(user_email))
 
 
 def publish_video(file_path: str, title: str, privacy: str = DEFAULT_PRIVACY) -> dict:

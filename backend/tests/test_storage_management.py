@@ -26,6 +26,7 @@ Covers:
 
 Run: python3 tests/test_storage_management.py   (from backend/)
 """
+import hashlib
 import json
 import os
 import subprocess
@@ -41,7 +42,40 @@ sys.path.insert(0, str(BACKEND))
 
 PORT = 8165
 BASE = f"http://127.0.0.1:{PORT}"
-ADMIN = {"X-Admin-Token": "test123"}
+ADMIN_TOKEN = "test123"
+# Admin auth is cookie-only (D1): ADMIN gains the session cookie
+# from admin_login() once the server is up — never an X-Admin-Token
+# header (that path is gone).
+ADMIN = {}
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password. The server
+    writes it to SHORTSAGE_ADMIN_DATA_DIR on first start."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
 VIDEO = BACKEND / "tests" / "media" / "test_en.mp4"
 VIDEO_SIZE = VIDEO.stat().st_size
 
@@ -148,9 +182,22 @@ def reset_limits():
 
 
 def grant(email, minutes=60, clips=10):
-    code, _ = req("POST", "/api/admin/credits/grant",
-                  body={"email": email, "minutes": minutes, "clips": clips,
+    # WEEKLY-ONLY (2026-11-23): the monthly credits grant is disabled
+    # by design (422) — the admin grants Extra minutes instead via
+    # POST /api/admin/users/{email}/grant-minutes, which creates a
+    # minute bucket. The `clips` arg is kept for call-site compat and
+    # ignored: clips are no longer a currency.
+    code, _ = req("POST", f"/api/admin/users/{email}/grant-minutes",
+                  body={"minutes": minutes, "source": "promo", "expiry_days": 30,
                         "reason": "storage test top-up"}, headers=ADMIN)
+    return code == 200
+
+
+def set_override(email, fields):
+    body = dict(fields)
+    body["reason"] = "storage test override"
+    code, _ = req("PUT", f"/api/admin/users/{email}/overrides",
+                  body=body, headers=ADMIN)
     return code == 200
 
 
@@ -222,19 +269,6 @@ def main():
     os.environ["SHORTSAGE_SUBSCRIPTIONS_DATA_DIR"] = str(tmp)
     os.environ["SHORTSAGE_REFERRALS_DATA_DIR"] = str(tmp)
     seed_plans(tmp / "plans.json")
-    # The suite deletes several projects in under a minute — the
-    # emergency auto-lockdown treats 5 DELETEs/60s from one IP as a
-    # mass-delete attack and locks the app (503). Disable ONLY that
-    # trigger for this run (established pattern: test_security seeds
-    # emergency.json the same way for sqli_burst); the trigger stays
-    # on everywhere else.
-    (tmp / "emergency.json").write_text(json.dumps({
-        "lockdown": False, "reason": None, "triggered_at": None,
-        "triggered_by": None, "known_admin_ips": [],
-        "auto_lockdown": {"admin_login_burst": True, "auth_failures": True,
-                          "mass_delete": False, "new_admin_ip": True,
-                          "sqli_burst": True},
-    }))
 
     from app import admin_audit as admin_audit_mod  # noqa: E402
     from app import credits as credits_mod  # noqa: E402
@@ -251,9 +285,10 @@ def main():
     }
     creator = plans_mod.get_plan("creator")
     check("seed-limits-code", creator is not None and creator.storage_gb == 10)
-    check("seed-limits-all", [p.storage_gb for p in plans_mod.load_all_plans()
-                               if p.slug in ("starter", "creator", "studio-pro", "enterprise")]
-          == [2, 10, 50, 200],
+    # load_all_plans() sorts by slug, so compare per-slug, not in file order.
+    check("seed-limits-all", {p.slug: p.storage_gb for p in plans_mod.load_all_plans()
+                               if p.slug in ("starter", "creator", "studio-pro", "enterprise")}
+          == {"starter": 2, "creator": 10, "studio-pro": 50, "enterprise": 200},
           str([p.storage_gb for p in plans_mod.load_all_plans()]))
     live = json.loads((BACKEND.parent / "backend" / "data" / "plans.json").read_text())
     live = {p["slug"]: p["storage_gb"] for p in live["plans"]}
@@ -416,19 +451,21 @@ def main():
         return _finish()
     kill_stale_server(PORT)
     env = dict(os.environ)
-    env["ADMIN_TOKEN"] = "test123"
+    env["ADMIN_TOKEN"] = ADMIN_TOKEN
     env["SUPABASE_URL"] = ""
     env["SUPABASE_ANON_KEY"] = ""
     env["SUPABASE_SERVICE_KEY"] = ""
     for var in ("CREDITS", "SUBSCRIPTIONS", "FLAGS", "VERSIONS", "PAYMENTS",
                 "CONNECTIONS", "YOUTUBE", "TIKTOK", "ADMIN_AUDIT", "ADMIN",
                 "WATERMARK", "RATIOS", "CAPTIONS", "EMAIL", "RATE_LIMITS",
-                "MAINTENANCE", "EMERGENCY", "REFERRALS", "DEVICES",
+                "MAINTENANCE", "REFERRALS", "DEVICES",
                 "AUTH_METHODS", "RECOVERY_PIN", "COUNTRY", "TURNSTILE",
                 "AI_PROVIDERS", "CUSTOM_AI", "BETA", "PAGES", "SOCIAL",
-                "NOTIFICATIONS", "ANTICHEAT", "STORAGE_SWEEP", "ALERTS"):
+                "NOTIFICATIONS", "ANTICHEAT", "STORAGE_SWEEP", "ALERTS",
+                "USAGE_LIMITS", "TOPUPS"):
         env[f"SHORTSAGE_{var}_DATA_DIR"] = str(tmp)
     env["SHORTSAGE_PLANS_FILE"] = str(tmp / "plans.json")
+    env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
     env["SHORTSAGE_UPLOADS_DIR"] = str(tmp / "uploads")
     env["SHORTSAGE_STORAGE_SWEEP_ENABLED"] = "0"
     proc = subprocess.Popen(
@@ -447,6 +484,7 @@ def main():
         check("server-up", up)
         if not up:
             return _finish()
+        check("admin-login-cookie", admin_login())
 
         # --- plans + auth -------------------------------------------------
         code, plans = req("GET", "/api/plans")
@@ -525,10 +563,22 @@ def main():
               code == 422 and "Storage full" in str(rej.get("detail", ""))
               and "run out of" not in str(rej.get("detail", "")), str(rej)[:300])
         check("restore-plan-creator-2", set_plan(ua, "creator"))
-        # UC: free storage but no credits -> credits error.
-        code, rej = req_upload(uc, VIDEO)
-        check("no-credits-is-credits-error",
-              code == 422 and "run out of" in str(rej.get("detail", "")), str(rej)[:300])
+        # UC: free storage but no weekly minutes -> weekly-limit error.
+        # WEEKLY-ONLY (2026-11-23): the monthly credits gate is gone —
+        # the "nocredits" seed plan carries no weekly_minutes (None =
+        # unlimited), so the zero allowance comes from an admin
+        # override of weekly_minutes=0, and the block surfaces at
+        # ANALYZE (upload itself never spends minutes). A 15 s video
+        # (0.25 min) is longer than the whole 0-minute weekly limit,
+        # so the code is VIDEO_EXCEEDS_WEEKLY_LIMIT.
+        check("set-weekly-zero-uc", set_override(uc, {"weekly_minutes": 0}))
+        code, up_uc = req_upload(uc, VIDEO)
+        check("no-weekly-upload-accepted", code == 202, str(code) + str(up_uc)[:200])
+        pid_uc = (up_uc.get("project") or {}).get("id")
+        code, rej = req("POST", f"/api/projects/{pid_uc}/analyze", headers=user_headers(uc))
+        check("no-weekly-minutes-is-weekly-error",
+              code == 422 and (rej.get("detail") or {}).get("code") in
+              ("WEEKLY_LIMIT", "VIDEO_EXCEEDS_WEEKLY_LIMIT"), f"{code} {rej}"[:300])
         reset_limits()
 
         # --- sweeper via HTTP ----------------------------------------------------

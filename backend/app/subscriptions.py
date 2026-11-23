@@ -103,6 +103,25 @@ def _new_record(plan_slug: str) -> dict:
     }
 
 
+def has_had_yearly(email: str) -> bool:
+    """True when the user has ever held a yearly subscription — their
+    current billing is yearly, or any entry in their plan history
+    was yearly. Read-only: it never provisions a record. Used by the
+    launch offer (payments.py): the first-month-free offer applies
+    only to a FIRST yearly purchase, never to a renewal or a second
+    yearly purchase."""
+    email = (email or "").strip().lower()
+    with _LOCK:
+        store = _load()
+        rec = store["users"].get(email)
+    if not rec:
+        return False
+    if (rec.get("billing") or "").lower() == "yearly":
+        return True
+    return any((h.get("billing") or "").lower() == "yearly"
+               for h in (rec.get("history") or []))
+
+
 def get_subscription(email: str) -> dict:
     """The user's subscription record, auto-provisioning Starter on
     first access. Returns a copy — mutate via set_plan()."""
@@ -172,8 +191,50 @@ def set_plan(email: str, plan_slug: str, billing: str = "monthly",
     return json.loads(json.dumps(rec))
 
 
+def extend_subscription(email: str, months: int, actor: str = "autopay") -> dict:
+    """Extend a subscription by `months` calendar months (auto-pay
+    renewal). The new period end is computed from the CURRENT period
+    end — not from now — so an early renewal never eats remaining
+    days; when the current period already ended, it extends from
+    now instead. Plan, billing and gateway are untouched. History
+    is kept. Raises ValueError for an unknown plan or bad months."""
+    email = (email or "").strip().lower()
+    if months not in (1, 12):
+        raise ValueError("A renewal extends by 1 month (monthly) or 12 months (yearly).")
+    with _LOCK:
+        store = _load()
+        rec = store["users"].get(email)
+        if rec is None:
+            raise ValueError(f"No subscription found for {email}.")
+        now = datetime.now(timezone.utc)
+        current_end = None
+        try:
+            current_end = datetime.fromisoformat(str(rec.get("period_end") or "").replace("Z", "+00:00"))
+        except ValueError:
+            current_end = None
+        expired = current_end is None or current_end <= now
+        base = now if expired else current_end
+        new_end = _period_end(base, months)
+        if expired:
+            rec["period_start"] = now.isoformat()
+        rec["period_end"] = new_end.isoformat()
+        rec["status"] = "active"
+        rec["updated_at"] = _now_iso()
+        rec.setdefault("history", []).append({
+            "plan_slug": rec.get("plan_slug"),
+            "billing": rec.get("billing"),
+            "ended_at": None,
+            "actor": actor,
+            "note": f"renewed +{months} month(s) to {new_end.isoformat()}",
+        })
+        store["users"][email] = rec
+        _save(store)
+    _audit("plan_extended", email, f"extended +{months} month(s) to {new_end.isoformat()} via {actor}")
+    return json.loads(json.dumps(rec))
+
+
 def cancel_to_free(email: str, actor: str = "admin") -> dict:
-    """Drop a user back to the free Starter plan immediately (used
+    """Drop a user back to the free plan immediately (used
     on cancellation / refund / admin action). History is kept."""
     email = (email or "").strip().lower()
     with _LOCK:

@@ -26,7 +26,11 @@ import secrets
 import time
 from pathlib import Path
 
-DATA_DIR = Path(os.environ.get("SHORTSAGE_RECOVERY_PIN_DATA_DIR", "")) or Path(__file__).resolve().parent.parent / "data"
+_DATA_DIR_ENV = os.environ.get("SHORTSAGE_RECOVERY_PIN_DATA_DIR")
+# None-aware form: never build a Path from a possibly-empty env
+# value with an `or` fallback — an empty-string Path is truthy, so
+# it would win over the fallback and resolve CWD-relative.
+DATA_DIR = Path(_DATA_DIR_ENV) if _DATA_DIR_ENV else Path(__file__).resolve().parent.parent / "data"
 PINS_PATH = DATA_DIR / "recovery_pins.json"
 
 MAX_ATTEMPTS = 5

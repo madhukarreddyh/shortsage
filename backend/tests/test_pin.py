@@ -19,10 +19,12 @@ CF-Connecting-IP, then X-Forwarded-For, then the socket address).
 Every mutation is reverted: toggles restored to ON/ON, test PINs
 cleared. Run:  backend/.venv/bin/python backend/tests/test_pin.py
 """
+import hashlib
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -35,7 +37,41 @@ sys.path.insert(0, str(BACKEND))
 PASS = 0
 FAIL = 0
 
-ADMIN = "test123"
+ADMIN_TOKEN = "test123"
+# Admin auth is cookie-only (D1): ADMIN gains the session cookie
+# from admin_login() once the server is up — never an X-Admin-Token
+# header (that path is gone).
+ADMIN = {}
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password. The server
+    writes it to SHORTSAGE_ADMIN_DATA_DIR on first start."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
+
 RUN = str(int(time.time()) % 100000)
 EMAIL = f"pin-test-{RUN}@test.com"
 PIN = "4826"
@@ -141,6 +177,9 @@ rp.clear_pin(EMAIL)
 # ---------------------------------------------------------------- API tests
 print("== api: fresh server on :8132 ==")
 env = dict(os.environ, ADMIN_TOKEN="test123", SUPABASE_URL="", SUPABASE_ANON_KEY="", SUPABASE_SERVICE_KEY="")
+admin_tmpdir = tempfile.mkdtemp(prefix="pin_admin_")
+env["SHORTSAGE_ADMIN_DATA_DIR"] = admin_tmpdir
+env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
 start = {}
 user_email = ""
 server = subprocess.Popen(
@@ -156,10 +195,11 @@ try:
             break
         time.sleep(0.5)
     check("server-up", s == 200, f"health status {s}")
+    check("admin-login-cookie", admin_login())
 
     def admin_patch_methods(patch):
         return req("PATCH", "/api/admin/auth-methods",
-                   body=patch, headers={"X-Admin-Token": ADMIN})
+                   body=patch, headers=ADMIN)
 
     # Remember the starting flags, then set a known state.
     s, raw = req("GET", "/api/auth/methods")
@@ -169,7 +209,7 @@ try:
     check("methods-set-on-200", s == 200 and jget(raw).get("pin_enabled") is True, raw[:200])
     s, raw = req("GET", "/api/admin/auth-methods")
     check("methods-admin-no-token-401", s == 401, f"got {s}")
-    s, raw = req("GET", "/api/admin/auth-methods", headers={"X-Admin-Token": ADMIN})
+    s, raw = req("GET", "/api/admin/auth-methods", headers=ADMIN)
     check("methods-admin-200", s == 200 and jget(raw).get("email_verification_enabled") is True, raw[:200])
 
     # --- Google login switch: default ON, off blocks /api/auth/google ---
@@ -253,8 +293,12 @@ try:
                  headers={"X-Forwarded-For": "10.2.3.5"})
     check("reset-no-code-no-token-400", s == 400, f"{s} {raw[:200]}")
 
-    # --- wrong PIN 5x locks it (distinct IPs so the middleware lock
-    #     never fires first; the PIN's own lock is what we observe) ---
+    # --- wrong PIN 5x locks it (distinct IPs so the middleware's
+    #     per-IP bucket never fires first; the PIN's own lock is what
+    #     the 5th attempt observes, and the middleware's per-EMAIL
+    #     bucket — limit 5, lock 600 s — is what blocks the 6th:
+    #     a correct PIN after 5 wrong ones never reaches the
+    #     handler, it gets the middleware's 429 lock response) ---
     lock_email = f"lock-{RUN}@test.com"
     rp.set_pin(lock_email, PIN)
     for i in range(5):
@@ -263,7 +307,8 @@ try:
     check("verify-pin-locked-400", s == 400 and "locked" in raw.lower(), f"{s} {raw[:200]}")
     s, raw = req("POST", "/api/auth/verify-pin", body={"email": lock_email, "pin": PIN},
                  headers={"X-Forwarded-For": "10.2.4.9"})
-    check("verify-pin-locked-blocks-correct", s == 400 and "locked" in raw.lower(), f"{s} {raw[:200]}")
+    check("verify-pin-locked-blocks-correct-429", s == 429 and "too many attempts" in raw.lower(),
+          f"{s} {raw[:200]}")
     rp.clear_pin(lock_email)
 
     # --- /api/user/pin: set first PIN, change needs the current PIN ---
@@ -288,7 +333,7 @@ try:
 
     # --- admin pin-clear ---
     s, raw = req("POST", "/api/admin/pin-clear", body={"email": user_email},
-                 headers={"X-Admin-Token": ADMIN})
+                 headers=ADMIN)
     check("admin-pin-clear-200", s == 200, f"{s} {raw[:200]}")
     s, raw = req("POST", "/api/auth/verify-pin", body={"email": user_email, "pin": "1357"},
                  headers={"X-Forwarded-For": "10.2.5.2"})

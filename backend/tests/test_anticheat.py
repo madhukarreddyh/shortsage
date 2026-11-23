@@ -3,6 +3,7 @@ block it; scores are signals for review, never verdicts. IP signals
 only ever flag, never block. Blocks are temporary (1 hour) and the
 admin can lift them."""
 
+import hashlib
 import json
 import os
 import subprocess
@@ -16,7 +17,40 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 PORT = 8148
 BASE = f"http://127.0.0.1:{PORT}"
-ADMIN = {"X-Admin-Token": "test123"}
+ADMIN_TOKEN = "test123"
+# Admin auth is cookie-only (D1): ADMIN gains the session cookie
+# from admin_login() once the server is up — never an X-Admin-Token
+# header (that path is gone).
+ADMIN = {}
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password. The server
+    writes it to SHORTSAGE_ADMIN_DATA_DIR on first start."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
 
 passed = 0
 failed = 0
@@ -137,11 +171,13 @@ def main():
     kill_stale_server(PORT)
     with tempfile.TemporaryDirectory() as td:
         env = dict(os.environ)
-        env["ADMIN_TOKEN"] = "test123"
+        env["ADMIN_TOKEN"] = ADMIN_TOKEN
         env["SUPABASE_URL"] = ""
         env["SUPABASE_ANON_KEY"] = ""
         env["SUPABASE_SERVICE_KEY"] = ""
         env["SHORTSAGE_ANTICHEAT_DATA_DIR"] = td
+        env["SHORTSAGE_ADMIN_DATA_DIR"] = td
+        env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
         proc = subprocess.Popen(
             [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",
              "--port", str(PORT)],
@@ -160,6 +196,7 @@ def main():
                     break
                 time.sleep(1)
             check("api-health", up)
+            check("admin-login-cookie", admin_login())
             code, body = req("GET", "/api/admin/anticheat")
             check("api-summary-no-token-401", code == 401, f"{code} {body}")
             code, body = req("GET", "/api/admin/anticheat", headers={"X-Admin-Token": "wrong"})

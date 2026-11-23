@@ -100,7 +100,6 @@ export default function LiveProgress({ jobId, downloadHref }: Props) {
 
   const terminal = ['done', 'failed', 'cancelled'].includes(snap.status);
   const failed = snap.status === 'failed';
-  const paused = snap.status === 'paused';
 
   return (
     <div className="card p-6" aria-live="polite">
@@ -109,8 +108,8 @@ export default function LiveProgress({ jobId, downloadHref }: Props) {
           <h2 className="text-lg font-semibold">Live progress — {snap.video_name}</h2>
           <p className="mt-1 text-sm text-gray-300">{snap.message}</p>
         </div>
-        <span className={`rounded-full border px-3 py-1 text-xs ${paused ? 'border-red-500/60 bg-red-500/10 text-red-300' : 'border-white/15 text-gray-300'}`}>
-          {paused ? '⏸ Paused — emergency lockdown' : terminal ? 'Finished' : transport === 'sse' ? '● Live (real-time)' : '● Live (polling every 2s)'}
+        <span className="rounded-full border border-white/15 px-3 py-1 text-xs text-gray-300">
+          {terminal ? 'Finished' : transport === 'sse' ? '● Live (real-time)' : '● Live (polling every 2s)'}
         </span>
       </div>
 
@@ -136,7 +135,6 @@ export default function LiveProgress({ jobId, downloadHref }: Props) {
       </ol>
 
       {failed && snap.error && <p role="alert" className="mt-4 rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-300">Failed: {snap.error}</p>}
-      {paused && <p role="alert" className="mt-4 rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-300">⏸ This job is PAUSED by emergency lockdown at {snap.percent}% — nothing is lost. It will resume exactly where it stopped when an admin releases the lockdown.</p>}
       {snap.demo && <p className="mt-3 text-xs text-gray-500">Demo job — stages move only when you press “Advance one stage” below (real jobs move only when the worker reports real progress; nothing here is a fake timer).</p>}
 
       {snap.status === 'done' ? (
@@ -145,7 +143,7 @@ export default function LiveProgress({ jobId, downloadHref }: Props) {
         </div>
       ) : !terminal ? (
         <div className="mt-4 flex flex-wrap gap-3">
-          {snap.demo && <button className="btn-primary justify-center" onClick={advance} disabled={busy || paused}>{paused ? 'Paused — advance disabled' : busy ? 'Advancing…' : 'Advance one stage (demo)'}</button>}
+          {snap.demo && <button className="btn-primary justify-center" onClick={advance} disabled={busy}>{busy ? 'Advancing…' : 'Advance one stage (demo)'}</button>}
           <button className="btn-ghost" onClick={cancel} disabled={busy}>Cancel job</button>
         </div>
       ) : null}

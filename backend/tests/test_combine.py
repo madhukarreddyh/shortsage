@@ -10,11 +10,13 @@ select 2 clips -> render -> combine both (order kept, SRT shifted,
 original clips untouched) -> combine again in reverse order.
 """
 import io
+import hashlib
 import json
 import mimetypes
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import uuid
@@ -23,7 +25,40 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 PORT = 8139
 BASE = f"http://127.0.0.1:{PORT}"
-ADMIN = "test123"
+ADMIN_TOKEN = "test123"
+# Admin auth is cookie-only (D1): ADMIN gains the session cookie
+# from admin_login() once the server is up — never an X-Admin-Token
+# header (that path is gone).
+ADMIN = {}
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password. The server
+    writes it to SHORTSAGE_ADMIN_DATA_DIR on first start."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
 
 passed = 0
 failed = 0
@@ -151,8 +186,11 @@ def main():
     check("srt-shift-renumber", nxt == 3 and out.startswith("1\n") and "\n2\n" in out)
 
     print("== api: fresh server on :8139 ==")
-    env = dict(os.environ, ADMIN_TOKEN=ADMIN, SUPABASE_URL="", SUPABASE_ANON_KEY="",
+    admin_tmpdir = tempfile.mkdtemp(prefix="combine_admin_")
+    env = dict(os.environ, ADMIN_TOKEN=ADMIN_TOKEN, SUPABASE_URL="", SUPABASE_ANON_KEY="",
                SUPABASE_SERVICE_KEY="")
+    env["SHORTSAGE_ADMIN_DATA_DIR"] = admin_tmpdir
+    env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",
          "--port", str(PORT)],
@@ -168,16 +206,18 @@ def main():
                 break
             time.sleep(1)
         check("server-up", ok)
+        check("admin-login-cookie", admin_login())
 
         # Phase 6: renders reserve real monthly credits against the
         # RENDER user's subscription, and the shared test user is
-        # nearly out of its Starter clips (9/10 used) — give it a
-        # real Creator plan for this run (60 clips/month), or the
-        # render below 422s on credits. Cancelled back to Starter
-        # at the end of this block.
-        code, body = req_json("POST", "/api/admin/users/test@shortsage.dev/plan",
+        # nearly out of its Starter clips (9/10 used) — give the
+        # uploader (combine@test.com, who also renders — the render
+        # endpoint only allows the project owner) a real Creator plan
+        # for this run (60 clips/month), or the render below 422s on
+        # credits. Cancelled back to Starter at the end of this block.
+        code, body = req_json("POST", "/api/admin/users/combine@test.com/plan",
                               body={"plan_slug": "creator", "billing": "monthly"},
-                              headers={"X-Admin-Token": ADMIN})
+                              headers=ADMIN)
         check("api-set-creator-plan", code == 200, f"{code} {body}")
 
         # --- Render two clips on the creator plan. ---
@@ -189,7 +229,8 @@ def main():
             {"start": 2, "end": 10, "title": "Welcome highlight"},
             {"start": 10, "end": 15, "title": "Closing"},
         ])
-        code, rn = req_json("POST", f"/api/projects/{pid}/render", body={"caption_code": "en"})
+        code, rn = req_json("POST", f"/api/projects/{pid}/render", body={"caption_code": "en"},
+                            headers={"X-User-Email": "combine@test.com"})
         check("api-render-202", code == 202, f"{code} {rn}")
         st = wait_job(rn["job"]["id"], want_status="done")
         check("api-render-done", st.get("status") == "done", json.dumps(st)[:300])
@@ -285,8 +326,8 @@ def main():
               and newest.get("clip_ids") == [clip2["id"], clip1["id"]]
               and abs(newest.get("duration_sec", 0) - 13.0) < 1.0, json.dumps(newest))
         # Back to free Starter (the Creator plan was only for this run).
-        code, _ = req("POST", "/api/admin/users/test@shortsage.dev/cancel",
-                      headers={"X-Admin-Token": ADMIN})
+        code, _ = req("POST", "/api/admin/users/combine@test.com/cancel",
+                      headers=ADMIN)
         check("api-cancel-to-starter", code == 200, str(code))
     finally:
         proc.terminate()

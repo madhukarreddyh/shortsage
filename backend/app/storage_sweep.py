@@ -107,14 +107,36 @@ def _parse_expiry(value: object) -> datetime | None:
 
 
 def find_expired_projects(now: datetime | None = None) -> list[dict]:
-    """Projects whose retention expiry has passed (Permanent excluded)."""
+    """Projects whose retention expiry has passed (Permanent excluded).
+    A project with a pending publish job (scheduled / queued /
+    uploading / processing) is NEVER returned here — deleting it
+    would destroy a clip that is about to be posted."""
+    from . import publish_jobs as publish_jobs_mod
+
     now = now or datetime.now(timezone.utc)
     expired = []
     for project in projects_mod.list_projects():
         expiry = _parse_expiry(project.get("expires_at"))
         if expiry is not None and expiry <= now:
+            if publish_jobs_mod.has_pending_jobs_for_project(project.get("id") or ""):
+                continue
             expired.append(project)
     return expired
+
+
+def find_skipped_projects(now: datetime | None = None) -> list[dict]:
+    """Expired projects the sweeper will NOT delete because they have
+    a pending publish job (reported so the admin can see them)."""
+    from . import publish_jobs as publish_jobs_mod
+
+    now = now or datetime.now(timezone.utc)
+    skipped = []
+    for project in projects_mod.list_projects():
+        expiry = _parse_expiry(project.get("expires_at"))
+        if expiry is not None and expiry <= now:
+            if publish_jobs_mod.has_pending_jobs_for_project(project.get("id") or ""):
+                skipped.append(project)
+    return skipped
 
 
 def sweep_project(project: dict, dry_run: bool = False,
@@ -158,10 +180,16 @@ def sweep(dry_run: bool = False, now: datetime | None = None,
     the error is recorded and the sweep continues."""
     checked = len(projects_mod.list_projects())
     expired = find_expired_projects(now)
+    skipped = find_skipped_projects(now)
     out: dict = {
         "dry_run": dry_run,
         "checked": checked,
         "expired": len(expired),
+        "skipped_pending_posts": [
+            {"project_id": p.get("id"), "name": p.get("name"),
+             "reason": "Has a pending scheduled or queued post — the clip is kept until the post runs."}
+            for p in skipped
+        ],
         "deleted": [],
         "would_delete": [],
         "bytes_freed": 0,

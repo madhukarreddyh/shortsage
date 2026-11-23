@@ -4,10 +4,12 @@ ADMIN_TOKEN=<redacted> and Supabase keys blanked. Usage:
   python tests/test_phase4.py
 Exits 0 only when every check passes. Prints a line per check.
 """
+import hashlib
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 
@@ -15,7 +17,41 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 PORT = 8136
 BASE = f"http://127.0.0.1:{PORT}"
-ADMIN = "test123"
+ADMIN_TOKEN = "test123"
+# Admin auth is cookie-only (D1): ADMIN gains the session cookie
+# from admin_login() once the server is up — never an X-Admin-Token
+# header (that path is gone).
+ADMIN = {}
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password. The server
+    writes it to SHORTSAGE_ADMIN_DATA_DIR on first start."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
+
 
 passed = 0
 failed = 0
@@ -106,6 +142,15 @@ def analyze_and_select(project_id, clips):
                         body={}, headers={"X-User-Email": "phase4@test.com"})
     assert code == 202, f"analyze {code} {an}"
     st = wait_job(an["job"]["id"], want_status="done")
+    if st.get("status") == "failed" and "Transcription timed out" in (st.get("error") or ""):
+        # Contended-VM flake, not an app bug: faster-whisper decode
+        # exceeded the server's 120 s transcription budget while other
+        # suites were running. The app itself says "please retry", and
+        # the failed job's weekly reserve was released, so retry once.
+        code, an2 = req_json("POST", f"/api/projects/{project_id}/analyze",
+                             body={}, headers={"X-User-Email": "phase4@test.com"})
+        assert code == 202, f"analyze retry {code} {an2}"
+        st = wait_job(an2["job"]["id"], want_status="done")
     assert st.get("status") == "done", f"analysis job {st}"
     code, body = req_json("PATCH", f"/api/projects/{project_id}/highlights",
                           body={"selected": clips})
@@ -230,8 +275,23 @@ def main():
         "starter", wm_mod.WatermarkSettings(text_enabled=False, logo_enabled=False)) == "")
 
     print("== api: fresh server on :8136 ==")
-    env = dict(os.environ, ADMIN_TOKEN=ADMIN, SUPABASE_URL="",
+    # Isolate the usage-limits stores (render_log.json, usage_ledger.json):
+    # without this the server reads the LIVE backend/data/render_log.json,
+    # and the render safety check keys off the caller's identity email —
+    # the shared test@shortsage.dev (Starter, 600 render-sec/day) had
+    # already used 685.6s today from other suites, so POST /render
+    # failed 422 RENDER_TIME_BUDGET (both the Creator render and the
+    # Starter re-render below cascaded from it). Same pattern as
+    # test_tiktok_publish.py.
+    usage_tmpdir = tempfile.mkdtemp(prefix="test_phase4_usage_")
+    env = dict(os.environ, ADMIN_TOKEN=ADMIN_TOKEN, SUPABASE_URL="",
                SUPABASE_ANON_KEY="", SUPABASE_SERVICE_KEY="")
+    env["SHORTSAGE_USAGE_LIMITS_DATA_DIR"] = usage_tmpdir
+    env["SHORTSAGE_TOPUPS_DATA_DIR"] = usage_tmpdir
+    env["SHORTSAGE_CREDITS_DATA_DIR"] = usage_tmpdir
+    admin_tmpdir = tempfile.mkdtemp(prefix="test_phase4_admin_")
+    env["SHORTSAGE_ADMIN_DATA_DIR"] = admin_tmpdir
+    env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",
          "--port", str(PORT)],
@@ -246,48 +306,57 @@ def main():
             except Exception:
                 pass
             time.sleep(0.5)
+        check("admin-login-cookie", admin_login())
         code, body = req_json("GET", "/api/version")
         check("api-version-phase4", code == 200 and body.get("version") == "0.6.0-phase6"
               and body.get("phase") == 6, f"{code} {body}")
         # Reset the upload rate limit so repeated runs stay clean.
         code, _ = req_json("POST", "/api/admin/rate-limits/reset",
-                           body={}, headers={"X-Admin-Token": ADMIN})
+                           body={}, headers=ADMIN)
         check("api-rate-reset", code == 200, str(code))
-        # Top up the shared render user's granted clips so repeated
-        # runs stay clean: the monthly ledger is shared across runs
-        # (test@shortsage.dev had 21/10 Starter clips used) and a
-        # Starter render below would 422 once the monthly allowance
-        # is gone. Granted clips never reset at the monthly boundary.
-        code, _ = req_json("POST", "/api/admin/credits/grant",
-                           body={"email": "test@shortsage.dev", "minutes": 0,
-                                 "clips": 100, "reason": "test suite top-up"},
-                           headers={"X-Admin-Token": ADMIN})
-        check("api-credits-topup", code == 200, str(code))
+        # WEEKLY-ONLY (2026-11-23): the monthly credits grant is
+        # disabled by design — POST /api/admin/credits/grant is a 422
+        # telling the admin to grant Extra minutes via
+        # POST /api/admin/users/{id}/grant-minutes instead. No top-up
+        # is needed here anyway: the isolated usage dir above starts
+        # the shared render user with a fresh weekly allowance and an
+        # empty render log, so the renders below stay clean.
+        code, body = req_json("POST", "/api/admin/credits/grant",
+                              body={"email": "test@shortsage.dev", "minutes": 0,
+                                    "clips": 100, "reason": "test suite top-up"},
+                              headers=ADMIN)
+        check("api-credits-topup-weekly-disabled", code == 422
+              and "weekly-only" in str(body.get("detail", "")), f"{code} {body}")
 
         # --- Creator project: full flow, one real render. ---
         code, up = upload_file("tests/media/test_en.mp4", plan="creator")
         check("api-upload-202", code == 202, f"{code} {up}")
         pid = up["project"]["id"]
         # Render before analysis: honest 422.
-        code, body = req_json("POST", f"/api/projects/{pid}/render", body={})
+        code, body = req_json("POST", f"/api/projects/{pid}/render", body={},
+                              headers={"X-User-Email": "phase4@test.com"})
         check("api-render-before-analysis-422", code == 422, f"{code} {body}")
         wait_project_ready(pid)
         analyze_and_select(pid, [{"start": 2, "end": 10, "title": "Welcome highlight"}])
         # Phase 6: the render plan comes from the RENDER user's
         # subscription, never from the upload form's plan_slug — give
-        # this user a real Creator plan via the admin endpoint. (The
-        # dims below no longer depend on it — a 640x360 source renders
-        # 360x640 on any plan, real-quality rule 2026-11-23 — but the
-        # plan still governs the gates and the quality block, and the
-        # cancel step below returns the user to Starter.)
-        code, body = req_json("POST", "/api/admin/users/test@shortsage.dev/plan",
+        # the uploader (phase4@test.com, who also renders — the render
+        # endpoint only allows the project owner) a real Creator plan
+        # via the admin endpoint. (The dims below no longer depend on
+        # it — a 640x360 source renders 360x640 on any plan,
+        # real-quality rule 2026-11-23 — but the plan still governs
+        # the gates and the quality block, and the cancel step below
+        # returns the user to Starter.)
+        code, body = req_json("POST", "/api/admin/users/phase4@test.com/plan",
                               body={"plan_slug": "creator", "billing": "monthly"},
-                              headers={"X-Admin-Token": ADMIN})
+                              headers=ADMIN)
         check("api-set-creator-plan", code == 200, f"{code} {body}")
         # Render with a locked ratio (4:5 needs Studio Pro): 422.
-        code, body = req_json("POST", f"/api/projects/{pid}/render", body={"ratio_id": "4:5"})
+        code, body = req_json("POST", f"/api/projects/{pid}/render", body={"ratio_id": "4:5"},
+                              headers={"X-User-Email": "phase4@test.com"})
         check("api-render-locked-ratio-422", code == 422, f"{code} {body}")
-        code, rn = req_json("POST", f"/api/projects/{pid}/render", body={"caption_code": "en"})
+        code, rn = req_json("POST", f"/api/projects/{pid}/render", body={"caption_code": "en"},
+                            headers={"X-User-Email": "phase4@test.com"})
         check("api-render-202", code == 202 and rn.get("job", {}).get("kind") == "render",
               f"{code} {rn}")
         rjob = rn["job"]["id"]
@@ -300,7 +369,10 @@ def main():
         check("api-clip-facts", clip.get("width") == 360 and clip.get("height") == 640
               and clip.get("duration_sec") == 8.0 and clip.get("has_audio") is True,
               json.dumps(clip))
-        check("api-clip-watermark-on", clip.get("watermark_on") is True)
+        # Creator plan has NO watermark by spec, and the render plan
+        # comes from the user's subscription (set to creator above) —
+        # so a creator render must report watermark_on False.
+        check("api-clip-watermark-off-creator", clip.get("watermark_on") is False)
         check("api-clip-forensic-recorded", (clip.get("forensic_code") or "").startswith("SS-")
               and clip.get("forensic_embedded") is False, json.dumps(clip))
         check("api-clip-urls", clip.get("video_url", "").startswith("/api/clips/")
@@ -329,7 +401,8 @@ def main():
         code, _ = req("GET", "/api/clips/nope/srt")
         check("api-srt-unknown-404", code == 404, str(code))
         # Render again (re-render) works from the rendered state.
-        code, rn2 = req_json("POST", f"/api/projects/{pid}/render", body={})
+        code, rn2 = req_json("POST", f"/api/projects/{pid}/render", body={},
+                             headers={"X-User-Email": "phase4@test.com"})
         check("api-render-again-202", code == 202, f"{code} {rn2}")
         st2 = wait_job(rn2["job"]["id"], want_status="done")
         check("api-render-again-done", st2.get("status") == "done", json.dumps(st2)[:200])
@@ -338,8 +411,8 @@ def main():
               json.dumps(clips_body2)[:300])
         # Back to free Starter for the Starter block below (the
         # Creator plan was only needed for the renders above).
-        code, _ = req("POST", "/api/admin/users/test@shortsage.dev/cancel",
-                      headers={"X-Admin-Token": ADMIN})
+        code, _ = req("POST", "/api/admin/users/phase4@test.com/cancel",
+                      headers=ADMIN)
         check("api-cancel-to-starter", code == 200, str(code))
 
         # --- Starter project: caption gate + watermark on, plan cap. ---
@@ -348,9 +421,11 @@ def main():
         pid2 = up2["project"]["id"]
         wait_project_ready(pid2)
         analyze_and_select(pid2, [{"start": 0, "end": 6, "title": "Intro"}])
-        code, body = req_json("POST", f"/api/projects/{pid2}/render", body={"caption_code": "te"})
+        code, body = req_json("POST", f"/api/projects/{pid2}/render", body={"caption_code": "te"},
+                              headers={"X-User-Email": "phase4@test.com"})
         check("api-starter-te-caption-422", code == 422, f"{code} {body}")
-        code, rn3 = req_json("POST", f"/api/projects/{pid2}/render", body={"caption_code": "en"})
+        code, rn3 = req_json("POST", f"/api/projects/{pid2}/render", body={"caption_code": "en"},
+                             headers={"X-User-Email": "phase4@test.com"})
         check("api-starter-render-202", code == 202, f"{code} {rn3}")
         if rn3.get("job"):
             st3 = wait_job(rn3["job"]["id"], want_status="done")
@@ -426,10 +501,19 @@ def main():
         wait_project_ready(pid3)
         code, an3 = req_json("POST", f"/api/projects/{pid3}/analyze",
                              body={}, headers={"X-User-Email": "phase4@test.com"})
-        wait_job(an3["job"]["id"], want_status="done")
+        st3 = wait_job(an3["job"]["id"], want_status="done")
+        if st3.get("status") == "failed" and "Transcription timed out" in (st3.get("error") or ""):
+            # Same contended-VM flake as analyze_and_select above:
+            # retry once (the app says "please retry").
+            code, an3b = req_json("POST", f"/api/projects/{pid3}/analyze",
+                                  body={}, headers={"X-User-Email": "phase4@test.com"})
+            assert code == 202, f"analyze retry {code} {an3b}"
+            st3 = wait_job(an3b["job"]["id"], want_status="done")
+        assert st3.get("status") == "done", f"analysis job {st3}"
         code, body = req_json("PATCH", f"/api/projects/{pid3}/highlights", body={"selected": []})
         check("api-clear-selection-200", code == 200, f"{code} {body}")
-        code, body = req_json("POST", f"/api/projects/{pid3}/render", body={})
+        code, body = req_json("POST", f"/api/projects/{pid3}/render", body={},
+                              headers={"X-User-Email": "phase4@test.com"})
         check("api-render-no-selection-422", code == 422, f"{code} {body}")
         code, body = req_json("POST", "/api/projects/nope/render", body={})
         check("api-render-unknown-404", code == 404, f"{code} {body}")

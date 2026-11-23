@@ -3,7 +3,7 @@ import AdminShell from '@/components/AdminShell';
 import { useCallback, useEffect, useState } from 'react';
 import { ScrollText } from 'lucide-react';
 import {
-  fetchAdminAudit, getAdminSession, type AdminAuditEvent,
+  fetchAdminAudit, type AdminAuditEvent,
 } from '@/lib/api';
 
 const SOURCES = [
@@ -13,7 +13,6 @@ const SOURCES = [
   { value: 'credits', label: 'Credits & plans' },
   { value: 'country', label: 'Country' },
   { value: 'devices', label: 'Devices' },
-  { value: 'security', label: 'Security events' },
 ];
 
 function fmtTime(ev: AdminAuditEvent): string {
@@ -34,9 +33,7 @@ export default function AdminAuditLog() {
   const load = useCallback(async (src: string) => {
     setError('');
     try {
-      const session = getAdminSession();
-      if (!session) throw new Error('Sign in as admin first — go to /handrika/login.');
-      setEvents(await fetchAdminAudit(session.token, 200, src));
+      setEvents(await fetchAdminAudit(200, src));
       setLoaded(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not load the audit log.');
@@ -47,12 +44,12 @@ export default function AdminAuditLog() {
 
   return (
     <AdminShell active="audit" title="Audit log" description="Every admin action, payment, credit and plan change — newest first.">
-      <div className="mt-2 flex gap-3 rounded-xl border border-[#7C3AED]/30 bg-[#7C3AED]/5 p-4">
-        <ScrollText size={20} className="mt-0.5 shrink-0 text-[#A78BFA]" />
-        <p className="text-sm leading-relaxed text-gray-300">
+      <div className="mt-2 flex gap-3 rounded-xl border border-[var(--ss-ember)] bg-[var(--ss-ember-soft)] p-4">
+        <ScrollText size={20} className="mt-0.5 shrink-0 text-[var(--ss-ember)]" />
+        <p className="text-sm leading-relaxed text-[var(--ss-text)]">
           Read-only: there is no way to edit or delete audit entries from the admin panel or the API.
-          Admin actions record who did it (the signed-in admin&apos;s email, or &ldquo;admin&rdquo; for the raw
-          admin token), what changed and when. Key and secret values are never written to any audit log —
+          Admin actions record who did it (the signed-in admin&apos;s email, or &ldquo;admin&rdquo; when no email was recorded),
+          what changed and when. Key and secret values are never written to any audit log —
           only that keys were saved and which fields.
         </p>
       </div>
@@ -63,26 +60,26 @@ export default function AdminAuditLog() {
             key={s.value}
             type="button"
             onClick={() => setSource(s.value)}
-            className={`rounded-full border px-3 py-1 text-sm ${source === s.value ? 'border-[#7C3AED] bg-[#7C3AED]/20 text-white' : 'border-gray-700 text-gray-300'}`}
+            className={`rounded-[10px] border px-3 py-1 text-sm ${source === s.value ? 'border-[var(--ss-ember)] bg-[var(--ss-ember-soft)] font-semibold text-[var(--ss-ember)]' : 'border-[var(--ss-line)] text-[var(--ss-text)]'}`}
           >
             {s.label}
           </button>
         ))}
-        <button type="button" onClick={() => load(source)} className="ml-auto rounded-lg border border-gray-700 px-3 py-1 text-sm text-gray-300">
+        <button type="button" onClick={() => load(source)} className="ml-auto rounded-lg border border-[var(--ss-line)] px-3 py-1 text-sm text-[var(--ss-text)]">
           Refresh
         </button>
       </div>
 
       {error && <p className="mt-4 rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-300">{error}</p>}
-      {!loaded && !error && <p className="mt-4 text-sm text-gray-400">Loading audit log…</p>}
+      {!loaded && !error && <p className="mt-4 text-sm text-[var(--ss-muted)]">Loading audit log…</p>}
       {loaded && events.length === 0 && (
-        <p className="mt-4 text-sm text-gray-400">No audit entries yet for this log.</p>
+        <p className="mt-4 text-sm text-[var(--ss-muted)]">No audit entries yet for this log.</p>
       )}
       {events.length > 0 && (
-        <div className="mt-4 overflow-x-auto rounded-xl border border-gray-800">
+        <div className="mt-4 overflow-x-auto rounded-xl border border-[var(--ss-line)]">
           <table className="w-full min-w-[640px] text-left text-sm">
             <thead>
-              <tr className="border-b border-gray-800 text-gray-400">
+              <tr className="border-b border-[var(--ss-line)] text-[var(--ss-muted)]">
                 <th className="px-3 py-2 font-medium">When</th>
                 <th className="px-3 py-2 font-medium">Log</th>
                 <th className="px-3 py-2 font-medium">Event</th>
@@ -92,12 +89,12 @@ export default function AdminAuditLog() {
             </thead>
             <tbody>
               {events.map((ev, i) => (
-                <tr key={`${ev.ts}-${ev.event}-${i}`} className="border-b border-gray-800/60 align-top">
-                  <td className="whitespace-nowrap px-3 py-2 text-gray-400">{fmtTime(ev)}</td>
-                  <td className="whitespace-nowrap px-3 py-2 text-gray-400">{ev.source}</td>
-                  <td className="whitespace-nowrap px-3 py-2 font-mono text-xs text-white">{ev.event}</td>
-                  <td className="whitespace-nowrap px-3 py-2 text-gray-300">{ev.email ?? '—'}</td>
-                  <td className="px-3 py-2 text-gray-300">{ev.detail}</td>
+                <tr key={`${ev.ts}-${ev.event}-${i}`} className="border-b border-[var(--ss-line)] align-top">
+                  <td className="whitespace-nowrap px-3 py-2 text-[var(--ss-muted)]">{fmtTime(ev)}</td>
+                  <td className="whitespace-nowrap px-3 py-2 text-[var(--ss-muted)]">{ev.source}</td>
+                  <td className="whitespace-nowrap px-3 py-2 font-mono text-xs text-[var(--ss-text)]">{ev.event}</td>
+                  <td className="whitespace-nowrap px-3 py-2 text-[var(--ss-text)]">{ev.email ?? '—'}</td>
+                  <td className="px-3 py-2 text-[var(--ss-text)]">{ev.detail}</td>
                 </tr>
               ))}
             </tbody>

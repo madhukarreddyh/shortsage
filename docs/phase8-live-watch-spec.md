@@ -436,8 +436,8 @@ runs server-side only, never trust the frontend. Live Watch billing:
 - Admin page: new `/handrika/live-watch` — active sessions, per-session
   quota used, kill switch per session, the quota ledger, and the settings
   (poll floor, spike thresholds, caps). Kill switch stops a watch
-  immediately and settles credits — the same pattern as the emergency
-  lockdown's admin controls.
+  immediately and settles credits — the same pattern as the
+  other admin controls (e.g. maintenance mode).
 
 ### 2.8 Data model + API endpoints
 

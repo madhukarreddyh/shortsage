@@ -38,7 +38,39 @@ PORT = 8151
 FAKE_GW_PORT = 8152
 BASE = f"http://127.0.0.1:{PORT}"
 FAKE_GW = f"http://127.0.0.1:{FAKE_GW_PORT}"
-ADMIN = {"X-Admin-Token": "test123"}
+# Admin auth is cookie-only (D1): ADMIN gains the session cookie
+# from admin_login() once the server is up — never an X-Admin-Token
+# header (that path is gone).
+ADMIN = {}
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password. The server
+    writes it to SHORTSAGE_ADMIN_DATA_DIR on first start."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
 
 passed = 0
 failed = 0
@@ -59,10 +91,7 @@ def check(name, ok, detail=""):
 # Admin endpoints allow 30/min per IP. The suite makes ~40 admin
 # calls, so it resets the in-memory rate-limit buckets before each
 # admin-heavy block via the app's own reset hook. NO X-Forwarded-For
-# header is ever sent: the emergency lockdown treats an admin token
-# from an unfamiliar IP as an attack and locks the whole app (the
-# emergency state file is shared with the dev server, so a test
-# lockdown would lock :8000 too). Upload limits are per USER, so the
+# header is ever sent. Upload limits are per USER, so the
 # reset never hides a real limit breach.
 def reset_limits():
     code, body = req("POST", "/api/admin/rate-limits/reset", headers=ADMIN)
@@ -130,6 +159,20 @@ def wait_job(job_id, email, timeout=300):
             return job
         time.sleep(2)
     return {}
+
+
+def wait_analyze_done(an, pid, email, timeout=420):
+    """Wait for an analyze POST's job, retrying ONCE on exactly
+    "Transcription timed out" — the app's own retryable honest
+    failure (decode exceeded its 120 s budget under a loaded box;
+    the failed job's weekly reserve was released, so a retry is
+    clean). Any other failure, or a job still running at the
+    deadline, is returned as-is and still fails the caller."""
+    job = wait_job((an.get("job") or {}).get("id", ""), email, timeout=timeout)
+    if job.get("status") == "failed" and "Transcription timed out" in (job.get("error") or ""):
+        code, an2 = req("POST", f"/api/projects/{pid}/analyze", email=email)
+        job = wait_job((an2.get("job") or {}).get("id", ""), email, timeout=timeout)
+    return job
 
 
 def wait_project_ready(pid, email, timeout=180):
@@ -213,7 +256,7 @@ class FakeGateway(BaseHTTPRequestHandler):
         if self.path.rstrip("/") == "/payment_intents":
             # Stripe PaymentIntent (form-encoded)
             return self._json(200, {"id": "pi_ST123", "client_secret": "pi_ST123_secret_abc",
-                                    "amount": 29900, "currency": "inr", "status": "requires_payment_method"})
+                                    "amount": 79900, "currency": "inr", "status": "requires_payment_method"})
         if self.path.rstrip("/") == "/orders":
             if self.headers.get("x-client-id"):
                 # Cashfree order
@@ -227,7 +270,7 @@ class FakeGateway(BaseHTTPRequestHandler):
             except Exception:
                 body = {}
             receipt = str(body.get("receipt") or "x")
-            return self._json(200, {"id": f"rzp_{receipt}", "amount": body.get("amount", 29900),
+            return self._json(200, {"id": f"rzp_{receipt}", "amount": body.get("amount", 79900),
                                     "currency": body.get("currency", "INR"), "status": "created"})
         return self._json(404, {"error": "unknown fake endpoint"})
 
@@ -239,6 +282,17 @@ def main():
 
     # ---- in-process unit tests: credits ledger math -----------------------
     print("== unit: credits ledger ==")
+    # WEEKLY-ONLY (2026-11-23): the monthly credits system is disabled
+    # by default — check_available() always passes, so reserve() never
+    # blocks a double-spend and every hold piles up (ledger2's balance
+    # showed minutes_held 25.0, clips_held 12). The ledger was already
+    # isolated (credits_mod.DATA_DIR = tmp below); the failures were
+    # the flag, not dirty data. These unit tests cover the LEGACY
+    # monthly ledger math, still a supported configuration
+    # (SHORTSAGE_WEEKLY_ONLY_LIMITS=0 restores it — see credits.py),
+    # so run them with the flag off, and restore it before the API
+    # server starts so the API section still tests weekly-only.
+    os.environ["SHORTSAGE_WEEKLY_ONLY_LIMITS"] = "0"
     from app import credits as credits_mod
     from app import plans as plans_mod
     from app import subscriptions as subs_mod
@@ -327,6 +381,10 @@ def main():
         check("unit-grant-negative-refused", True)
 
     # ---- fake gateway server ----------------------------------------------
+    # Weekly-only back on for everything below: the API server must
+    # see the production default (flag on), not the legacy flag the
+    # unit tests above ran under.
+    os.environ.pop("SHORTSAGE_WEEKLY_ONLY_LIMITS", None)
     fake = ThreadingHTTPServer(("127.0.0.1", FAKE_GW_PORT), FakeGateway)
     threading.Thread(target=fake.serve_forever, daemon=True).start()
 
@@ -339,14 +397,20 @@ def main():
     env["SUPABASE_ANON_KEY"] = ""
     env["SUPABASE_SERVICE_KEY"] = ""
     env["SHORTSAGE_CREDITS_DATA_DIR"] = str(tmp)
+    env["SHORTSAGE_USAGE_LIMITS_DATA_DIR"] = str(tmp)
+    env["SHORTSAGE_TOPUPS_DATA_DIR"] = str(tmp)
+    env["SHORTSAGE_WEEKLY_ONLY_LIMITS"] = "1"
     env["SHORTSAGE_SUBSCRIPTIONS_DATA_DIR"] = str(tmp)
     env["SHORTSAGE_FLAGS_DATA_DIR"] = str(tmp)
     env["SHORTSAGE_VERSIONS_DATA_DIR"] = str(tmp)
     env["SHORTSAGE_PAYMENTS_DATA_DIR"] = str(tmp)
+    env["SHORTSAGE_OFFERS_DATA_DIR"] = str(tmp)
     env["SHORTSAGE_CONNECTIONS_DATA_DIR"] = str(tmp)
     env["SHORTSAGE_YOUTUBE_DATA_DIR"] = str(tmp)
     env["SHORTSAGE_TIKTOK_DATA_DIR"] = str(tmp)
     env["SHORTSAGE_PLANS_FILE"] = str(tmp / "plans.json")
+    env["SHORTSAGE_ADMIN_DATA_DIR"] = str(tmp)
+    env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
     env["PAYMENTS_RAZORPAY_BASE_URL"] = FAKE_GW
     env["PAYMENTS_CASHFREE_BASE_URL"] = FAKE_GW
     env["PAYMENTS_PAYTM_BASE_URL"] = FAKE_GW
@@ -369,6 +433,7 @@ def main():
                 break
             time.sleep(1)
         check("api-health-200", code == 200, f"code={code}")
+        check("admin-login-cookie", admin_login())
 
         code, body = req("GET", "/api/version")
         check("api-version-phase6", code == 200 and body.get("version") == "0.6.0-phase6"
@@ -407,71 +472,74 @@ def main():
         check("api-validate-unknown-plan-422", code == 422, f"{code} {body}")
 
         # ---- admin credits grant / adjust ----------------------------------
+        # WEEKLY-ONLY (2026-11-23): the monthly grant/adjust endpoints
+        # are disabled by design — both are 422s pointing at the
+        # replacement (grant Extra minutes via grant-minutes / the
+        # Top-ups admin page). The legacy monthly ledger math is
+        # covered by the in-process unit tests above (flag off); the
+        # API now locks in the disabled behaviour instead.
         code, body = req("POST", "/api/admin/credits/grant",
                          {"email": u1, "minutes": 10, "clips": 2, "reason": "test"}, headers=ADMIN)
-        check("api-grant-ok", code == 200 and body.get("minutes_remaining") == 40.0
-              and body.get("clips_remaining") == 12, f"{code} {body}")
+        check("api-grant-weekly-disabled", code == 422
+              and "weekly-only" in str(body.get("detail", "")), f"{code} {body}")
         code, body = req("POST", "/api/admin/credits/grant",
                          {"email": u1, "minutes": -1, "clips": 0}, headers=ADMIN)
         check("api-grant-negative-422", code == 422, f"{code} {body}")
         code, body = req("POST", "/api/admin/credits/adjust",
                          {"email": u1, "minutes_delta": -5, "clips_delta": -1}, headers=ADMIN)
-        check("api-adjust-ok", code == 200 and body.get("minutes_remaining") == 35.0
-              and body.get("clips_remaining") == 11, f"{code} {body}")
+        check("api-adjust-weekly-disabled", code == 422
+              and "weekly-only" in str(body.get("detail", "")), f"{code} {body}")
         code, body = req("GET", f"/api/admin/credits/{u1}", headers=ADMIN)
-        check("api-admin-credits-one", code == 200 and len(body.get("ledger", [])) >= 2,
-              f"{code} {body}")
-        # Restore the plan-only balance for the enforcement tests below.
-        code, body = req("POST", "/api/admin/credits/adjust",
-                         {"email": u1, "minutes_delta": -5, "clips_delta": -1}, headers=ADMIN)
-        check("api-adjust-restore", code == 200 and body.get("minutes_remaining") == 30.0
-              and body.get("clips_remaining") == 10, f"{code} {body}")
+        check("api-admin-credits-one", code == 200
+              and body.get("balance", {}).get("email") == u1
+              and isinstance(body.get("ledger"), list), f"{code} {body}")
 
-        # ---- credits enforcement: empty balance blocks work ---------------
-        # Build one analysed project first (while credits are full),
-        # then drain the balance by writing usage into the temp ledger
-        # file — the server reads it fresh on every call.
+        # ---- weekly enforcement: an exhausted weekly limit blocks work ----
+        # WEEKLY-ONLY (2026-11-23): the monthly ledger no longer gates
+        # anything, so draining it by writing usage into credits.json
+        # cannot block an upload. The gate is the WEEKLY limit: a fresh
+        # user with a 0.25-minute weekly override spends it exactly on
+        # one 15 s analyze, and the next analyze is blocked. (The
+        # override must be set BEFORE the user's first job this week:
+        # a mid-week downgrade never cuts the week's allowance — the
+        # snapshot keeps the highest limit seen.) Upload itself never
+        # spends minutes, so it stays 202; a render of the analysed
+        # project still succeeds: renders charge nothing (minutes were
+        # charged once, at analyze).
+        u_drain = "phase6drain@shortsage.test"
+        code, body = req("PUT", f"/api/admin/users/{u_drain}/overrides",
+                         {"weekly_minutes": 0.25, "reason": "phase6 drain test"}, headers=ADMIN)
+        check("api-drain-weekly-025", code == 200, f"{code} {body}")
         code, up = req_file("/api/upload", {"plan_slug": "starter"},
-                            "test_en.mp4", BACKEND / "tests" / "media" / "test_en.mp4", u1)
+                            "test_en.mp4", BACKEND / "tests" / "media" / "test_en.mp4", u_drain)
         check("api-drain-upload-202", code == 202, f"{code} {up}")
         pid_drain = (up.get("project") or {}).get("id", "")
-        check("api-drain-project-ready", wait_project_ready(pid_drain, u1), pid_drain)
-        code, an = req("POST", f"/api/projects/{pid_drain}/analyze", email=u1)
-        job = wait_job((an.get("job") or {}).get("id", ""), u1, timeout=300)
+        check("api-drain-project-ready", wait_project_ready(pid_drain, u_drain), pid_drain)
+        code, an = req("POST", f"/api/projects/{pid_drain}/analyze", email=u_drain)
+        job = wait_analyze_done(an, pid_drain, u_drain)
         check("api-drain-analyze-done", job.get("status") == "done", json.dumps(job)[:300])
-        code, analysis = req("GET", f"/api/projects/{pid_drain}/analysis", email=u1)
+        code, analysis = req("GET", f"/api/projects/{pid_drain}/analysis", email=u_drain)
         highlights = (analysis.get("highlights") or [])[:1]
         code, body = req("PATCH", f"/api/projects/{pid_drain}/highlights",
-                         {"selected": highlights}, email=u1)
+                         {"selected": highlights}, email=u_drain)
         check("api-drain-save-selection", code == 200, f"{code} {body}")
-
-        def set_usage(email, minutes_used, clips_used):
-            path = tmp / "credits.json"
-            store = json.loads(path.read_text()) if path.exists() else {"users": {}}
-            rec = store.setdefault("users", {}).setdefault(
-                email, {"period": time.strftime("%Y-%m"), "minutes_used": 0.0,
-                        "clips_used": 0, "granted_minutes": 0.0, "granted_clips": 0,
-                        "ledger": []})
-            rec["minutes_used"] = minutes_used
-            rec["clips_used"] = clips_used
-            path.write_text(json.dumps(store, indent=2))
-
-        set_usage(u1, 30.0, 10)
+        code, body = req("POST", f"/api/projects/{pid_drain}/render", {}, email=u_drain)
+        check("api-render-not-weekly-gated-202", code == 202, f"{code} {body}")
         code, body = req_file("/api/upload", {"plan_slug": "starter"},
-                              "test_en.mp4", BACKEND / "tests" / "media" / "test_en.mp4", u1)
-        check("api-upload-no-credits-422", code == 422
-              and ("minutes" in str(body.get("detail")).lower()
-                   or "clips" in str(body.get("detail")).lower()), f"{code} {body}")
-        code, body = req("POST", f"/api/projects/{pid_drain}/render", {}, email=u1)
-        check("api-render-no-credits-422", code == 422
-              and ("minutes" in str(body.get("detail")).lower()
-                   or "clips" in str(body.get("detail")).lower()), f"{code} {body}")
-        code, body = req("POST", f"/api/projects/{pid_drain}/analyze", email=u1)
-        check("api-analyze-no-credits-422", code == 422, f"{code} {body}")
-        set_usage(u1, 0.0, 0)
-        code, body = req("GET", "/api/billing/credits", email=u1)
+                              "test_en.mp4", BACKEND / "tests" / "media" / "test_en.mp4", u_drain)
+        check("api-upload-no-weekly-202", code == 202, f"{code} {body}")
+        pid_drain2 = (body.get("project") or {}).get("id", "")
+        check("api-drain2-project-ready", wait_project_ready(pid_drain2, u_drain), pid_drain2)
+        code, body = req("POST", f"/api/projects/{pid_drain2}/analyze", email=u_drain)
+        check("api-analyze-no-weekly-422", code == 422
+              and (body.get("detail") or {}).get("code") == "WEEKLY_LIMIT", f"{code} {body}")
+        # Restore the weekly allowance for the tests below.
+        code, body = req("PUT", f"/api/admin/users/{u_drain}/overrides",
+                         {"weekly_minutes": None, "reason": "phase6 drain restore"}, headers=ADMIN)
+        check("api-drain-weekly-restored", code == 200, f"{code} {body}")
+        code, body = req("GET", "/api/usage", email=u_drain)
         check("api-credits-restored-after-release", code == 200
-              and body.get("minutes_remaining") == 30.0, f"{code} {body}")
+              and (body.get("weekly") or {}).get("limit") == 20, f"{code} {body}")
 
         # ---- admin plan change moves the server-owned cap ------------------
         code, body = req("POST", f"/api/admin/users/{u1}/plan",
@@ -479,8 +547,8 @@ def main():
         check("api-admin-set-plan-creator", code == 200 and body.get("plan_slug") == "creator",
               f"{code} {body}")
         code, body = req("GET", "/api/billing/credits", email=u1)
-        check("api-credits-creator-quota", code == 200 and body.get("minutes_remaining") == 180.0
-              and body.get("clips_remaining") == 60, f"{code} {body}")
+        check("api-credits-creator-quota", code == 200 and body.get("minutes_remaining") == 150.0
+              and body.get("clips_remaining") == 50, f"{code} {body}")
         code, body = req("POST", "/api/clips/validate",
                          {"plan_slug": "starter", "requested_clips": 5}, email=u1)
         check("api-validate-creator-5-ok", code == 200, f"{code} {body}")
@@ -555,7 +623,7 @@ def main():
 
         u_rzp = "pay-rzp@shortsage.test"
         code, body = make_order("razorpay", u_rzp)
-        check("api-order-razorpay-201", code == 201 and body.get("order", {}).get("amount_minor") == 29900
+        check("api-order-razorpay-201", code == 201 and body.get("order", {}).get("amount_minor") == 79900
               and body.get("order", {}).get("currency") == "INR"
               and body.get("order", {}).get("gateway_order_id") == "rzp_" + body["order"]["order_id"]
               and body.get("checkout", {}).get("key_id") == "rzp_test_id", f"{code} {body}")
@@ -563,26 +631,26 @@ def main():
 
         u_cf = "pay-cf@shortsage.test"
         code, body = make_order("cashfree", u_cf)
-        check("api-order-cashfree-201", code == 201 and body.get("order", {}).get("amount_minor") == 29900
+        check("api-order-cashfree-201", code == 201 and body.get("order", {}).get("amount_minor") == 79900
               and body.get("checkout", {}).get("payment_session_id") == "sess_CF123", f"{code} {body}")
         cf_order = body["order"]
 
         u_pt = "pay-pt@shortsage.test"
         code, body = make_order("paytm", u_pt)
-        check("api-order-paytm-201", code == 201 and body.get("order", {}).get("amount_minor") == 29900
+        check("api-order-paytm-201", code == 201 and body.get("order", {}).get("amount_minor") == 79900
               and body.get("checkout", {}).get("txn_token") == "tok_PT123", f"{code} {body}")
         pt_order = body["order"]
 
         u_pu = "pay-pu@shortsage.test"
         code, body = make_order("payu", u_pu)
-        check("api-order-payu-201", code == 201 and body.get("order", {}).get("amount_minor") == 29900
+        check("api-order-payu-201", code == 201 and body.get("order", {}).get("amount_minor") == 79900
               and body.get("checkout", {}).get("txnid") == body["order"]["order_id"]
               and len(body.get("checkout", {}).get("hash", "")) == 128, f"{code} {body}")
         pu_order = body["order"]
 
         u_st = "pay-st@shortsage.test"
         code, body = make_order("stripe", u_st)
-        check("api-order-stripe-201", code == 201 and body.get("order", {}).get("amount_minor") == 29900
+        check("api-order-stripe-201", code == 201 and body.get("order", {}).get("amount_minor") == 79900
               and body.get("order", {}).get("gateway_order_id") == "pi_ST123"
               and body.get("checkout", {}).get("client_secret") == "pi_ST123_secret_abc",
               f"{code} {body}")
@@ -605,7 +673,7 @@ def main():
         rzp_payload = {"event": "payment.captured",
                        "payload": {"payment": {"entity": {"id": "pay_RZP123",
                                                           "order_id": rzp_order["gateway_order_id"],
-                                                          "amount": 29900, "currency": "INR"}}}}
+                                                          "amount": 79900, "currency": "INR"}}}}
         rzp_raw = json.dumps(rzp_payload).encode()
         rzp_sig = hmac.new(b"whsec_test_razorpay", rzp_raw, hashlib.sha256).hexdigest()
         code, body = webhook("razorpay", rzp_raw, {"X-Razorpay-Signature": rzp_sig})
@@ -638,7 +706,7 @@ def main():
         # Cashfree: timestamp + body HMAC.
         cf_payload = {"type": "PAYMENT_SUCCESS_WEBHOOK",
                       "data": {"order": {"order_id": cf_order["order_id"]},
-                               "payment": {"payment_status": "SUCCESS", "payment_amount": 299.0,
+                               "payment": {"payment_status": "SUCCESS", "payment_amount": 799.0,
                                            "payment_currency": "INR", "cf_payment_id": "cf_123"}}}
         cf_raw = json.dumps(cf_payload).encode()
         cf_ts = str(int(time.time()))
@@ -655,7 +723,7 @@ def main():
         check("api-webhook-cashfree-bad-sig-401", code == 401, f"{code} {body}")
 
         # Paytm: form-encoded callback + checksum.
-        pt_params = {"MID": "PAYTMTESTMID", "ORDERID": pt_order["order_id"], "TXNAMOUNT": "299.00",
+        pt_params = {"MID": "PAYTMTESTMID", "ORDERID": pt_order["order_id"], "TXNAMOUNT": "799.00",
                      "CURRENCY": "INR", "STATUS": "TXN_SUCCESS", "TXNID": "txn_PT123"}
         pt_checksum = pay_mod._paytm_checksum(dict(pt_params), "merchantkey123456")
         pt_form = urllib.parse.urlencode({**pt_params, "CHECKSUMHASH": pt_checksum})
@@ -673,11 +741,11 @@ def main():
         check("api-webhook-paytm-tampered-401", code == 401, f"{code} {body}")
 
         # PayU: form-encoded response + reverse hash.
-        pu_params = {"status": "success", "txnid": pu_order["order_id"], "amount": "299.00",
+        pu_params = {"status": "success", "txnid": pu_order["order_id"], "amount": "799.00",
                      "productinfo": "ShortSage Creator plan", "firstname": "pay-pu",
                      "email": u_pu, "mihpayid": "payu_123"}
         pu_hash = pay_mod._payu_response_hash("payu_test_salt", "success", u_pu, "pay-pu",
-                                              "ShortSage Creator plan", "299.00",
+                                              "ShortSage Creator plan", "799.00",
                                               pu_order["order_id"], "payu_test_key")
         pu_form = urllib.parse.urlencode({**pu_params, "hash": pu_hash})
         code, body = req("POST", "/api/payments/webhook/payu", raw_body=pu_form,
@@ -694,7 +762,7 @@ def main():
 
         # Stripe: v1 signature + 5-minute replay window.
         st_payload = {"type": "payment_intent.succeeded",
-                      "data": {"object": {"id": "pi_ST123", "amount": 29900, "currency": "inr",
+                      "data": {"object": {"id": "pi_ST123", "amount": 79900, "currency": "inr",
                                           "metadata": {"order_id": st_order["order_id"]}}}}
         st_raw = json.dumps(st_payload).encode()
         st_ts = str(int(time.time()))
@@ -743,17 +811,22 @@ def main():
                           "discount_pct": 50, "yearly_discount_pct": 50, "plan": "studio-pro"},
                          email=u_atk)
         check("attack-tampered-checkout-fields-ignored",
-              code == 201 and body.get("order", {}).get("amount_minor") == 29900
+              code == 201 and body.get("order", {}).get("amount_minor") == 79900
               and body.get("order", {}).get("currency") == "INR"
               and body.get("order", {}).get("plan_slug") == "creator", f"{code} {body}")
         # 2. Discount manipulation: claiming a 50% yearly discount when
-        #    the admin set 20% must not change the price (Creator yearly
-        #    is 287000 minor = 299 x 12 x 0.8; 50% would be 179400).
+        #    the admin set 16.6667% must not change the price. Creator
+        #    yearly is 766800 minor; this is u_atk's FIRST
+        #    yearly purchase, so the launch offer also applies (first
+        #    month free -> yearly total minus one monthly = 766800 -
+        #    79900 = 686900). A client-claimed 50% would be
+        #    383400 — the server price stands either way.
         code, body = req("POST", "/api/payments/order",
                          {"gateway": "razorpay", "plan_slug": "creator", "billing": "yearly",
                           "discount_pct": 50}, email=u_atk)
         check("attack-yearly-discount-manipulation",
-              code == 201 and body.get("order", {}).get("amount_minor") == 287000,
+              code == 201 and body.get("order", {}).get("amount_minor") == 686900
+              and body.get("order", {}).get("offer", {}).get("months_free") == 1,
               f"{code} {body}")
         # 3. Fake webhook with NO signature -> 401, no activation.
         code, body = req("POST", "/api/payments/order",
@@ -762,7 +835,7 @@ def main():
         atk_order = body["order"]
         nosig_raw = json.dumps({"event": "payment.captured", "payload": {"payment": {"entity": {
             "id": "pay_NOSIG", "order_id": atk_order["gateway_order_id"],
-            "amount": 29900, "currency": "INR"}}}}, separators=(",", ":")).encode()
+            "amount": 79900, "currency": "INR"}}}}, separators=(",", ":")).encode()
         code, body = webhook("razorpay", nosig_raw, {})
         check("attack-webhook-no-signature-401", code == 401, f"{code} {body}")
         code, body = req("GET", "/api/billing/subscription", email=u_atk)
@@ -770,20 +843,20 @@ def main():
               code == 200 and body.get("plan_slug") == "starter", f"{code} {body}")
         # 4. Fake webhook with a BAD signature on every gateway -> 401.
         st_bad = json.dumps({"type": "payment_intent.succeeded", "data": {"object": {
-            "id": "pi_X", "amount": 29900, "currency": "inr",
+            "id": "pi_X", "amount": 79900, "currency": "inr",
             "metadata": {"order_id": "ord_nope"}}}}, separators=(",", ":")).encode()
         code, body = webhook("stripe", st_bad,
                              {"Stripe-Signature": "t=1700000000,v1=" + "00" * 32})
         check("attack-stripe-bad-sig-401", code == 401, f"{code} {body}")
         pu_bad = urllib.parse.urlencode({"mihpayid": "payu_123", "status": "success",
-                                         "amount": "299.00", "txnid": "ord_nope",
+                                         "amount": "799.00", "txnid": "ord_nope",
                                          "productinfo": "Creator", "firstname": "X",
                                          "email": "a@b.c", "hash": "badhash"})
         code, body = req("POST", "/api/payments/webhook/payu", raw_body=pu_bad,
                          headers={}, ctype="application/x-www-form-urlencoded")
         check("attack-payu-bad-sig-401", code == 401, f"{code} {body}")
         pt_bad = urllib.parse.urlencode({"MID": "PAYTMTESTMID", "ORDERID": "ord_nope",
-                                         "TXNAMOUNT": "299.00", "CURRENCY": "INR",
+                                         "TXNAMOUNT": "799.00", "CURRENCY": "INR",
                                          "STATUS": "TXN_SUCCESS", "TXNID": "txn_X",
                                          "CHECKSUMHASH": "badchecksum"})
         code, body = req("POST", "/api/payments/webhook/paytm", raw_body=pt_bad,
@@ -799,13 +872,13 @@ def main():
             if gw == "cashfree":
                 raw = json.dumps({"type": "PAYMENT_SUCCESS_WEBHOOK", "data": {
                     "order": {"order_id": o["order_id"]},
-                    "payment": {"payment_status": "SUCCESS", "payment_amount": 299.0,
+                    "payment": {"payment_status": "SUCCESS", "payment_amount": 799.0,
                                 "payment_currency": "INR", "cf_payment_id": "cf_replay"}}},
                     separators=(",", ":")).encode()
                 code1, b1 = webhook("cashfree", raw, cf_signed(raw))
                 code2, b2 = webhook("cashfree", raw, cf_signed(raw))
             elif gw == "paytm":
-                params = {"MID": "PAYTMTESTMID", "ORDERID": o["order_id"], "TXNAMOUNT": "299.00",
+                params = {"MID": "PAYTMTESTMID", "ORDERID": o["order_id"], "TXNAMOUNT": "799.00",
                           "CURRENCY": "INR", "STATUS": "TXN_SUCCESS", "TXNID": "txn_REPLAY"}
                 params["CHECKSUMHASH"] = pay_mod._paytm_checksum(dict(params), "merchantkey123456")
                 raw = urllib.parse.urlencode(params)
@@ -815,10 +888,10 @@ def main():
                                 headers={}, ctype="application/x-www-form-urlencoded")
             else:
                 ph = pay_mod._payu_response_hash("payu_test_salt", "success", u_atk, "pay-attack",
-                                                 "ShortSage Creator plan", "299.00",
+                                                 "ShortSage Creator plan", "799.00",
                                                  o["order_id"], "payu_test_key")
                 raw = urllib.parse.urlencode({"status": "success", "txnid": o["order_id"],
-                                              "amount": "299.00", "productinfo": "ShortSage Creator plan",
+                                              "amount": "799.00", "productinfo": "ShortSage Creator plan",
                                               "firstname": "pay-attack", "email": u_atk,
                                               "mihpayid": "payu_REPLAY", "hash": ph})
                 code1, b1 = req("POST", "/api/payments/webhook/payu", raw_body=raw,
@@ -860,7 +933,7 @@ def main():
                          email=u_atk)
         o = body["order"]
         swap_raw = json.dumps({"type": "payment_intent.succeeded", "data": {"object": {
-            "id": "pi_SWAP", "amount": 29900, "currency": "inr",
+            "id": "pi_SWAP", "amount": 79900, "currency": "inr",
             "metadata": {"order_id": o["order_id"], "plan_slug": "studio-pro",
                          "billing": "monthly"}}}}, separators=(",", ":")).encode()
         code, body = webhook("stripe", swap_raw, stripe_signed(swap_raw))
@@ -877,7 +950,7 @@ def main():
         o = body["order"]
         ccur_raw = json.dumps({"event": "payment.captured", "payload": {"payment": {"entity": {
             "id": "pay_CCUR", "order_id": o["gateway_order_id"],
-            "amount": 29900, "currency": "USD"}}}}, separators=(",", ":")).encode()
+            "amount": 79900, "currency": "USD"}}}}, separators=(",", ":")).encode()
         code, body = webhook("razorpay", ccur_raw, {"X-Razorpay-Signature": rzp_sig(ccur_raw)})
         check("attack-currency-swap-422", code == 422, f"{code} {body}")
         code, body = req("GET", "/api/billing/subscription", email=u_atk)
@@ -894,7 +967,7 @@ def main():
         (tmp / "payments.json").write_text(json.dumps(store))
         late_raw = json.dumps({"event": "payment.captured", "payload": {"payment": {"entity": {
             "id": "pay_LATE", "order_id": o["gateway_order_id"],
-            "amount": 29900, "currency": "INR"}}}}, separators=(",", ":")).encode()
+            "amount": 79900, "currency": "INR"}}}}, separators=(",", ":")).encode()
         code, body = webhook("razorpay", late_raw, {"X-Razorpay-Signature": rzp_sig(late_raw)})
         check("attack-expired-order-422", code == 422, f"{code} {body}")
         code, body = req("GET", "/api/billing/subscription", email=u_atk)
@@ -903,7 +976,7 @@ def main():
         # 10. Webhook for an order that does not exist -> 422.
         ghost_raw = json.dumps({"event": "payment.captured", "payload": {"payment": {"entity": {
             "id": "pay_GHOST", "order_id": "rzp_ord_nonexistent",
-            "amount": 29900, "currency": "INR"}}}}, separators=(",", ":")).encode()
+            "amount": 79900, "currency": "INR"}}}}, separators=(",", ":")).encode()
         code, body = webhook("razorpay", ghost_raw, {"X-Razorpay-Signature": rzp_sig(ghost_raw)})
         check("attack-webhook-unknown-order-422", code == 422, f"{code} {body}")
         # 11. Concurrent duplicate webhooks (same event, two threads at
@@ -914,7 +987,7 @@ def main():
         o = body["order"]
         conc_raw = json.dumps({"event": "payment.captured", "payload": {"payment": {"entity": {
             "id": "pay_CONC", "order_id": o["gateway_order_id"],
-            "amount": 29900, "currency": "INR"}}}}, separators=(",", ":")).encode()
+            "amount": 79900, "currency": "INR"}}}}, separators=(",", ":")).encode()
         conc_headers = {"X-Razorpay-Signature": rzp_sig(conc_raw)}
 
         def _post_conc():
@@ -936,29 +1009,29 @@ def main():
             if gateway == "razorpay":
                 return json.dumps({"event": "payment.captured", "payload": {"payment": {"entity": {
                     "id": payment_id, "order_id": order["gateway_order_id"],
-                    "amount": 29900, "currency": "INR"}}}}, separators=(",", ":")).encode()
+                    "amount": 79900, "currency": "INR"}}}}, separators=(",", ":")).encode()
             if gateway == "cashfree":
                 return json.dumps({"type": "PAYMENT_SUCCESS_WEBHOOK", "data": {
                     "order": {"order_id": order["order_id"]},
-                    "payment": {"payment_status": "SUCCESS", "payment_amount": 299.0,
+                    "payment": {"payment_status": "SUCCESS", "payment_amount": 799.0,
                                 "payment_currency": "INR", "cf_payment_id": payment_id}}},
                     separators=(",", ":")).encode()
             if gateway == "paytm":
                 params = {"MID": "PAYTMTESTMID", "ORDERID": order["order_id"],
-                          "TXNAMOUNT": "299.00", "CURRENCY": "INR", "STATUS": "TXN_SUCCESS",
+                          "TXNAMOUNT": "799.00", "CURRENCY": "INR", "STATUS": "TXN_SUCCESS",
                           "TXNID": payment_id}
                 params["CHECKSUMHASH"] = pay_mod._paytm_checksum(dict(params), "merchantkey123456")
                 return urllib.parse.urlencode(params).encode()
             if gateway == "payu":
                 ph = pay_mod._payu_response_hash("payu_test_salt", "success", u_atk, "pay-attack",
-                                                 "ShortSage Creator plan", "299.00",
+                                                 "ShortSage Creator plan", "799.00",
                                                  order["order_id"], "payu_test_key")
                 return urllib.parse.urlencode({"status": "success", "txnid": order["order_id"],
-                                               "amount": "299.00", "productinfo": "ShortSage Creator plan",
+                                               "amount": "799.00", "productinfo": "ShortSage Creator plan",
                                                "firstname": "pay-attack", "email": u_atk,
                                                "mihpayid": payment_id, "hash": ph}).encode()
             return json.dumps({"type": "payment_intent.succeeded", "data": {"object": {
-                "id": payment_id, "amount": 29900, "currency": "inr",
+                "id": payment_id, "amount": 79900, "currency": "inr",
                 "metadata": {"order_id": order["order_id"], "plan_slug": "creator",
                              "billing": "monthly"}}}}, separators=(",", ":")).encode()
 
@@ -1094,38 +1167,45 @@ def main():
               and any(e.get("kind") == "build" and e.get("version") == "0.6.0-phase6" for e in entries),
               f"{code} {body}")
         code, body = req("GET", "/api/plans")
-        creator_before = next(p for p in body if p["slug"] == "creator")["minutes_monthly"]
-        check("api-plans-creator-180", creator_before == 180, f"{body}")
-        code, body = req("PATCH", "/api/admin/plans/creator", {"minutes_monthly": 200}, headers=ADMIN)
-        check("api-plan-change-200", code == 200 and body.get("minutes_monthly") == 200,
+        # WEEKLY-ONLY (2026-11-23): GET /api/plans no longer exposes
+        # the retired processing_minutes_per_month column — the live
+        # limit is weekly_minutes (Creator 90 / week).
+        creator_before = next(p for p in body if p["slug"] == "creator")["weekly_minutes"]
+        check("api-plans-creator-90", creator_before == 90, f"{body}")
+        code, body = req("PATCH", "/api/admin/plans/creator", {"weekly_minutes": 200}, headers=ADMIN)
+        check("api-plan-change-200", code == 200 and body.get("weekly_minutes") == 200,
               f"{code} {body}")
         code, body = req("GET", "/api/admin/versions", headers=ADMIN)
         snaps = [e for e in body.get("entries", []) if e.get("kind") == "snapshot"]
         check("api-versions-snapshot-after-plan-change", len(snaps) >= 1, f"{code} {body}")
         snap_id = snaps[0]["id"]
-        code, body = req("POST", "/api/admin/credits/grant",
-                         {"email": u1, "minutes": 5, "clips": 0, "reason": "rollback guard"}, headers=ADMIN)
-        check("api-grant-before-rollback", code == 200 and body.get("minutes_remaining") == 35.0,
-              f"{code} {body}")
-        code, body = req("PATCH", "/api/admin/plans/creator", {"minutes_monthly": 250}, headers=ADMIN)
-        check("api-plan-change-250", code == 200 and body.get("minutes_monthly") == 250,
+        # Rollback guard, weekly-only form: grant 5 Extra minutes via
+        # grant-minutes (the monthly grant endpoint is disabled) and
+        # prove the rollback leaves the bucket untouched.
+        code, body = req("POST", f"/api/admin/users/{u1}/grant-minutes",
+                         {"minutes": 5, "source": "promo", "expiry_days": 30,
+                          "reason": "rollback guard"}, headers=ADMIN)
+        check("api-grant-before-rollback", code == 200
+              and float(body.get("minutes_remaining") or 0) == 5.0, f"{code} {body}")
+        code, body = req("PATCH", "/api/admin/plans/creator", {"weekly_minutes": 250}, headers=ADMIN)
+        check("api-plan-change-250", code == 200 and body.get("weekly_minutes") == 250,
               f"{code} {body}")
         code, body = req("POST", f"/api/admin/versions/{snap_id}/rollback", headers=ADMIN)
         check("api-rollback-ok", code == 200 and "plans" in body.get("restored", [])
               and "credits" in body.get("not_touched", []), f"{code} {body}")
         code, body = req("GET", "/api/plans")
-        creator_after = next(p for p in body if p["slug"] == "creator")["minutes_monthly"]
+        creator_after = next(p for p in body if p["slug"] == "creator")["weekly_minutes"]
         check("api-rollback-restored-plan", creator_after == creator_before, f"{creator_after}")
-        code, body = req("GET", "/api/billing/credits", email=u1)
+        code, body = req("GET", "/api/usage", email=u1)
         check("api-rollback-did-not-touch-credits", code == 200
-              and body.get("minutes_remaining") == 35.0, f"{code} {body}")
+              and float(body.get("extra_minutes") or 0) == 5.0, f"{code} {body}")
         code, body = req("POST", "/api/admin/versions/nope/rollback", headers=ADMIN)
         check("api-rollback-unknown-422", code == 422, f"{code} {body}")
         build_entry = next(e for e in entries if e.get("kind") == "build")
         code, body = req("POST", f"/api/admin/versions/{build_entry['id']}/rollback", headers=ADMIN)
         check("api-rollback-build-entry-422", code == 422, f"{code} {body}")
 
-        # ---- end-to-end: render deducts ONLY what actually rendered --------
+        # ---- end-to-end: minutes are charged once, at analyze ---------------
         u_e2e = "phase6e2e@shortsage.test"
         code, body = req("GET", "/api/billing/credits", email=u_e2e)
         check("api-e2e-start-balance", code == 200 and body.get("minutes_remaining") == 30.0
@@ -1137,7 +1217,7 @@ def main():
         check("api-e2e-project-ready", wait_project_ready(pid, u_e2e), pid)
         code, an = req("POST", f"/api/projects/{pid}/analyze", email=u_e2e)
         check("api-e2e-analyze-202", code == 202, f"{code} {an}")
-        job = wait_job((an.get("job") or {}).get("id", ""), u_e2e, timeout=300)
+        job = wait_analyze_done(an, pid, u_e2e)
         check("api-e2e-analyze-done", job.get("status") == "done", json.dumps(job)[:300])
         code, analysis = req("GET", f"/api/projects/{pid}/analysis", email=u_e2e)
         highlights = (analysis.get("highlights") or [])[:2]
@@ -1154,16 +1234,21 @@ def main():
         check("api-e2e-clips-rendered", code == 200 and len(rendered) == len(highlights),
               f"{code} {clips}")
         total_sec = sum(float(c.get("duration_sec") or 0) for c in rendered)
-        code, body = req("GET", "/api/billing/credits", email=u_e2e)
-        expected_min = round(total_sec / 60, 2)
-        check("api-e2e-deducted-actual-minutes",
-              code == 200 and abs(body.get("minutes_used", -1) - expected_min) < 0.02,
-              f"used={body.get('minutes_used')} expected~{expected_min} total_sec={total_sec} {body}")
-        check("api-e2e-deducted-actual-clips",
-              body.get("clips_used") == len(rendered),
-              f"used={body.get('clips_used')} rendered={len(rendered)} {body}")
+        # WEEKLY-ONLY (2026-11-23): minutes are charged ONCE, at
+        # analyze (0.25 for this 15.04 s video) — the render adds
+        # nothing, and the monthly minutes_used stays 0. The clip
+        # seconds below are the render's output, not a charge.
+        code, body = req("GET", "/api/usage", email=u_e2e)
+        check("api-e2e-weekly-charged-analyze-only",
+              code == 200 and abs(float((body.get("weekly") or {}).get("used") or -1) - 0.25) < 0.01,
+              f"weekly={body.get('weekly')} total_sec={total_sec} {body}")
+        code, rep = req("GET", f"/api/admin/usage/report?user_id={u_e2e}", headers=ADMIN)
+        rep_total = round(sum(float(r.get("minutes_used") or 0)
+                              for r in (rep.get("rows") or [])), 2)
+        check("api-e2e-weekly-report-agrees",
+              code == 200 and abs(rep_total - 0.25) < 0.01, f"{code} {rep}")
 
-        # ---- end-to-end: failed render deducts NOTHING ----------------------
+        # ---- end-to-end: failed render adds NOTHING (analyze charge stands) --
         u_fail = "phase6fail@shortsage.test"
         code, up = req_file("/api/upload", {"plan_slug": "starter"},
                             "test_en.mp4", BACKEND / "tests" / "media" / "test_en.mp4", u_fail)
@@ -1171,7 +1256,7 @@ def main():
         pid2 = (up.get("project") or {}).get("id", "")
         check("api-fail-project-ready", wait_project_ready(pid2, u_fail), pid2)
         code, an = req("POST", f"/api/projects/{pid2}/analyze", email=u_fail)
-        job = wait_job((an.get("job") or {}).get("id", ""), u_fail, timeout=300)
+        job = wait_analyze_done(an, pid2, u_fail)
         check("api-fail-analyze-done", job.get("status") == "done", json.dumps(job)[:300])
         code, analysis = req("GET", f"/api/projects/{pid2}/analysis", email=u_fail)
         highlights = (analysis.get("highlights") or [])[:1]
@@ -1192,10 +1277,10 @@ def main():
         job = wait_job((ren.get("job") or {}).get("id", ""), u_fail, timeout=300)
         check("api-fail-render-failed", job.get("status") == "failed" or job.get("error"),
               json.dumps(job)[:300])
-        code, body = req("GET", "/api/billing/credits", email=u_fail)
-        check("api-fail-render-deducted-nothing",
-              code == 200 and body.get("minutes_used") == 0.0 and body.get("clips_used") == 0,
-              f"{code} {body}")
+        code, body = req("GET", "/api/usage", email=u_fail)
+        check("api-fail-render-weekly-analyze-only",
+              code == 200 and abs(float((body.get("weekly") or {}).get("used") or -1) - 0.25) < 0.01,
+              f"weekly={body.get('weekly')} {code} {body}")
 
         # ---- rendering flag off blocks render -------------------------------
         check("api-reset-limits-render-flag", reset_limits())

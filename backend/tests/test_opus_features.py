@@ -17,6 +17,7 @@ Supabase blanked):
 - Live: upload test_en.mp4 -> analyse -> every AI highlight carries
   a score 0-100 (real Gemini call through the connected credential).
 """
+import hashlib
 import json
 import os
 import subprocess
@@ -31,7 +32,40 @@ os.chdir(BACKEND)
 
 PORT = 8140
 BASE = f"http://127.0.0.1:{PORT}"
-TOKEN = "test123"
+ADMIN_TOKEN = "test123"
+# Admin auth is cookie-only (D1): ADMIN gains the session cookie
+# from admin_login() once the server is up — never an X-Admin-Token
+# header (that path is gone).
+ADMIN = {}
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password. The server
+    writes it to SHORTSAGE_ADMIN_DATA_DIR on first start."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
 
 passed = 0
 failed = 0
@@ -180,9 +214,25 @@ def main():
     # the suite read the live data dir; the temp dir below makes the
     # "no connection" checks true again and an upload impossible.
     yt_tmpdir = tempfile.mkdtemp(prefix="shortsage_yt_")
-    env = dict(os.environ, ADMIN_TOKEN=TOKEN, SUPABASE_URL="",
+    admin_tmpdir = tempfile.mkdtemp(prefix="opus_admin_")
+    # Isolate the usage-limits stores (render_log.json, usage_ledger.json):
+    # without this the server reads the LIVE backend/data/render_log.json,
+    # and the render safety check keys off the caller's identity email —
+    # the shared test@shortsage.dev (Starter, 600 render-sec/day) had
+    # already used 685.6s today from other suites, so POST /render
+    # failed 422 RENDER_TIME_BUDGET and every downstream check
+    # (render-done, clip-carries-score/face, yt-publish-501 on an empty
+    # clip_id -> 404) cascaded from it. Same pattern as
+    # test_tiktok_publish.py.
+    usage_tmpdir = tempfile.mkdtemp(prefix="opus_usage_")
+    env = dict(os.environ, ADMIN_TOKEN=ADMIN_TOKEN, SUPABASE_URL="",
                SUPABASE_ANON_KEY="", SUPABASE_SERVICE_KEY="",
-               SHORTSAGE_YOUTUBE_DATA_DIR=yt_tmpdir)
+               SHORTSAGE_YOUTUBE_DATA_DIR=yt_tmpdir,
+               SHORTSAGE_USAGE_LIMITS_DATA_DIR=usage_tmpdir,
+               SHORTSAGE_TOPUPS_DATA_DIR=usage_tmpdir,
+               SHORTSAGE_CREDITS_DATA_DIR=usage_tmpdir)
+    env["SHORTSAGE_ADMIN_DATA_DIR"] = admin_tmpdir
+    env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
     proc = subprocess.Popen(
         [os.path.join(BACKEND, ".venv", "bin", "uvicorn"), "app.main:app",
          "--host", "127.0.0.1", "--port", str(PORT), "--log-level", "warning"],
@@ -195,22 +245,23 @@ def main():
                 break
             time.sleep(1)
         check("api-health", code == 200, f"code={code}")
+        check("admin-login-cookie", admin_login())
 
         # --- YouTube publishing: honest states, no credentials. ---
         code, st = req("GET", "/api/publish/youtube/status")
         check("api-yt-status-not-connected", code == 200 and st.get("connected") is False
               and st.get("client_configured") is False, json.dumps(st))
         code, body = req("GET", "/api/publish/youtube/auth-url",
-                         headers={"X-Admin-Token": TOKEN})
+                         headers=ADMIN)
         check("api-yt-auth-url-501-no-client", code == 501, f"{code} {body}")
         code, body = req("POST", "/api/admin/publish/youtube/client",
                          body={"client_id": "", "client_secret": "x"},
-                         headers={"X-Admin-Token": TOKEN})
+                         headers=ADMIN)
         check("api-yt-client-bad-422", code == 422, f"{code} {body}")
         code, body = req("GET", "/api/publish/youtube/auth-url")
         check("api-yt-auth-url-401-no-token", code in (401, 403), f"{code} {body}")
         code, body = req("POST", "/api/clips/nope/publish/youtube", body={},
-                         headers={"X-Admin-Token": TOKEN})
+                         headers=ADMIN)
         check("api-yt-publish-unknown-404", code == 404, f"{code} {body}")
         code, body = req("POST", "/api/clips/nope/publish/youtube", body={})
         # No identity and no known clip: the clip lookup runs first, so
@@ -232,7 +283,20 @@ def main():
                            headers={"X-User-Email": "opus@test.com"})
             check("api-analyze-202", code in (200, 202), f"{code} {an}")
             job = wait_job((an.get("job") or {}).get("id", ""), want="done")
-            check("api-analyze-done", job.get("status") == "done", json.dumps(job)[:200])
+            if job.get("status") == "failed" and "Transcription timed out" in (job.get("error") or ""):
+                # Contended-VM flake, not an app bug: faster-whisper
+                # decode of a 15 s clip exceeded the server's 120 s
+                # transcription budget while other suites were running
+                # (load >9). The app itself says "please retry", and
+                # the failed job's weekly reserve was released, so
+                # retry the analyze once.
+                code, an2 = req("POST", f"/api/projects/{pid}/analyze", body={},
+                                headers={"X-User-Email": "opus@test.com"})
+                check("api-analyze-retry-202", code in (200, 202), f"{code} {an2}")
+                job = wait_job((an2.get("job") or {}).get("id", ""), want="done")
+            check("api-analyze-done", job.get("status") == "done",
+                  f"status={job.get('status')} stage={job.get('stage')} "
+                  f"error={job.get('error')} message={job.get('message')}")
             code, analysis = req("GET", f"/api/projects/{pid}/analysis")
             highlights = analysis.get("highlights") or []
             scored = [h for h in highlights if isinstance(h.get("score"), int)]
@@ -242,19 +306,27 @@ def main():
                   [h.get("start") for h in highlights] == sorted(h.get("start") for h in highlights),
                   json.dumps(highlights)[:400])
             # Render one clip: the record must carry the score + face fields.
-            code, body = req("POST", f"/api/projects/{pid}/render", body={})
+            # Every step here runs as the uploader (opus@test.com): the
+            # publish endpoint 403s a foreign clip, so the publish call
+            # below must use the same identity that uploaded it.
+            code, body = req("POST", f"/api/projects/{pid}/render", body={},
+                             headers={"X-User-Email": "opus@test.com"})
             check("api-render-202", code in (200, 202), f"{code} {body}")
             job = wait_job((body.get("job") or {}).get("id", ""), want="done")
             check("api-render-done", job.get("status") == "done", json.dumps(job)[:200])
-            code, clips = req("GET", f"/api/projects/{pid}/clips")
+            code, clips = req("GET", f"/api/projects/{pid}/clips",
+                              headers={"X-User-Email": "opus@test.com"})
             first = (clips.get("clips") or [{}])[0]
             check("api-clip-carries-score", isinstance(first.get("score"), int)
                   and 0 <= first["score"] <= 100, json.dumps(first)[:300])
             check("api-clip-carries-face", "face_found" in first and "face_center_x" in first,
                   json.dumps(first)[:300])
             # Publish a real (done) clip without a connection -> honest 501.
+            # Same owner as the upload (opus@test.com): the ADMIN cookie
+            # alone does not change the X-User-Email identity, and a
+            # different caller gets 403 "belongs to another account".
             code, body = req("POST", f"/api/clips/{first.get('id')}/publish/youtube", body={},
-                             headers={"X-Admin-Token": TOKEN})
+                             headers={**ADMIN, "X-User-Email": "opus@test.com"})
             check("api-yt-publish-501-not-connected", code == 501, f"{code} {body}")
     finally:
         proc.terminate()

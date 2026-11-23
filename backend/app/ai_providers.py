@@ -61,6 +61,7 @@ import os
 import re
 
 from . import clip_duration as clip_duration_mod
+from . import virality as virality_mod
 
 DATA_DIR = os.environ.get("SHORTSAGE_AI_PROVIDERS_DATA_DIR") or os.path.join(os.path.dirname(__file__), "..", "data")
 GEMINI_SECRET_FILE = os.path.join(DATA_DIR, "gemini_secret.json")
@@ -176,11 +177,15 @@ def validate_highlights(raw: object, duration_sec: float, max_clips: int,
             "end": round(end, 2),
             "title": str(item.get("title") or "Highlight").strip()[:120] or "Highlight",
             "reason": str(item.get("reason") or "").strip()[:300],
-            # Virality score (Opus-style): 0-100, or None when the
-            # provider did not give one (manual clips have none).
-            # Clamped — a bad value never reaches the user.
-            "score": _clean_score(item.get("score")),
-            "score_reason": str(item.get("score_reason") or "").strip()[:200],
+            # Virality score: three sub-scores (hook / context /
+            # engagement, 0-100 each) + the combined virality_score,
+            # calculated on the SERVER from the sub-scores with the
+            # admin's weights (default 40/30/30) — the AI's numbers
+            # are clamped, never trusted blindly. When the provider
+            # gave no usable sub-scores, virality_score falls back
+            # to the legacy single "score" (or None for manual
+            # clips). See virality.score_breakdown().
+            **virality_mod.score_breakdown(item),
             # True only when this clip was shortened to fit the
             # project's max clip length — the UI shows the note.
             "clamped": clamped,
@@ -219,7 +224,11 @@ A clip is only worth picking when ALL of these are true:
 - ONE complete moment: a clear start and a clear payoff inside the clip. Never cut mid-sentence and never end before the point lands. The clip must make sense with NO context from the rest of the video — a stranger who never saw the video must understand it.
 - A hook in the first 3 seconds: the first thing said grabs attention (a bold claim, a question, a surprising fact, a strong emotion).
 - A reason to share: emotion, surprise, a payoff, a useful fact, or a strong opinion.
-For EACH clip also give a virality score 0-100 — how likely it is to go viral as a Short: a strong hook in the first 3 seconds, emotion, surprise, a clear payoff, and shareability. 90+ means a likely viral hit, 70-89 strong, 50-69 decent, below 50 weak. Add a one-line score_reason naming what drives the score, and a one-line reason that names the hook in the first 3 seconds and the payoff.
+For EACH clip also give three sub-scores, each 0-100, plus a one-line score_reason naming what drives them:
+- hook_score: how strongly the first 3 seconds grab attention (a bold claim, a question, a surprising fact, a strong emotion).
+- context_score: how well the clip stands alone — a stranger who never saw the video must understand it, with a clear start and a payoff inside the clip.
+- engagement_score: how likely it is to be watched to the end and shared (emotion, surprise, a useful fact, a strong opinion).
+90+ on a sub-score means excellent, 70-89 strong, 50-69 decent, below 50 weak. Add a one-line reason that names the hook in the first 3 seconds and the payoff.
 REJECT these, no matter how loud or long they are:
 - channel intros and outros ("welcome back", "hey guys", "thanks for watching")
 - "like and subscribe" asks, bell reminders, sponsor reads and ad reads
@@ -231,7 +240,7 @@ Rules:
 - Every clip must be 15 to {max_clip} seconds long (never shorter, never longer).
 - start and end must be inside 0..{duration:.0f} and match the transcript timestamps — start and end on a segment boundary, never in the middle of a spoken line.
 - Do not invent words the speaker did not say.
-- Answer with JSON ONLY: a list like [{{"start": 12.5, "end": 48.0, "title": "Why X matters", "reason": "Hook: bold claim in 2s. Payoff: the answer lands at 40s.", "score": 87, "score_reason": "Hook in 2s + emotional peak"}}].
+- Answer with JSON ONLY: a list like [{{"start": 12.5, "end": 48.0, "title": "Why X matters", "reason": "Hook: bold claim in 2s. Payoff: the answer lands at 40s.", "hook_score": 90, "context_score": 82, "engagement_score": 85, "score_reason": "Hook in 2s + emotional peak"}}].
 - No markdown fences, no extra text.
 Transcript:
 {transcript}
@@ -859,7 +868,8 @@ def filter_low_quality(highlights: list[dict], segments: list[dict]) -> list[dic
     best = max(
         highlights,
         key=lambda c: (
-            c.get("score") if isinstance(c.get("score"), (int, float)) else 0,
+            c.get("virality_score") if isinstance(c.get("virality_score"), (int, float))
+            else c.get("score") if isinstance(c.get("score"), (int, float)) else 0,
             float(c.get("end") or 0) - float(c.get("start") or 0),
         ),
     )

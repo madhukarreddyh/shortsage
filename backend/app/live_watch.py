@@ -57,7 +57,7 @@ from pathlib import Path
 from statistics import median
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -840,11 +840,16 @@ def _run_detection(ctx: _WatchCtx) -> None:
     """One detection pass over the buckets since the last pass:
     rate = the busiest 10 s bucket, baseline = median of the prior
     5 minutes of buckets. A spike becomes a moment (or extends the
-    previous moment when inside the de-dup window)."""
+    previous moment when inside the de-dup window).
+    The window starts at the last detection pass, NOT at
+    now - detect_every_sec: the capture/STT step runs between the
+    chat poll and this pass and can take longer than one interval,
+    which used to drop a one-shot burst forever (its bucket was
+    already outside the window when detection ran)."""
     session = ctx.session
     settings = ctx.settings
     now = _now()
-    window_start = now - float(settings.get("detect_every_sec") or 60)
+    window_start = ctx.last_detection_at or (now - float(settings.get("detect_every_sec") or 60))
     recent = [(ts, n) for ts, n in ctx.buckets if ts >= window_start]
     if not recent:
         return
@@ -1117,9 +1122,20 @@ def _watch_tick(ctx: _WatchCtx) -> str:
             ctx.reader_dead_ticks = 0
     # Credits top-up: when the hold nearly runs out, reserve 60 more.
     # If the balance cannot cover it, stop honestly — never negative.
+    # Weekly-only: credits.reserve() never raises (check_available
+    # always True), so the reserve alone cannot stop a session with
+    # no minutes left. Consult the balance directly first — the same
+    # balance the start gate uses — and stop when nothing remains.
     elapsed = _elapsed_minutes(session)
     session["minutes_watched"] = round(elapsed, 2)
     if elapsed >= ctx.held_minutes - 1 and ctx.held_minutes > 0:
+        try:
+            _bal = credits_mod.get_balance(session["user_email"])
+            if float(_bal.get("minutes_remaining") or 0) <= 0:
+                stop_session(session, "stopped", "out_of_credits")
+                return "stopped"
+        except Exception:  # noqa: BLE001 - a balance read failure never blocks the top-up attempt
+            logger.exception("live-watch %s: balance read failed before top-up", session["id"])
         try:
             res = credits_mod.reserve(session["user_email"],
                                       int(settings.get("hold_minutes") or 60),
@@ -1217,10 +1233,10 @@ def _current_user(x_user_email: str | None = Header(default=None, alias="X-User-
     return _identity_email(x_user_email, authorization)
 
 
-def _admin(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> None:
+def _admin(request: Request) -> str:
     from .main import require_admin
 
-    return require_admin(x_admin_token)
+    return require_admin(request)
 
 
 class StartRequest(BaseModel):
@@ -1553,8 +1569,8 @@ def dismiss_moment(session_id: str, moment_id: str,
 
 
 @router.get("/api/admin/live-watch")
-def admin_list(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
-    _admin(x_admin_token)
+def admin_list(request: Request) -> dict:
+    _admin(request)
     sessions = list_sessions()
     return {"sessions": sessions, "active_count": len([s for s in sessions if s.get("status") == "watching"]),
             "quota": load_quota(), "quota_stop_at": quota_stop_at(),
@@ -1562,8 +1578,8 @@ def admin_list(x_admin_token: str | None = Header(default=None, alias="X-Admin-T
 
 
 @router.post("/api/admin/live-watch/{session_id}/stop")
-def admin_stop(session_id: str, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
-    _admin(x_admin_token)
+def admin_stop(session_id: str, request: Request) -> dict:
+    _admin(request)
     session = load_session(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Live Watch session not found.")
@@ -1573,15 +1589,15 @@ def admin_stop(session_id: str, x_admin_token: str | None = Header(default=None,
 
 
 @router.get("/api/admin/live-watch/settings")
-def admin_get_settings(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
-    _admin(x_admin_token)
+def admin_get_settings(request: Request) -> dict:
+    _admin(request)
     return load_settings()
 
 
 @router.patch("/api/admin/live-watch/settings")
 def admin_patch_settings(body: SettingsPatch,
-                         x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
-    _admin(x_admin_token)
+                         request: Request) -> dict:
+    _admin(request)
     try:
         return save_settings(body.model_dump(exclude_unset=True))
     except ValueError as e:

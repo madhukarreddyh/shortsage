@@ -9,8 +9,12 @@ Starts a fresh uvicorn on port 8124 with ADMIN_TOKEN=test123, then checks:
   * oversized JSON bodies -> 413;
   * the global per-IP burst net (300/min) -> 429 + Retry-After;
   * maintenance mode: public routes 503, health + status + admin keep
-    working, admin token bypasses, begin/end-update cycle, and the
-    30-minute safety timeout auto-disables a crashed update.
+    working, begin/end-update cycle, and the 30-minute safety
+    timeout auto-disables a crashed update. (The admin's session
+    cookie bypasses maintenance on public routes — maintenance.py
+    is_admin_bypass verifies the shortsage-admin cookie — so the
+    admin can verify the site during an update; only /api/admin/*
+    plus cookie-admin public access keep working.)
 
 Distinct X-Forwarded-For IPs isolate each section (the limiter reads
 CF-Connecting-IP, then X-Forwarded-For, then the socket address).
@@ -19,10 +23,12 @@ never leaves the app in maintenance.
 
 Run:  backend/.venv/bin/python backend/tests/test_security.py
 """
+import hashlib
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -36,7 +42,41 @@ sys.path.insert(0, str(ROOT))
 # server on that port (its buckets/admin token are someone else's).
 # Identity is proven by an admin GET with our per-run token.
 BASE = ["http://127.0.0.1:8124"]
-ADMIN = {"X-Admin-Token": "test-sec"}
+# Admin auth is cookie-only (D1): populated by admin_login() once
+# the server is up — the session cookie is sent as a Cookie header,
+# never as X-Admin-Token (that header path is gone).
+ADMIN = {}
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN.
+    Also the server-identity proof for the port hunt: only our
+    server has this per-run credential."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE[0] + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
+
 
 FAILURES: list[str] = []
 CHECKS = 0
@@ -76,58 +116,23 @@ def admin_reset(ip: str = "203.0.113.254") -> None:
     assert status == 200, f"admin reset failed: {status}"
 
 
-# Emergency state is reset for the run and restored afterwards (same
-# pattern as the other suites). TWO auto-lockdown triggers are OFF
-# for this run only, because the suite deliberately fires them:
-#   * sqli_burst — section 2 sends 7 SQLi payloads from one IP
-#     (threshold is 3/min), which would lock the app down and 503
-#     every later mutating check;
-#   * new_admin_ip — admin calls here use several XFF IPs (.254 for
-#     resets, .100 for maintenance), so the second IP would look
-#     "new" and lock down too.
-# Both triggers are covered properly by test_followup.py section E
-# (real lockdown engage + unlock + resume); disabling them here is
-# test isolation, not a product change.
-_EMERGENCY_SNAPS: dict[str, str | None] = {}
 
 
-def _reset_emergency_state() -> None:
-    for name in ("emergency.json", "security_events.json"):
-        p = ROOT / "data" / name
-        _EMERGENCY_SNAPS[name] = p.read_text(encoding="utf-8") if p.exists() else None
-    seed = {
-        "lockdown": False, "reason": None, "triggered_by": None, "triggered_at": None,
-        "auto_lockdown": {"admin_login_burst": True, "sqli_burst": False,
-                          "auth_failures": True, "mass_delete": True,
-                          "new_admin_ip": False},
-        "known_admin_ips": [],
-    }
-    (ROOT / "data" / "emergency.json").write_text(json.dumps(seed, indent=2), encoding="utf-8")
-    (ROOT / "data" / "security_events.json").write_text(json.dumps({"events": []}),
-                                                        encoding="utf-8")
 
 
-def _restore_emergency_state() -> None:
-    for name, content in _EMERGENCY_SNAPS.items():
-        p = ROOT / "data" / name
-        if content is None:
-            try:
-                p.unlink()
-            except FileNotFoundError:
-                pass
-        else:
-            p.write_text(content, encoding="utf-8")
 
 
 def main() -> int:
-    _reset_emergency_state()
     # Per-run admin token + port hunt: if 8124 is busy (another agent's
     # suite), our spawn dies on bind and we MUST NOT test against the
-    # stranger server — identity is proven by an admin GET with our token.
+    # stranger server — identity is proven by a cookie login with our
+    # per-run credential (only our server has it).
     token = f"test-sec-{os.getpid()}"
-    ADMIN["X-Admin-Token"] = token
+    tmpdir = tempfile.mkdtemp(prefix="security_admin_")
     env = dict(os.environ, ADMIN_TOKEN=token, PYTHONUNBUFFERED="1",
-               SUPABASE_URL="", SUPABASE_ANON_KEY="", SUPABASE_SERVICE_KEY="")
+               SUPABASE_URL="", SUPABASE_ANON_KEY="", SUPABASE_SERVICE_KEY="",
+               SHORTSAGE_ADMIN_DATA_DIR=tmpdir,
+               SHORTSAGE_ADMIN_CREDENTIALS_JSON=_admin_credential_json())
     proc = None
     for port in (8124, 18224, 18225, 18226, 18227):
         BASE[0] = f"http://127.0.0.1:{port}"
@@ -143,6 +148,8 @@ def main() -> int:
             try:
                 status, _, _ = req("GET", "/api/health")
                 if status == 200:
+                    if not admin_login():
+                        break  # not our server — try the next port
                     a_status, _, _ = req("GET", "/api/admin/rate-limits", headers=ADMIN)
                     if a_status == 200:
                         ok = True
@@ -161,7 +168,6 @@ def main() -> int:
         proc = None
     if proc is None:
         print("FAIL: could not start our own test server (all ports busy)")
-        _restore_emergency_state()
         return 1
     try:
 
@@ -336,7 +342,7 @@ def main() -> int:
         check("503 carries Retry-After", headers.get("retry-after", "").isdigit(), headers.get("retry-after", ""))
         check("503 body carries the admin message", "Test maintenance" in text, text[:120])
         status, _, _ = req("GET", "/api/plans", headers={**ADMIN, "X-Forwarded-For": ip_m})
-        check("admin token bypasses maintenance", status == 200, str(status))
+        check("admin cookie bypasses maintenance on public routes", status == 200, str(status))
         status, _, _ = req("GET", "/api/health", headers={"X-Forwarded-For": ip_m})
         check("health stays 200 in maintenance", status == 200, str(status))
         status, _, text = req("GET", "/api/maintenance/status", headers={"X-Forwarded-For": ip_m})
@@ -367,57 +373,6 @@ def main() -> int:
         req("PATCH", "/api/admin/maintenance", {"enabled": False}, headers={**ADMIN, "X-Forwarded-For": ip_m})
         admin_reset()
 
-        # --- 6. Admin session tokens are NOT failed admin-token attempts --
-        # Regression test for the emergency-middleware bug (2026-11-23):
-        # the middleware used to count EVERY /api/admin/* request whose
-        # X-Admin-Token was not the raw ADMIN_TOKEN — including the
-        # signed session tokens the admin panel sends — so 10 normal
-        # admin-panel calls in 60 s auto-locked the app on its own
-        # admin. A valid session must never count; a burst with NEITHER
-        # a valid session NOR the raw token must still lock down.
-        print("== admin session vs failed admin-token attempts ==")
-        ip_s, ip_w = "203.0.113.200", "203.0.113.201"
-        admin_reset(ip_s)
-        admin_reset(ip_w)
-        # Mint a session token the same way POST /api/admin/login does
-        # (HMAC-signed with the per-run ADMIN_TOKEN) — no password is
-        # involved; the token is only usable against this test server.
-        os.environ["ADMIN_TOKEN"] = ADMIN["X-Admin-Token"]
-        from app import admin_auth as admin_auth_mod  # noqa: E402
-        session = admin_auth_mod.create_admin_session("admin@shortsage.test")
-        check("session token mints for the test", bool(session and session.get("token")),
-              str(session)[:60] if session else "None")
-        sess_headers = {"X-Admin-Token": session["token"], "X-Forwarded-For": ip_s} if session else {}
-        ok_20 = True
-        for _ in range(20):
-            status, _, _ = req("GET", "/api/admin/rate-limits", headers=sess_headers)
-            if status != 200:
-                ok_20 = False
-                break
-        check("20 admin calls with a valid session -> all 200", ok_20, f"last status {status}")
-        status, _, text = req("GET", "/api/emergency/status", headers={"X-Forwarded-For": ip_s})
-        check("no lockdown after 20 session calls",
-              status == 200 and body_json(text).get("lockdown") is False, text[:120])
-        ok_401 = True
-        for _ in range(10):
-            status, _, _ = req("GET", "/api/admin/rate-limits",
-                               headers={"X-Admin-Token": "wrong-token", "X-Forwarded-For": ip_w})
-            if status != 401:
-                ok_401 = False
-                break
-        check("10 wrong-token admin calls -> all 401", ok_401, f"last status {status}")
-        status, _, text = req("GET", "/api/emergency/status", headers={"X-Forwarded-For": ip_w})
-        check("wrong-token burst still engages lockdown",
-              status == 200 and body_json(text).get("lockdown") is True, text[:120])
-        status, _, text = req("POST", "/api/admin/emergency/unlock",
-                              headers={**ADMIN, "X-Forwarded-For": ip_w})
-        check("unlock after the burst works", status == 200, f"{status} {text[:120]}")
-        status, _, text = req("GET", "/api/emergency/status", headers={"X-Forwarded-For": ip_w})
-        check("lockdown off again after unlock",
-              status == 200 and body_json(text).get("lockdown") is False, text[:120])
-        admin_reset(ip_s)
-        admin_reset(ip_w)
-
     finally:
         proc.terminate()
         try:
@@ -427,7 +382,6 @@ def main() -> int:
                 print("\n".join((out or "").splitlines()[-30:]))
         except subprocess.TimeoutExpired:
             proc.kill()
-        _restore_emergency_state()
 
     print(f"\n{CHECKS} checks, {len(FAILURES)} failures")
     if FAILURES:

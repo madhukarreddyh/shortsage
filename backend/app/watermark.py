@@ -57,11 +57,11 @@ Until the worker implements it, ``embedded`` stays False in the store.
 
 
 Which plans get it (``backend/data/plans.json``, field ``watermark``):
-Starter (Free) and Creator (Rs 299 / $4.99) ship with the watermark
-FORCED ON; Studio Pro and Enterprise ship with it OFF. An admin can
-toggle ``watermark`` per plan (PATCH /api/admin/plans/{slug}), but the
-renderer always checks the plan — a Starter/Creator user can never
-turn their own watermark off from the dashboard.
+Free (₹0) ships with the watermark FORCED ON; Creator (₹799/mo),
+Studio Pro (₹2,500/mo) and Business (contact-only) ship with it OFF.
+An admin can toggle ``watermark`` per plan (PATCH
+/api/admin/plans/{slug}), but the renderer always checks the plan —
+a Free user can never turn their own watermark off from the dashboard.
 
 Admin settings live in ``backend/data/watermark.json`` (tracked config,
 like plans.json). Text and logo are SEPARATELY enable/disable-able:
@@ -80,7 +80,11 @@ from pydantic import BaseModel, Field
 
 from .plans import get_plan
 
-DATA_DIR = Path(os.environ.get("SHORTSAGE_WATERMARK_DATA_DIR", "")) or Path(__file__).resolve().parent.parent / "data"
+_DATA_DIR_ENV = os.environ.get("SHORTSAGE_WATERMARK_DATA_DIR")
+# None-aware form: never build a Path from a possibly-empty env
+# value with an `or` fallback — an empty-string Path is truthy, so
+# it would win over the fallback and resolve CWD-relative.
+DATA_DIR = Path(_DATA_DIR_ENV) if _DATA_DIR_ENV else Path(__file__).resolve().parent.parent / "data"
 WATERMARK_PATH = DATA_DIR / "watermark.json"
 
 POSITIONS = ("top-left", "top-right", "bottom-left", "bottom-right")
@@ -655,3 +659,35 @@ def build_ffmpeg_watermark_filters(
     # Rename the final output label to [vout] for the caller.
     out = ";".join(filters)
     return re.sub(r"\[v\d+\]$", "[vout]", out)
+
+
+def build_custom_logo_filters(
+    width: int = 1080,
+    height: int = 1920,
+    move_enabled: bool = True,
+    move_interval_sec: int = 2,
+    input_label: str = "[0:v]",
+) -> str:
+    """Logo-only moving watermark for a USER's own logo.
+
+    Same treatment as the ShortSage logo: ONE logo that jumps to the
+    next corner every ``move_interval_sec`` seconds (bottom-right
+    home -> bottom-left -> top-right -> top-left), scaled to ~14% of
+    frame width, input [1:v] MUST be the transparent PNG produced by
+    ``make_transparent()``. No text, no tiles — the user's mark is the
+    only mark on the clip, and it REPLACES the ShortSage watermark
+    (the caller uses this instead of
+    ``build_ffmpeg_watermark_filters`` when a custom logo applies).
+    Output label is [vout]."""
+    margin = 20
+    logo_w = max(48, round(width * 0.14))
+    if move_enabled:
+        ox = "'" + _moving_overlay_expr("bottom-right", "x", move_interval_sec, margin) + "'"
+        oy = "'" + _moving_overlay_expr("bottom-right", "y", move_interval_sec, margin) + "'"
+    else:
+        ox = f"W-w-{margin}"
+        oy = f"H-h-{margin}"
+    return (
+        f"[1:v]scale={logo_w}:-1:flags=lanczos[logo];"
+        f"{input_label}[logo]overlay=x={ox}:y={oy}:format=auto[vout]"
+    )

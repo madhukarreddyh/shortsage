@@ -12,6 +12,11 @@ What a user has each month:
   + granted minutes/clips — admin top-ups (never reset),
   + referral bonus minutes/clips — read live from referrals.py
     (earned by refer-and-earn; never reset),
+  + top-up pool minutes — bought top-ups (₹99 = 60 minutes, valid
+    6 months). A pool is a CONSUMABLE pool, not a monthly allowance:
+    spending draws the monthly allowance first and the pool only
+    for the excess, and the pool shrinks as it is spent. Expired
+    pool minutes simply drop out of the balance.
   - minutes_used / clips_used this calendar month.
 
 Deduction happens ONLY on a successful render (failed renders never
@@ -42,6 +47,7 @@ from pathlib import Path
 
 from . import referrals as referrals_mod
 from . import subscriptions as subscriptions_mod
+from . import topups as topups_mod
 
 _DATA_DIR_ENV = os.environ.get("SHORTSAGE_CREDITS_DATA_DIR")
 DATA_DIR = Path(_DATA_DIR_ENV) if _DATA_DIR_ENV else Path(__file__).resolve().parent.parent / "data"
@@ -49,6 +55,23 @@ STORE_PATH = DATA_DIR / "credits.json"
 AUDIT_PATH = DATA_DIR / "credits_audit.log"
 
 RESERVATION_TTL_SEC = 2 * 60 * 60  # 2 hours
+
+# WEEKLY-ONLY (2026-11-23): the monthly minutes/clips system in
+# this module no longer enforces anything. The ONLY minute limit is
+# the weekly limit in usage_limits.py. When this flag is on (the
+# default), check_available() always passes, record_period_grant()
+# is a no-op, and the render/trim/combine paths in main.py skip
+# their credits reserve entirely (the minutes were already charged
+# once, at analyze, against the weekly limit). The stored ledger
+# (credits.json) is NEVER deleted, so setting
+# SHORTSAGE_WEEKLY_ONLY_LIMITS=0 and restarting restores the old
+# monthly enforcement — that is the rollback (see
+# usage_limits.run_weekly_only_migration()). Live Watch still uses
+# reserve/commit/release as bookkeeping; with the flag on those
+# calls succeed without a monthly cap.
+def weekly_only_limits() -> bool:
+    return os.environ.get("SHORTSAGE_WEEKLY_ONLY_LIMITS", "1") != "0"
+
 
 _LOCK = threading.RLock()
 # In-memory holds: reservation_id -> {email, minutes, clips, reason,
@@ -168,8 +191,32 @@ def _user_record(store: dict, email: str) -> dict:
         "clips_used": 0,
         "granted_minutes": 0.0,
         "granted_clips": 0,
+        "topup_pools": [],
         "ledger": [],
     })
+    rec.setdefault("topup_pools", [])
+    # Task 3 migration (one-time, per user): top-up pools granted
+    # before minute_buckets existed move into buckets — the single
+    # source of truth going forward — and the legacy pools are
+    # cleared, so the same minutes can never be counted twice.
+    # Live data had no pools when Task 3 was built; this is
+    # belt-and-braces for any pool granted between Phase 6 and the
+    # Task 3 deploy. Runs under the caller's _LOCK; the store is
+    # saved here so a crash cannot re-migrate the same pool.
+    live_pools = [p for p in (rec.get("topup_pools") or [])
+                  if float(p.get("remaining") or 0) > 0]
+    if live_pools:
+        for pool in live_pools:
+            try:
+                topups_mod.create_bucket(
+                    email, "topup", float(pool.get("remaining") or 0),
+                    int(pool.get("expires_at") or 0),
+                    reason=str(pool.get("reason") or "Top-up (migrated)"),
+                    ref=str(pool.get("ref") or "") or None)
+            except ValueError:
+                continue
+        rec["topup_pools"] = []
+        _save(store)
     # Monthly reset: a new calendar month zeroes usage (granted
     # top-ups and referral bonus survive — they are not monthly).
     if rec.get("period") != _current_period():
@@ -197,6 +244,84 @@ def _held(email: str) -> tuple[float, int]:
     return minutes, clips
 
 
+def _referral_bonus_minutes(email: str) -> float:
+    """Spendable referral bonus minutes. The referrals balance
+    stays as the EARNED record (pinned by test_referrals.py), but
+    a reward granted after Task 3 also exists as a referral
+    bucket — the spendable one. Subtract the bucketed referral
+    minutes so one reward is never spendable twice. Rewards
+    granted before Task 3 have no bucket, so their full balance
+    still counts (and never expires)."""
+    bonus = referrals_mod.get_balance(email)
+    balance_minutes = float(bonus.get("minutes") or 0)
+    bucketed = topups_mod.referral_minutes_issued(email)
+    return round(max(0.0, balance_minutes - bucketed), 2)
+
+
+def _topup_available(rec: dict, email: str | None = None,
+                     now: float | None = None) -> tuple[float, int | None]:
+    """(available pool minutes, earliest expiry ts) — only buckets
+    (Task 3: minute_buckets is the single source of truth) that
+    have not expired and still have minutes left. Legacy
+    rec["topup_pools"] are summed too as a safety net for any pool
+    the _user_record migration has not converted yet; they are
+    converted on the next _user_record call."""
+    now = time.time() if now is None else now
+    available = 0.0
+    earliest: int | None = None
+    if email:
+        for bucket in topups_mod.list_buckets(email):
+            remaining = float(bucket.get("minutes_remaining") or 0)
+            expires = bucket.get("expires_at") or ""
+            try:
+                expires_ts = int(datetime.fromisoformat(
+                    str(expires).replace("Z", "+00:00")).timestamp())
+            except ValueError:
+                continue
+            if remaining > 0 and expires_ts > now:
+                available = round(available + remaining, 2)
+                if earliest is None or expires_ts < earliest:
+                    earliest = expires_ts
+    for pool in rec.get("topup_pools") or []:
+        remaining = float(pool.get("remaining") or 0)
+        expires_at = int(pool.get("expires_at") or 0)
+        if remaining > 0 and expires_at > now:
+            available = round(available + remaining, 2)
+            if earliest is None or expires_at < earliest:
+                earliest = expires_at
+    return available, earliest
+
+
+def _deduct_from_pools(rec: dict, minutes: float, email: str | None = None,
+                       now: float | None = None) -> float:
+    """Take `minutes` out of the user's top-up buckets, earliest
+    expiry first (via topups.deduct, under its own lock). Any
+    remainder comes out of legacy rec pools (safety net — they are
+    converted to buckets on the next _user_record call). Returns
+    how many minutes were actually taken (never more than the
+    pools hold)."""
+    left = round(float(minutes), 2)
+    taken = 0.0
+    if email and left > 0:
+        _allocations, bucket_taken = topups_mod.deduct(email, left)
+        taken = round(taken + bucket_taken, 2)
+        left = round(left - bucket_taken, 2)
+    now = time.time() if now is None else now
+    for pool in sorted(rec.get("topup_pools") or [],
+                       key=lambda p: int(p.get("expires_at") or 0)):
+        if left <= 0:
+            break
+        remaining = float(pool.get("remaining") or 0)
+        expires_at = int(pool.get("expires_at") or 0)
+        if remaining <= 0 or expires_at <= now:
+            continue
+        take = min(remaining, left)
+        pool["remaining"] = round(remaining - take, 2)
+        left = round(left - take, 2)
+        taken = round(taken + take, 2)
+    return round(taken, 2)
+
+
 def get_balance(email: str) -> dict:
     """The user's balance, computed server-side only. Never trusts
     anything the client sends. Rounds minutes to 2 decimals."""
@@ -207,10 +332,11 @@ def get_balance(email: str) -> dict:
         _save(store)
         plan = subscriptions_mod.effective_plan(email)
         bonus = referrals_mod.get_balance(email)
-        bonus_minutes = float(bonus.get("minutes") or 0)
+        bonus_minutes = _referral_bonus_minutes(email)
         bonus_clips = int(bonus.get("credits") or 0)
-        minutes_total = float(plan.minutes_monthly) + float(rec["granted_minutes"]) + bonus_minutes
-        clips_total = int(plan.clips_per_month) + int(rec["granted_clips"]) + bonus_clips
+        topup_minutes, topup_expires_at = _topup_available(rec, email)
+        minutes_total = float(plan.processing_minutes_per_month) + float(rec["granted_minutes"]) + bonus_minutes + topup_minutes
+        clips_total = int(plan.max_clips_per_month) + int(rec["granted_clips"]) + bonus_clips
         minutes_used = float(rec["minutes_used"])
         clips_used = int(rec["clips_used"])
         held_minutes, held_clips = _held(email)
@@ -231,12 +357,20 @@ def get_balance(email: str) -> dict:
             "bonus_clips": bonus_clips,
             "granted_minutes": round(float(rec["granted_minutes"]), 2),
             "granted_clips": int(rec["granted_clips"]),
+            # Top-up pool (consumable, expiring): minutes bought with
+            # a top-up that are still unspent and unexpired.
+            "topup_minutes": round(topup_minutes, 2),
+            "topup_expires_at": topup_expires_at,
         }
 
 
 def check_available(email: str, minutes_needed: float, clips_needed: int) -> tuple[bool, str]:
     """True when the user can afford this work right now (after
-    live holds). Returns (ok, plain message)."""
+    live holds). Returns (ok, plain message). WEEKLY-ONLY: the
+    monthly limit is disabled, so this always passes — the weekly
+    limit in usage_limits.py is the only gate."""
+    if weekly_only_limits():
+        return True, "OK"
     bal = get_balance(email)
     if float(minutes_needed) > 0 and bal["minutes_remaining"] < round(float(minutes_needed), 2) - 1e-9:
         return False, INSUFFICIENT_MINUTES
@@ -282,6 +416,78 @@ def release(reservation_id: str) -> bool:
         return RESERVATIONS.pop(reservation_id, None) is not None
 
 
+def _spend_split(rec: dict, plan, email: str, minutes: float) -> tuple[float, float]:
+    """Split a spend of `minutes` between the monthly allowance and
+    the top-up pools. The monthly allowance (plan minutes + admin
+    grants + referral bonus) is spent FIRST; the pools only cover
+    the excess. Returns (monthly_take, pool_take). The caller still
+    adds the full spend to minutes_used — the split only decides
+    how much comes out of the pools."""
+    monthly_allowance = (float(plan.processing_minutes_per_month)
+                         + float(rec.get("granted_minutes") or 0)
+                         + _referral_bonus_minutes(email))
+    monthly_used = min(float(rec.get("minutes_used") or 0), monthly_allowance)
+    monthly_take = max(0.0, min(float(minutes), monthly_allowance - monthly_used))
+    return round(monthly_take, 2), round(float(minutes) - monthly_take, 2)
+
+
+def grant_topup(email: str, minutes: float, reason: str, ref: str | None = None,
+                expires_at: int | None = None, pack_id: str | None = None) -> dict:
+    """Add top-up minutes: `minutes` of consumable processing time
+    that expires at `expires_at` (epoch seconds; required — a top-up
+    without an expiry is refused). Task 3: the minutes land as a
+    minute_bucket (the single source of truth), not a credits-record
+    pool. The bucket is NOT a monthly allowance: spending draws the
+    monthly allowance first and the bucket only for the excess (see
+    _spend_split), and expired bucket minutes drop out of the
+    balance. A duplicate `ref` (same order delivered twice) grants
+    nothing the second time. Audit-logged. Returns the balance."""
+    email = (email or "").strip().lower()
+    minutes = round(float(minutes), 2)
+    if minutes <= 0:
+        raise ValueError("A top-up must grant more than 0 minutes.")
+    if expires_at is None or int(expires_at) <= int(time.time()):
+        raise ValueError("A top-up needs a future expiry.")
+    topups_mod.create_bucket(email, "topup", minutes, int(expires_at),
+                             reason=reason, ref=ref, pack_id=pack_id)
+    with _LOCK:
+        store = _load()
+        rec = _user_record(store, email)
+        rec["ledger"].append({
+            "ts": int(time.time()), "kind": "topup_grant",
+            "minutes": minutes, "clips": 0, "reason": reason, "ref": ref,
+            "expires_at": int(expires_at),
+        })
+        _save(store)
+    _audit("topup_grant", email, f"+{minutes} min, expires {int(expires_at)} ({reason})")
+    return get_balance(email)
+
+
+def record_period_grant(email: str, plan_slug: str, minutes: float, clips: int,
+                        period: str | None = None) -> dict:
+    """Ledger-only renewal entry: a plan period was granted
+    (subscription renewal / plan change). NO balance change — the
+    monthly allowance refreshes via the calendar-month period reset
+    in _user_record, so adding plan minutes to granted_minutes here
+    would double-count them. Returns the balance. WEEKLY-ONLY: the
+    monthly system is disabled, so this is a no-op (the entry is
+    not written); the weekly meter needs no grant."""
+    if weekly_only_limits():
+        return get_balance(email)
+    email = (email or "").strip().lower()
+    with _LOCK:
+        store = _load()
+        rec = _user_record(store, email)
+        rec["ledger"].append({
+            "ts": int(time.time()), "kind": "period_grant",
+            "minutes": round(float(minutes), 2), "clips": int(clips),
+            "reason": f"Plan period granted ({plan_slug})",
+            "ref": period or rec.get("period"),
+        })
+        _save(store)
+    return get_balance(email)
+
+
 def commit(reservation_id: str, actual_minutes: float, actual_clips: int) -> dict:
     """Deduct the ACTUAL cost of finished work and release the hold.
     Actuals above the reservation are clamped to the reservation
@@ -308,11 +514,16 @@ def commit(reservation_id: str, actual_minutes: float, actual_clips: int) -> dic
             raise ValueError("Unknown or expired reservation — the work was not deducted.")
         store = _load()
         rec = _user_record(store, email)
+        plan = subscriptions_mod.effective_plan(email)
+        monthly_take, pool_take = _spend_split(rec, plan, email, actual_minutes)
+        if pool_take > 0:
+            _deduct_from_pools(rec, pool_take, email)
         rec["minutes_used"] = round(float(rec["minutes_used"]) + actual_minutes, 2)
         rec["clips_used"] = int(rec["clips_used"]) + actual_clips
         rec["ledger"].append({
             "ts": int(time.time()), "kind": "deduct",
             "minutes": actual_minutes, "clips": actual_clips,
+            "monthly_minutes": monthly_take, "topup_minutes": pool_take,
             "reason": reason, "ref": ref,
             "multiplier": float(held.get("multiplier") or 1.0),
         })
@@ -333,11 +544,16 @@ def deduct_direct(email: str, minutes: float, clips: int, reason: str, ref: str 
         bal = get_balance(email)
         minutes = min(minutes, bal["minutes_remaining"] + bal["minutes_held"])
         clips = min(clips, bal["clips_remaining"] + bal["clips_held"])
+        plan = subscriptions_mod.effective_plan(email)
+        monthly_take, pool_take = _spend_split(rec, plan, email, minutes)
+        if pool_take > 0:
+            _deduct_from_pools(rec, pool_take, email)
         rec["minutes_used"] = round(float(rec["minutes_used"]) + minutes, 2)
         rec["clips_used"] = int(rec["clips_used"]) + clips
         rec["ledger"].append({
             "ts": int(time.time()), "kind": "deduct",
             "minutes": minutes, "clips": clips,
+            "monthly_minutes": monthly_take, "topup_minutes": pool_take,
             "reason": reason + " (direct — reservation lost)", "ref": ref,
         })
         _save(store)
@@ -384,8 +600,8 @@ def adjust_grant(email: str, minutes_delta: float, clips_delta: int, reason: str
         # Never let an adjust push the available balance below zero.
         plan = subscriptions_mod.effective_plan(email)
         bonus = referrals_mod.get_balance(email)
-        minutes_floor = max(0.0, float(rec["minutes_used"]) - float(plan.minutes_monthly) - float(bonus.get("minutes") or 0))
-        clips_floor = max(0, int(rec["clips_used"]) - int(plan.clips_per_month) - int(bonus.get("credits") or 0))
+        minutes_floor = max(0.0, float(rec["minutes_used"]) - float(plan.processing_minutes_per_month) - float(bonus.get("minutes") or 0))
+        clips_floor = max(0, int(rec["clips_used"]) - int(plan.max_clips_per_month) - int(bonus.get("credits") or 0))
         new_granted_minutes = max(new_granted_minutes, minutes_floor)
         new_granted_clips = max(new_granted_clips, clips_floor)
         rec["granted_minutes"] = new_granted_minutes

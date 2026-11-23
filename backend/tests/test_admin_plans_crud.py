@@ -50,7 +50,41 @@ load_dotenv(ROOT / ".env", override=True)
 PORTS = (8173, 18173, 28173, 38173)
 BASE = ["http://127.0.0.1:8173"]
 ADMIN_TOKEN = "test123"
-ADMIN = {"X-Admin-Token": ADMIN_TOKEN}
+# Admin auth is cookie-only (D1): populated by admin_login() once the
+# server is up — the session cookie is sent as a Cookie header, never
+# as X-Admin-Token (that header path is gone).
+ADMIN = {}
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password. The server
+    writes it to SHORTSAGE_ADMIN_DATA_DIR on first start."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN.
+    The token is never in the login body — it arrives only as
+    Set-Cookie. Returns True on 200."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE[0] + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
 
 TAG = secrets.token_hex(4)
 SUB_A = f"shortsage-test-plans-{TAG}a@example.com"
@@ -59,21 +93,21 @@ SUB_B = f"shortsage-test-plans-{TAG}b@example.com"
 NEW_PLAN = {
     "slug": "test-pro",
     "name": "Test Pro",
-    "price_inr": 499,
-    "price_usd": 7.99,
-    "yearly_price_inr": 4790,
-    "yearly_price_usd": 76.70,
-    "minutes_monthly": 300,
-    "clips_per_month": 100,
-    "clips_per_video": 8,
-    "max_duration_min": 45,
-    "max_file_mb": 1500,
+    "price_monthly_inr_paise": 49900,
+    "price_monthly_usd_cents": 799,
+    "price_yearly_total_inr_paise": 479000,
+    "price_yearly_total_usd_cents": 7670,
+    "processing_minutes_per_month": 300,
+    "max_clips_per_month": 100,
+    "max_clips_per_video": 8,
+    "max_video_minutes": 45,
+    "max_upload_mb": 1500,
     "storage_gb": 25,
     "retention_days": 60,
     "retention_options": [30, 60],
     "quality": "1080x1920",
     "watermark": False,
-    "translation": True,
+    "translation_enabled": True,
     "seats": 2,
     "features": ["300 processing minutes / month", "Test feature line"],
 }
@@ -89,7 +123,7 @@ _DATA_DIR_VARS = [
     "SHORTSAGE_CONNECTIONS_DATA_DIR", "SHORTSAGE_COUNTRY_DATA_DIR",
     "SHORTSAGE_CREDITS_DATA_DIR", "SHORTSAGE_CUSTOM_AI_DATA_DIR",
     "SHORTSAGE_DEVICES_DATA_DIR", "SHORTSAGE_EMAIL_DATA_DIR",
-    "SHORTSAGE_EMERGENCY_DATA_DIR", "SHORTSAGE_FLAGS_DATA_DIR",
+    "SHORTSAGE_FLAGS_DATA_DIR",
     "SHORTSAGE_LIVE_WATCH_DATA_DIR", "SHORTSAGE_MAINTENANCE_DATA_DIR",
     "SHORTSAGE_NOTIFICATIONS_DATA_DIR", "SHORTSAGE_PAGES_DATA_DIR",
     "SHORTSAGE_PAYMENTS_DATA_DIR", "SHORTSAGE_RATE_LIMITS_DATA_DIR",
@@ -163,14 +197,6 @@ def main() -> int:
     # Temp plans store: a copy of the live file, so the suite starts
     # from the real 4-plan catalogue but writes only to the temp copy.
     shutil.copyfile(live_plans, tmpdir / "plans.json")
-    (tmpdir / "emergency.json").write_text(json.dumps({
-        "lockdown": False, "reason": None, "triggered_by": None, "triggered_at": None,
-        "auto_lockdown": {"admin_login_burst": True, "sqli_burst": True,
-                          "auth_failures": True, "mass_delete": True,
-                          "new_admin_ip": True},
-        "known_admin_ips": [],
-    }, indent=2), encoding="utf-8")
-    (tmpdir / "security_events.json").write_text(json.dumps({"events": []}), encoding="utf-8")
     # Two subscribers on Creator — the delete-refusal test counts them.
     now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     (tmpdir / "subscriptions.json").write_text(json.dumps({
@@ -187,6 +213,8 @@ def main() -> int:
     }, indent=2), encoding="utf-8")
 
     env = dict(os.environ, ADMIN_TOKEN=ADMIN_TOKEN, PYTHONUNBUFFERED="1")
+
+    env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
     # Never let an empty SUPABASE_* var shadow backend/.env in the
     # server process (load_dotenv never overrides existing env vars).
     for var in ("SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_SERVICE_KEY"):
@@ -214,6 +242,8 @@ def main() -> int:
                 try:
                     status, _ = req("GET", "/api/health")
                     if status == 200:
+                        if not admin_login():
+                            break  # not our server (or no credential) — try the next port
                         a_status, _ = admin_plans()
                         if a_status == 200:
                             ok = True
@@ -268,18 +298,18 @@ def main() -> int:
         # --- (b) edit price via PATCH -> effective in GET -------------
         print("== (b) edit ==")
         status, text = req("PATCH", "/api/admin/plans/test-pro",
-                           body={"price_inr": 599, "price_usd": 9.99}, headers=ADMIN)
+                           body={"price_monthly_inr_paise": 59900, "price_monthly_usd_cents": 999}, headers=ADMIN)
         check("PATCH price 200", status == 200, f"{status} {text[:200]}")
         status, plans = admin_plans()
         got = plan_by_slug(plans, "test-pro")
-        check("edited price effective in GET (599 / 9.99, other fields kept)",
-              got is not None and got.get("price_inr") == 599
-              and got.get("price_usd") == 9.99
-              and got.get("minutes_monthly") == 300
+        check("edited price effective in GET (59900 / 999, other fields kept)",
+              got is not None and got.get("price_monthly_inr_paise") == 59900
+              and got.get("price_monthly_usd_cents") == 999
+              and got.get("processing_minutes_per_month") == 300
               and got.get("name") == "Test Pro",
               str(got)[:300] if got else "missing")
         status, _ = req("PATCH", "/api/admin/plans/no-such-plan",
-                        body={"price_inr": 1}, headers=ADMIN)
+                        body={"price_monthly_inr_paise": 100}, headers=ADMIN)
         check("PATCH unknown slug -> 404", status == 404, str(status))
 
         # --- (c) delete with subscribers -> refused -------------------
@@ -321,10 +351,10 @@ def main() -> int:
         bad_slug = dict(NEW_PLAN, slug="Bad Slug!")
         status, text = req("POST", "/api/admin/plans", body=bad_slug, headers=ADMIN)
         check("malformed slug -> 422", status == 422, f"{status} {text[:200]}")
-        neg_price = dict(NEW_PLAN, slug="neg-price", price_inr=-5)
+        neg_price = dict(NEW_PLAN, slug="neg-price", price_monthly_inr_paise=-5)
         status, text = req("POST", "/api/admin/plans", body=neg_price, headers=ADMIN)
         check("negative price -> 422", status == 422, f"{status} {text[:200]}")
-        neg_minutes = dict(NEW_PLAN, slug="neg-min", minutes_monthly=-1)
+        neg_minutes = dict(NEW_PLAN, slug="neg-min", processing_minutes_per_month=-1)
         status, text = req("POST", "/api/admin/plans", body=neg_minutes, headers=ADMIN)
         check("negative minutes -> 422", status == 422, f"{status} {text[:200]}")
         missing_name = {k: v for k, v in NEW_PLAN.items() if k != "name"}

@@ -36,7 +36,11 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-DATA_DIR = Path(os.environ.get("SHORTSAGE_CAPTIONS_DATA_DIR", "")) or Path(__file__).resolve().parent.parent / "data"
+_DATA_DIR_ENV = os.environ.get("SHORTSAGE_CAPTIONS_DATA_DIR")
+# None-aware form: never build a Path from a possibly-empty env
+# value with an `or` fallback — an empty-string Path is truthy, so
+# it would win over the fallback and resolve CWD-relative.
+DATA_DIR = Path(_DATA_DIR_ENV) if _DATA_DIR_ENV else Path(__file__).resolve().parent.parent / "data"
 LANGUAGES_PATH = DATA_DIR / "caption_languages.json"
 TRACKS_PATH = DATA_DIR / "caption_tracks.json"
 

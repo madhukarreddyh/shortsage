@@ -16,23 +16,59 @@ exercises the real upload pipeline:
 
 Distinct X-Forwarded-For IPs isolate each section (the limiter reads
 CF-Connecting-IP, then X-Forwarded-For, then the socket address).
-Only ONE project is deleted (the emergency middleware treats 5
-DELETEs/minute as an attack). The test video files live in /tmp and
+Only ONE project is deleted (kept minimal on purpose). The test video files live in /tmp and
 are regenerated per run; the uploaded test projects stay in the
 local-dev store (they are test data, like the demo project).
 
 Run:  backend/.venv/bin/python backend/tests/test_phase2.py
 """
+import hashlib
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 BASE = "http://127.0.0.1:8131"
+ADMIN_TOKEN = "test123"
+# Admin auth is cookie-only (D1): ADMIN gains the session cookie
+# from admin_login() once the server is up — never an X-Admin-Token
+# header (that path is gone).
+ADMIN = {}
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password. The server
+    writes it to SHORTSAGE_ADMIN_DATA_DIR on first start."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
+
 BACKEND = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BACKEND))
 
@@ -66,6 +102,17 @@ def req(method, path, body=None, headers=None, raw_body=None, content_type=None)
         return e.code, e.read()
     except Exception as e:  # noqa: BLE001 — surface as a failed check, not a crash
         return 0, str(e).encode()
+
+
+def reset_limits() -> bool:
+    """Clear the server's rate-limit buckets (admin endpoint) so each
+    upload group below starts from a clean per-user bucket. The upload
+    rule limits per user AND per IP (5/hour): the happy-path upload
+    plus the four 422 bad uploads already fill the shared
+    test@shortsage.dev user bucket, so the corrupt / long / rate-limit
+    blocks would 429 without a reset between groups."""
+    s, _raw = req("POST", "/api/admin/rate-limits/reset", body={}, headers=ADMIN)
+    return s == 200
 
 
 def jget(raw):
@@ -201,6 +248,9 @@ check("queue-backend-note", "in-memory" in qs["backend"], qs["backend"])
 print("== api: fresh server on :8131 ==")
 env = dict(os.environ, ADMIN_TOKEN="test123", SUPABASE_URL="",
            SUPABASE_ANON_KEY="", SUPABASE_SERVICE_KEY="")
+admin_tmpdir = tempfile.mkdtemp(prefix="phase2_admin_")
+env["SHORTSAGE_ADMIN_DATA_DIR"] = admin_tmpdir
+env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
 server = subprocess.Popen(
     [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8131"],
     cwd=str(BACKEND), env=env,
@@ -213,6 +263,7 @@ try:
             break
         time.sleep(0.5)
     check("server-up", s == 200, f"health status {s}")
+    check("admin-login-cookie", admin_login())
 
     s, raw = req("GET", "/api/version")
     check("version-phase2", jget(raw).get("phase") == 6, raw.decode()[:200])
@@ -281,6 +332,7 @@ try:
     check("upload-double-ext-422", s == 422, f"{s}")
 
     # --- corrupt video: accepted (202) then the job FAILS honestly ---
+    check("rate-reset-before-corrupt", reset_limits())
     body, ctype = multipart_file(CORRUPT, "corrupt.mp4", "video/mp4", {"plan_slug": "starter"})
     s, raw = req("POST", "/api/upload", raw_body=body, content_type=ctype,
                  headers={"X-Forwarded-For": "10.1.0.6"})
@@ -313,9 +365,10 @@ try:
     lup = jget(raw)
     snap = wait_job(lup.get("job", {}).get("id", ""), want_status="failed", timeout=25)
     check("long-job-failed-duration", snap.get("status") == "failed"
-          and "15 minutes" in (snap.get("error") or ""), str(snap))
+          and "15.0 minutes" in (snap.get("error") or ""), str(snap))
 
     # --- upload rate limit: 5/hour per identity, 6th is 429 ---
+    check("rate-reset-before-rateblock", reset_limits())
     for i in range(6):
         body, ctype = multipart_file(VIDEO, "rate.mp4", "video/mp4", {"plan_slug": "starter"})
         s, _raw = req("POST", "/api/upload", raw_body=body, content_type=ctype,
@@ -339,11 +392,11 @@ try:
     # --- admin storage + queue ---
     s, _raw = req("GET", "/api/admin/storage")
     check("admin-storage-401-no-token", s == 401, f"{s}")
-    s, raw = req("GET", "/api/admin/storage", headers={"X-Admin-Token": "test123"})
+    s, raw = req("GET", "/api/admin/storage", headers=ADMIN)
     st = jget(raw)
     check("admin-storage-local", s == 200 and st.get("backend") == "local"
           and st.get("r2_configured") is False, f"{s} {raw[:300]}")
-    s, raw = req("GET", "/api/admin/queue", headers={"X-Admin-Token": "test123"})
+    s, raw = req("GET", "/api/admin/queue", headers=ADMIN)
     q = jget(raw)
     check("admin-queue", s == 200 and q.get("max_concurrent_jobs") == 2, f"{s} {raw[:300]}")
 

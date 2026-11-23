@@ -3,7 +3,7 @@ import AdminShell from '@/components/AdminShell';
 import { useCallback, useEffect, useState } from 'react';
 import {
   adminListPages, adminCreatePage, adminUpdatePage, adminDeletePage,
-  getAdminSession, type CustomPage,
+  type CustomPage,
 } from '@/lib/api';
 
 type FormState = { slug: string; title: string; content: string; visible: boolean };
@@ -30,9 +30,7 @@ export default function AdminPages() {
   const load = useCallback(async () => {
     setError('');
     try {
-      const session = getAdminSession();
-      if (!session) throw new Error('Sign in as admin first — go to /handrika/login.');
-      setPages(await adminListPages(session.token));
+      setPages(await adminListPages());
       setLoaded(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not load pages.');
@@ -58,15 +56,13 @@ export default function AdminPages() {
   async function save() {
     setBusy(true); setError(''); setMessage('');
     try {
-      const session = getAdminSession();
-      if (!session) throw new Error('Sign in as admin first — go to /handrika/login.');
       if (editing === '__new__') {
-        const created = await adminCreatePage(session.token, {
+        const created = await adminCreatePage({
           slug: form.slug, title: form.title, content: form.content, visible: form.visible,
         });
         setMessage(`Page created — it is live at /${created.slug}.`);
       } else if (editing) {
-        await adminUpdatePage(session.token, editing, {
+        await adminUpdatePage(editing, {
           title: form.title, content: form.content, visible: form.visible,
         });
         setMessage('Page saved.');
@@ -83,9 +79,7 @@ export default function AdminPages() {
   async function toggleVisible(page: CustomPage) {
     setBusy(true); setError(''); setMessage('');
     try {
-      const session = getAdminSession();
-      if (!session) throw new Error('Sign in as admin first — go to /handrika/login.');
-      await adminUpdatePage(session.token, page.slug, { visible: !page.visible });
+      await adminUpdatePage(page.slug, { visible: !page.visible });
       setMessage(page.visible ? `/${page.slug} is now hidden from the public site.` : `/${page.slug} is visible again.`);
       await load();
     } catch (e) {
@@ -97,9 +91,7 @@ export default function AdminPages() {
   async function remove(slug: string) {
     setBusy(true); setError(''); setMessage('');
     try {
-      const session = getAdminSession();
-      if (!session) throw new Error('Sign in as admin first — go to /handrika/login.');
-      await adminDeletePage(session.token, slug);
+      await adminDeletePage(slug);
       setConfirmDelete(null);
       setMessage(`Page /${slug} deleted.`);
       await load();
@@ -111,9 +103,9 @@ export default function AdminPages() {
 
   return (
     <AdminShell active="pages" title="Pages">
-      <p className="mt-2 text-gray-400">
+      <p className="mt-2 text-[var(--ss-muted)]">
         Add, edit and delete pages on the public site — policy pages and any other pages.
-        A new page goes live at /<span className="text-gray-200">your-slug</span> as soon as you save it.
+        A new page goes live at /<span className="text-[var(--ss-text)]">your-slug</span> as soon as you save it.
         Slugs that clash with a built-in page (privacy, terms, dashboard, …) are reserved and cannot be used.
       </p>
 
@@ -127,15 +119,15 @@ export default function AdminPages() {
           { label: 'Hidden', value: pages.length - visibleCount },
         ].map((c) => (
           <div key={c.label} className="card p-5">
-            <p className="text-2xl font-semibold tabular-nums text-white">{c.value}</p>
-            <p className="mt-1 text-xs font-medium uppercase tracking-wide text-[#94A3B8]">{c.label}</p>
+            <p className="stat-num tabular-nums">{c.value}</p>
+            <p className="mt-1 text-xs font-medium uppercase tracking-wide text-[var(--ss-muted)]">{c.label}</p>
           </div>
         ))}
       </div>
 
       <section className="card mt-6 p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-lg font-semibold">All pages ({pages.length})</h2>
+          <h2 className="section-title">All pages ({pages.length})</h2>
           <div className="flex flex-wrap items-center gap-3">
             <input
               value={search}
@@ -148,16 +140,16 @@ export default function AdminPages() {
           </div>
         </div>
         {!loaded ? (
-          <p className="mt-4 text-sm text-gray-400">Loading pages…</p>
+          <p className="mt-4 text-sm text-[var(--ss-muted)]">Loading pages…</p>
         ) : pages.length === 0 ? (
-          <p className="mt-4 text-sm text-gray-400">No custom pages yet — create the first one above.</p>
+          <p className="mt-4 text-sm text-[var(--ss-muted)]">No custom pages yet — create the first one above.</p>
         ) : filteredPages.length === 0 ? (
-          <p className="mt-4 text-sm text-gray-400">No pages match “{search.trim()}”.</p>
+          <p className="mt-4 text-sm text-[var(--ss-muted)]">No pages match “{search.trim()}”.</p>
         ) : (
           <div className="mt-4 overflow-x-auto">
             <table className="w-full min-w-[560px] text-left text-sm">
               <thead>
-                <tr className="border-b border-white/10 text-gray-400">
+                <tr className="border-b border-white/10 text-[var(--ss-muted)]">
                   <th className="py-2 pr-3 font-medium">Slug</th>
                   <th className="py-2 pr-3 font-medium">Title</th>
                   <th className="py-2 pr-3 font-medium">Visible</th>
@@ -168,10 +160,10 @@ export default function AdminPages() {
               <tbody>
                 {filteredPages.map((p) => (
                   <tr key={p.slug} className="border-b border-white/5 align-top">
-                    <td className="py-3 pr-3 font-mono text-xs text-violet-300">/{p.slug}</td>
-                    <td className="py-3 pr-3 text-gray-200">{p.title}</td>
+                    <td className="py-3 pr-3 font-mono text-xs text-[var(--ss-ember)]">/{p.slug}</td>
+                    <td className="py-3 pr-3 text-[var(--ss-text)]">{p.title}</td>
                     <td className="py-3 pr-3">{p.visible ? 'Yes' : 'Hidden'}</td>
-                    <td className="py-3 pr-3 text-gray-400">{new Date(p.updated_at).toLocaleString()}</td>
+                    <td className="py-3 pr-3 text-[var(--ss-muted)]">{new Date(p.updated_at).toLocaleString()}</td>
                     <td className="py-3">
                       <div className="flex flex-wrap gap-2">
                         <button className="btn-ghost px-2 py-1 text-xs" onClick={() => startEdit(p)} disabled={busy}>Edit</button>
@@ -197,7 +189,7 @@ export default function AdminPages() {
 
       {editing !== null && (
         <section className="card mt-6 p-5">
-          <h2 className="text-lg font-semibold">{editing === '__new__' ? 'New page' : `Edit /${editing}`}</h2>
+          <h2 className="section-title">{editing === '__new__' ? 'New page' : `Edit /${editing}`}</h2>
           <div className="mt-4 space-y-4">
             {editing === '__new__' && (
               <div>
@@ -224,12 +216,12 @@ export default function AdminPages() {
                 onChange={(e) => setForm({ ...form, content: e.target.value })}
                 placeholder="# Heading&#10;&#10;Write the page here." disabled={busy}
               />
-              <p className="mt-2 text-xs text-gray-500">
+              <p className="mt-2 text-xs text-[var(--ss-faint)]">
                 Simple markdown works: # heading, ## sub-heading, **bold**, *italic*, - list, [link text](https://example.com).
                 HTML is never rendered — anything that looks like HTML is shown as plain text.
               </p>
             </div>
-            <label className="flex items-center gap-2 text-sm text-gray-300">
+            <label className="flex items-center gap-2 text-sm text-[var(--ss-text)]">
               <input
                 type="checkbox" checked={form.visible}
                 onChange={(e) => setForm({ ...form, visible: e.target.checked })} disabled={busy}

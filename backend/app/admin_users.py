@@ -91,12 +91,17 @@ def credits_balance(email: str, plan) -> dict:
         pass
     try:
         bonus = referrals_mod.get_balance(email)
-        bonus_minutes = float(bonus.get("minutes") or 0)
+        # Task 3: same offset as credits.get_balance — referral
+        # minutes issued as buckets are spendable there, not here,
+        # so one reward is never counted twice.
+        from . import topups as topups_mod
+        bonus_minutes = max(0.0, float(bonus.get("minutes") or 0)
+                            - topups_mod.referral_minutes_issued(email))
         bonus_clips = int(bonus.get("credits") or 0)
     except Exception:
         bonus_minutes, bonus_clips = 0.0, 0
-    minutes_total = round(float(plan.minutes_monthly) + granted_minutes + bonus_minutes, 2)
-    clips_total = int(plan.clips_per_month) + granted_clips + bonus_clips
+    minutes_total = round(float(plan.processing_minutes_per_month) + granted_minutes + bonus_minutes, 2)
+    clips_total = int(plan.max_clips_per_month) + granted_clips + bonus_clips
     return {
         "minutes_remaining": round(max(0.0, minutes_total - minutes_used), 2),
         "clips_remaining": max(0, clips_total - clips_used),

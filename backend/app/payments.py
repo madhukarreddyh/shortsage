@@ -92,6 +92,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import country as country_mod
+from . import offers as offers_mod
 from . import referrals as referrals_mod
 from . import subscriptions as subscriptions_mod
 from .plans import get_plan
@@ -110,7 +111,7 @@ ORDER_TTL_HOURS = 24
 _LOCK = threading.RLock()
 
 GATEWAYS = {
-    "razorpay": {"name": "Razorpay", "currencies": ["INR"], "sandbox_url": "https://api.razorpay.com/v1"},
+    "razorpay": {"name": "Razorpay", "currencies": ["INR", "USD"], "sandbox_url": "https://api.razorpay.com/v1"},
     "cashfree": {"name": "Cashfree", "currencies": ["INR"], "sandbox_url": "https://sandbox.cashfree.com/pg"},
     "paytm": {"name": "Paytm", "currencies": ["INR"], "sandbox_url": "https://securegw-stage.paytm.in"},
     "payu": {"name": "PayU", "currencies": ["INR"], "sandbox_url": "https://test.payu.in"},
@@ -182,6 +183,52 @@ def set_gateway_priority(order: list[str]) -> list[str]:
     _audit("priority_updated", None, None,
            "Gateway fallback priority set to: " + " > ".join(order) + ".")
     return list(order)
+
+
+GATEWAY_SETTINGS_PATH = DATA_DIR / "gateway_settings.json"
+
+
+def get_gateway_settings() -> dict:
+    """Per-gateway admin settings ({gateway: {"enabled": bool}}).
+    A gateway is enabled unless the admin explicitly switched it
+    off — missing entries default to enabled, so old installs and
+    fresh deploys behave exactly as before."""
+    try:
+        data = json.loads(GATEWAY_SETTINGS_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def gateway_enabled(gateway: str) -> bool:
+    """True unless the admin explicitly disabled this gateway."""
+    entry = get_gateway_settings().get(gateway)
+    if isinstance(entry, dict):
+        return entry.get("enabled", True) is not False
+    return True
+
+
+def set_gateway_enabled(gateway: str, enabled: bool) -> dict:
+    """Enable/disable a gateway (admin only). A disabled gateway is
+    never offered at checkout and never takes an order, even when
+    its keys are saved — the admin can switch one off without
+    deleting its keys, and switch it back on without re-pasting
+    them. Stored 0600, audit-logged. Returns {gateway, enabled}."""
+    if gateway not in GATEWAYS:
+        raise ValueError(f"Unknown gateway: {gateway}.")
+    settings = get_gateway_settings()
+    settings[gateway] = {"enabled": bool(enabled)}
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = GATEWAY_SETTINGS_PATH.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(settings, f)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, GATEWAY_SETTINGS_PATH)
+    _audit("gateway_enabled" if enabled else "gateway_disabled", None, None,
+           f"{GATEWAYS[gateway]['name']} {'enabled' if enabled else 'disabled'} by admin.")
+    return {"gateway": gateway, "enabled": bool(enabled)}
 
 
 class PaymentNotConfigured(Exception):
@@ -293,11 +340,12 @@ def set_gateway_keys(gateway: str, patch: dict) -> dict:
 
 def list_gateways() -> list[dict]:
     """Public metadata: name, supported currencies, configured or
-    not. Never any key material. Listed in the admin's priority
-    (fallback) order, so the upgrade page shows them that way."""
+    not, enabled or not. Never any key material. Listed in the
+    admin's priority (fallback) order, so the upgrade page shows
+    them that way."""
     return [
         {"gateway": gw, "name": GATEWAYS[gw]["name"], "currencies": list(GATEWAYS[gw]["currencies"]),
-         "configured": gateway_configured(gw)}
+         "configured": gateway_configured(gw), "enabled": gateway_enabled(gw)}
         for gw in get_gateway_priority()
     ]
 
@@ -478,15 +526,20 @@ def currency_for_user(email: str) -> str:
 
 def amount_for(plan_slug: str, billing: str, currency: str) -> tuple[int, float]:
     """(amount_minor, amount_major) for a plan + billing in a
-    currency, from plans.json. Yearly uses the plan's yearly total
-    (override or monthly x 12 x (1 - discount)). Raises ValueError
-    for a free plan, a disabled plan, disabled yearly, or an
+    currency, from plans.json. Prices are stored in MINOR units
+    (paise / cents) and read directly — no unit conversion here.
+    Yearly uses the plan's STORED yearly total when present, else
+    monthly x 12 x (1 - the plan's auto yearly discount). Raises
+    ValueError for an unknown plan, a disabled plan, a contact plan
+    (no price — Business), a free plan, disabled yearly, or an
     unsupported currency."""
     plan = get_plan(plan_slug)
     if plan is None:
         raise ValueError(f"Unknown plan: {plan_slug}.")
-    if not plan.enabled:
+    if not plan.is_active:
         raise ValueError("This plan is disabled. Please choose another plan.")
+    if plan.pricing_mode == "contact":
+        raise ValueError("The Business plan is custom-priced — please contact us for a quote.")
     billing = (billing or "monthly").strip().lower()
     if billing not in ("monthly", "yearly"):
         raise ValueError("Billing must be 'monthly' or 'yearly'.")
@@ -495,13 +548,20 @@ def amount_for(plan_slug: str, billing: str, currency: str) -> tuple[int, float]
     currency = (currency or "INR").strip().upper()
     if currency not in ("INR", "USD"):
         raise ValueError(f"Unsupported currency: {currency}.")
+    monthly_minor = plan.price_monthly_inr_paise if currency == "INR" else plan.price_monthly_usd_cents
     if billing == "monthly":
-        major = float(plan.price_inr if currency == "INR" else plan.price_usd)
+        minor = monthly_minor
     else:
-        major = float(plan.yearly_total_inr if currency == "INR" else plan.yearly_total_usd)
-    if major <= 0:
+        total_minor = plan.price_yearly_total_inr_paise if currency == "INR" else plan.price_yearly_total_usd_cents
+        if total_minor is not None:
+            minor = int(total_minor)
+        elif monthly_minor is not None:
+            minor = int(round(monthly_minor * 12 * (1 - plan.yearly_discount_pct / 100)))
+        else:
+            minor = None
+    if minor is None or minor <= 0:
         raise ValueError(f"The {plan.name} plan is free — no payment needed.")
-    return int(round(major * 100)), round(major, 2)
+    return int(minor), round(int(minor) / 100, 2)
 
 
 # --- Order store -------------------------------------------------------------
@@ -633,7 +693,7 @@ def create_order(gateway: str, email: str, plan_slug: str, billing: str,
     plan = get_plan(plan_slug)
     if plan is None:
         raise ValueError(f"Unknown plan: {plan_slug}.")
-    if not plan.enabled:
+    if not plan.is_active:
         raise ValueError("This plan is disabled. Please choose another plan.")
     billing = (billing or "monthly").strip().lower()
     currency = currency_for_user(email)
@@ -647,6 +707,39 @@ def create_order(gateway: str, email: str, plan_slug: str, billing: str,
     # keys configured — the user must never be told to "configure a
     # gateway" for something that costs nothing.
     amount_minor, amount_major = amount_for(plan_slug, billing, currency)
+    # Launch offer (server-side only): a FIRST yearly purchase gets
+    # the admin-set discount — the first year costs the yearly total
+    # minus months_free x the monthly price (months_free comes from
+    # the offer record, default 1), or the yearly total less the
+    # admin-set percent for a percent-off offer. The gateway is
+    # charged the DISCOUNTED amount, and the order records the offer
+    # so the summary and the webhook amount check both see the same
+    # number. There is NO fixed 9x multiplier: with per-currency
+    # yearly totals the first-year price differs by currency
+    # (Studio Pro INR: 23,988 − 2,500 = 21,488; USD: 300 − 30 = 270).
+    offer_info: dict | None = None
+    applied = _first_yearly_offer(email, plan, billing, currency)
+    if applied is not None:
+        base_minor, base_major = amount_minor, amount_major
+        monthly_major = applied["monthly_major"]
+        if applied["kind"] == "first_yearly_percent_off":
+            percent = float(applied["percent"])
+            amount_major = round(base_major * (1 - percent / 100), 2)
+        else:
+            months_free = int(applied["months_free"])
+            amount_major = round(base_major - months_free * monthly_major, 2)
+        amount_minor = int(round(amount_major * 100))
+        offer_info = {
+            "id": applied["offer"]["id"],
+            "name": applied["offer"]["name"],
+            "kind": applied["kind"],
+            "months_free": applied.get("months_free"),
+            "percent": applied.get("percent"),
+            "base_amount_minor": base_minor,
+            "base_amount_major": base_major,
+            "discount_minor": base_minor - amount_minor,
+            "discount_major": round(base_major - amount_major, 2),
+        }
     # Double-submit: the same key + user + gateway + plan + billing
     # returns the still-pending order instead of a second one.
     key = (idempotency_key or "").strip() or None
@@ -681,6 +774,7 @@ def create_order(gateway: str, email: str, plan_slug: str, billing: str,
         "amount_minor": amount_minor,
         "amount_major": amount_major,
         "currency": currency,
+        "offer": offer_info,
         "status": "created",
         "created_at": now,
         "expires_at": expires_at,
@@ -718,9 +812,19 @@ def create_order(gateway: str, email: str, plan_slug: str, billing: str,
         raise PaymentError(f"{GATEWAYS[gateway]['name']} order creation failed: {e}") from e
     order["checkout"] = checkout
     _store_order(order)
+    offer_note = "."
+    if offer_info:
+        if offer_info.get("kind") == "first_yearly_percent_off":
+            offer_note = (f" — launch offer '{offer_info['id']}': {offer_info.get('percent')}% off, "
+                          f"base {offer_info['base_amount_minor']}.")
+        else:
+            months = int(offer_info.get("months_free") or 1)
+            offer_note = (f" — launch offer '{offer_info['id']}': first {months} month(s) free, "
+                          f"base {offer_info['base_amount_minor']}.")
     _audit("order_created", order_id, email,
            f"{GATEWAYS[gateway]['name']} {plan_slug}/{billing} "
-           f"{amount_minor} {currency} (server-priced; expires {expires_at}).")
+           f"{amount_minor} {currency} (server-priced; expires {expires_at})"
+           + offer_note)
     return {"order": _public_order(order), "checkout": checkout}
 
 
@@ -765,8 +869,10 @@ def create_order_with_fallback(requested_gateway: str, email: str, plan_slug: st
     plan = get_plan(plan_slug)
     if plan is None:
         raise ValueError(f"Unknown plan: {plan_slug}.")
-    if not plan.enabled:
+    if not plan.is_active:
         raise ValueError("This plan is disabled. Please choose another plan.")
+    if plan.pricing_mode == "contact":
+        raise ValueError("This plan is sold by talking to us — please use the contact form instead of checkout.")
     amount_for(plan_slug, billing, currency_for_user(email))
     key = (idempotency_key or "").strip() or None
     if key:
@@ -787,6 +893,10 @@ def create_order_with_fallback(requested_gateway: str, email: str, plan_slug: st
         if currency not in GATEWAYS[candidate]["currencies"]:
             attempts.append({"gateway": candidate, "ok": False,
                              "detail": f"{GATEWAYS[candidate]['name']} does not accept {currency}."})
+            continue
+        if not gateway_enabled(candidate):
+            attempts.append({"gateway": candidate, "ok": False,
+                             "detail": f"{GATEWAYS[candidate]['name']} is disabled by the admin."})
             continue
         if not gateway_configured(candidate):
             attempts.append({"gateway": candidate, "ok": False,
@@ -819,13 +929,57 @@ def create_order_with_fallback(requested_gateway: str, email: str, plan_slug: st
         return {"order": result["order"], "checkout": result["checkout"],
                 "gateway_used": candidate, "requested_gateway": requested_gateway,
                 "fallback_used": used, "attempts": attempts}
-    if not any(gateway_configured(g) for g in GATEWAYS):
+    if not any(gateway_configured(g) and gateway_enabled(g) for g in GATEWAYS):
         raise PaymentNotConfigured(
-            "No payment gateway is configured yet — the admin needs to add gateway keys in /handrika/payments.")
+            "No payment gateway is enabled and configured yet — the admin needs to enable a gateway and add its keys in /handrika/payments.")
     summary = "; ".join(f"{GATEWAYS[a['gateway']]['name']}: {a['detail']}" for a in attempts)
     _audit("order_fallback_failed", None, email,
            f"All configured gateways failed for {plan_slug}/{billing}: {summary}")
     raise PaymentError(f"All configured gateways failed — {summary} Please try again later.")
+
+
+def _has_paid_yearly_order(email: str) -> bool:
+    """True when the user has already PAID for a yearly order. (A
+    pending order does not count — an unpaid order is not a
+    purchase.) Read from the orders store directly."""
+    email = (email or "").strip().lower()
+    for order in _load_orders()["orders"].values():
+        if (order.get("email") == email
+                and (order.get("billing") or "").lower() == "yearly"
+                and order.get("status") == "paid"):
+            return True
+    return False
+
+
+def _first_yearly_offer(email: str, plan, billing: str, currency: str) -> dict | None:
+    """The launch offer as it applies to this order, or None. The
+    offer is server-side only: it applies when (a) the billing is
+    yearly, (b) a first-yearly offer is active, and (c) the user has
+    never had a yearly purchase — no yearly subscription (current or
+    in history) and no paid yearly order. The discount comes from
+    the offer record (months_free, default 1, or percent for a
+    percent-off offer) — never a hardcoded multiplier. Returns the
+    offer + the monthly price in the order currency."""
+    if (billing or "").strip().lower() != "yearly":
+        return None
+    offer = offers_mod.active_offer("first_yearly_month_free") or offers_mod.active_offer("first_yearly_percent_off")
+    if offer is None:
+        return None
+    if subscriptions_mod.has_had_yearly(email):
+        return None
+    if _has_paid_yearly_order(email):
+        return None
+    monthly_minor = plan.price_monthly_inr_paise if currency == "INR" else plan.price_monthly_usd_cents
+    if monthly_minor is None:
+        return None
+    monthly_major = float(monthly_minor) / 100
+    if monthly_major <= 0:
+        return None
+    kind = str(offer.get("kind") or "first_yearly_month_free")
+    months_free = int(offer.get("months_free") or 1) if kind == "first_yearly_month_free" else None
+    percent = float(offer["percent"]) if kind == "first_yearly_percent_off" and offer.get("percent") is not None else None
+    return {"offer": offer, "kind": kind, "months_free": months_free,
+            "percent": percent, "monthly_major": monthly_major}
 
 
 def _public_order(order: dict) -> dict:
@@ -975,6 +1129,13 @@ def _stripe_create(base: str, keys: dict, order_id: str, amount_minor: int, curr
         r = client.post(f"{base.rstrip('/')}/payment_intents",
                         auth=(keys["secret_key"], ""),
                         data={"amount": str(amount_minor), "currency": currency.lower(),
+                              # Auto-pay: the card used for this first
+                              # payment must be reusable off-session by
+                              # the gateway subscription created at
+                              # activation. Without this Stripe refuses
+                              # the later subscription ("no payment
+                              # method") and auto-pay stays off.
+                              "setup_future_usage": "off_session",
                               "metadata[order_id]": order_id,
                               "metadata[plan_slug]": plan_slug,
                               "metadata[billing]": billing})
@@ -1796,7 +1957,7 @@ def refund_order(order_id: str, reason: str, admin_email: str) -> tuple[dict, bo
     refund only — partial refunds are not offered). On success the
     order becomes 'refunded' and the buyer's plan is reversed: if
     their current paid plan is the one this order bought, they are
-    downgraded to free Starter immediately, so no paid credits
+    downgraded to the free plan immediately, so no paid credits
     survive a refund. If they have since moved to a different paid
     plan, that plan is left alone (the audit log says so). A
     referrer's upgrade bonus is NOT clawed back — it sits in the
@@ -1849,6 +2010,6 @@ def refund_order(order_id: str, reason: str, admin_email: str) -> tuple[dict, bo
     _audit("refund_succeeded", order_id, email,
            f"Refunded {current.get('amount_minor')} {current.get('currency')} via {gateway} "
            f"(gateway refund {gateway_refund_id}). Plan "
-           f"{'reversed to free Starter' if reversed_plan else 'left untouched — user has since moved to another plan'}. "
+           f"{'reversed to the free plan' if reversed_plan else 'left untouched — user has since moved to another plan'}. "
            f"Referrer bonus, if any, was not clawed back.")
     return get_order(order_id), True

@@ -28,7 +28,11 @@ from pathlib import Path
 
 logger = logging.getLogger("shortsage.email")
 
-DATA_DIR = Path(os.environ.get("SHORTSAGE_EMAIL_DATA_DIR", "")) or Path(__file__).resolve().parent.parent / "data"
+# None-aware env form (never `Path(os.environ.get("X", "")) or fallback`
+# — Path("") is truthy, so that form silently resolves DATA_DIR to CWD
+# and the server reads/writes ./verification_tokens.json instead of data/).
+_DATA_DIR_ENV = os.environ.get("SHORTSAGE_EMAIL_DATA_DIR")
+DATA_DIR = Path(_DATA_DIR_ENV) if _DATA_DIR_ENV else Path(__file__).resolve().parent.parent / "data"
 TOKENS_PATH = DATA_DIR / "verification_tokens.json"
 SETTINGS_PATH = DATA_DIR / "admin_settings.json"
 SECRET_PATH = DATA_DIR / "smtp_secret.json"

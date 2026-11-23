@@ -183,6 +183,19 @@ def main():
         # and the "no client" checks fail. Same pattern as
         # test_opus_features.py.
         env["SHORTSAGE_YOUTUBE_DATA_DIR"] = tempfile.mkdtemp(prefix="shortsage_yt_")
+        # Isolate the subscriptions store and put conn@test.com on
+        # Creator: the publish endpoint plan-gates the user branch
+        # (Free -> 403 "not included in the Free plan"), so the
+        # user-branch check below only reaches the missing-OAuth-client
+        # 422 with a paid plan. Without this the server reads the LIVE
+        # subscriptions store, where conn@test.com is Starter.
+        subs_td = tempfile.mkdtemp(prefix="conn_subs_")
+        env["SHORTSAGE_SUBSCRIPTIONS_DATA_DIR"] = subs_td
+        from app import subscriptions as subs_mod
+        subs_mod.DATA_DIR = Path(subs_td)
+        subs_mod.STORE_PATH = subs_mod.DATA_DIR / "subscriptions.json"
+        subs_mod.AUDIT_PATH = subs_mod.DATA_DIR / "credits_audit.log"
+        subs_mod.set_plan("conn@test.com", "creator")
         proc = subprocess.Popen(
             [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",
              "--port", str(PORT)],
@@ -225,7 +238,9 @@ def main():
             code, an = req("POST", f"/api/projects/{pid}/analyze")
             check("api-analyze-202", code == 202, f"{code} {an}")
             job = wait_job((an.get("job") or {}).get("id", ""))
-            check("api-analyze-done", job.get("status") == "done", json.dumps(job)[:200])
+            check("api-analyze-done", job.get("status") == "done",
+                  f"status={job.get('status')} stage={job.get('stage')} "
+                  f"error={job.get('error')} message={job.get('message')}")
             code, ren = req("POST", f"/api/projects/{pid}/render", {})
             check("api-render-202", code == 202, f"{code} {ren}")
             job = wait_job((ren.get("job") or {}).get("id", ""))
@@ -239,6 +254,8 @@ def main():
             # A fake stored token proves the USER branch is reached: the
             # upload then fails honestly at the missing OAuth client
             # (422 "not set up yet"), not with "not connected" (501).
+            # conn@test.com is on Creator here (seeded above), so the
+            # Free-plan 403 gate does not fire first.
             conn_mod.DATA_DIR = Path(td)
             conn_mod.save_youtube("conn@test.com", {"refresh_token": "fake-refresh", "access_token": "", "expires_at": 0}, account_name="Fake Channel")
             code, body = req("GET", "/api/connections")

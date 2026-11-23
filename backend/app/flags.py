@@ -18,7 +18,10 @@ _DATA_DIR_ENV = os.environ.get("SHORTSAGE_FLAGS_DATA_DIR")
 DATA_DIR = Path(_DATA_DIR_ENV) if _DATA_DIR_ENV else Path(__file__).resolve().parent.parent / "data"
 STORE_PATH = DATA_DIR / "feature_flags.json"
 
-FLAGS = ("uploads", "analysis", "rendering", "publishing", "signups")
+FLAGS = ("uploads", "analysis", "rendering", "publishing", "signups",
+         "virality", "word_captions", "clip_cleaning", "youtube_autopost",
+         "instagram_autopost", "facebook_autopost", "tiktok_autopost",
+         "scheduler")
 
 FLAG_MESSAGES = {
     "uploads": "Uploads are temporarily turned off by the admin. Try again later.",
@@ -26,6 +29,14 @@ FLAG_MESSAGES = {
     "rendering": "Rendering is temporarily turned off by the admin. Try again later.",
     "publishing": "Publishing is temporarily turned off by the admin. Try again later.",
     "signups": "New signups are temporarily turned off by the admin. Try again later.",
+    "virality": "Virality scores are temporarily turned off by the admin.",
+    "word_captions": "Animated word-highlight captions are temporarily turned off by the admin.",
+    "clip_cleaning": "Clip cleaning (silence and filler removal) is temporarily turned off by the admin.",
+    "youtube_autopost": "YouTube auto-post is temporarily turned off by the admin.",
+    "instagram_autopost": "Instagram auto-post is temporarily turned off by the admin.",
+    "facebook_autopost": "Facebook auto-post is temporarily turned off by the admin.",
+    "tiktok_autopost": "TikTok auto-post is temporarily turned off by the admin.",
+    "scheduler": "Scheduling posts is temporarily turned off by the admin.",
 }
 
 _LOCK = threading.RLock()

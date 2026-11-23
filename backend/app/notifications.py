@@ -249,7 +249,7 @@ def _segment_emails(segment: str) -> list[str]:
         free: list[str] = []
         for email in emails:
             plan = subscriptions_mod.effective_plan(email)
-            (paid if (plan.price_inr or 0) > 0 or (plan.price_usd or 0) > 0 else free).append(email)
+            (paid if (plan.price_monthly_inr_paise or 0) > 0 or (plan.price_monthly_usd_cents or 0) > 0 else free).append(email)
         return paid if segment == "paid" else free if segment == "free" else emails
     except Exception:  # noqa: BLE001
         logger.exception("Could not segment users for broadcast")

@@ -7,6 +7,13 @@ Rules (admin-configurable, see GET/PATCH /api/admin/referrals):
 - Reward is paid ONLY after the referee verifies their email
   (reward_on = "signup_verified"). No reward for self-referral, no
   reward for the same device as the referrer, no reward beyond the limit.
+  "Verified" means the referee's email is confirmed: either they
+  completed the app's email verification, or email verification is
+  turned OFF (then the account is confirmed at signup and there is no
+  verification step to wait for). A code applied for an already
+  confirmed referee pays immediately instead of sitting pending
+  forever — the dashboard "apply code" form and sign-ups with
+  verification off both hit this path.
 - Optional upgrade bonus: admin-set credits paid to the referrer when a
   referred user upgrades to a paid plan (Phase 6 payments call
   apply_upgrade_bonus(); an admin endpoint also exists for testing).
@@ -18,14 +25,22 @@ stub — see main.py). In production the identity is the Supabase JWT
 subject; the header is never trusted there.
 """
 import json
+import logging
 import os
 import random
 import string
+import threading
 import time
 import uuid
 from pathlib import Path
 
-DATA_DIR = Path(os.environ.get("SHORTSAGE_REFERRALS_DATA_DIR", "")) or Path(__file__).resolve().parent.parent / "data"
+logger = logging.getLogger("shortsage.referrals")
+
+# None-aware env form (never `Path(os.environ.get("X", "")) or fallback`
+# — Path("") is truthy, so that form silently resolves DATA_DIR to CWD
+# and the server reads/writes ./referrals.json instead of data/).
+_DATA_DIR_ENV = os.environ.get("SHORTSAGE_REFERRALS_DATA_DIR")
+DATA_DIR = Path(_DATA_DIR_ENV) if _DATA_DIR_ENV else Path(__file__).resolve().parent.parent / "data"
 REFERRALS_PATH = DATA_DIR / "referrals.json"
 APP_URL = os.getenv("APP_URL") or os.getenv("NEXT_PUBLIC_APP_URL") or "http://localhost:3000"
 
@@ -38,6 +53,11 @@ DEFAULT_SETTINGS: dict = {
     "reward_on": "signup_verified",
     "upgrade_bonus_credits": 0,
 }
+
+# Check-then-act on the JSON store (cap count, pay-once) must not race
+# between two concurrent applies. RLock so reward_on_verification can
+# be called from inside apply_referral while held.
+_LOCK = threading.RLock()
 
 
 def mask_email(email: str) -> str:
@@ -130,103 +150,232 @@ def get_balance(email: str) -> dict:
     return dict(_balance(_load(), email.strip().lower()))
 
 
+def is_email_verified(email: str) -> bool:
+    """True when the email completed the app's email verification (or
+    was marked verified at signup/login — see main.py). Lazy import:
+    devices imports this module lazily too."""
+    from .devices import _load as _load_devices
+
+    return (email or "").strip().lower() in (_load_devices().get("verified_emails") or [])
+
+
+def verification_required() -> bool:
+    """True when the admin has email verification turned on. When it
+    is OFF there is no verification step at all, so every registered
+    email counts as confirmed."""
+    from . import auth_methods as auth_methods_mod
+
+    try:
+        return bool(auth_methods_mod.email_enabled())
+    except Exception:
+        return True
+
+
+def referee_is_confirmed(email: str) -> bool:
+    """The reward gate: the referee's email is confirmed, either by
+    verification or because verification is turned off."""
+    return is_email_verified(email) or not verification_required()
+
+
 def _count_rewarded_or_pending(store: dict, referrer_email: str) -> int:
     return sum(1 for r in store["records"] if r["referrer_email"] == referrer_email)
 
 
-def apply_referral(code: str, referee_email: str, referee_device_id: str | None = None) -> dict:
+def apply_referral(code: str, referee_email: str, referee_device_id: str | None = None,
+                   previous_device_owner: str | None = None) -> dict:
     """Record a referral (pending until the referee verifies their email).
 
     Returns the created record. Raises ValueError with a user-facing
     message on any rule violation (caller maps to 422, except
     self-referral/device abuse which are also 422).
-    """
-    code = (code or "").strip().upper()
-    referee_email = (referee_email or "").strip().lower()
-    store = _load()
-    settings = store["settings"]
-    if not code or code not in store["codes"]:
-        raise ValueError("That referral code does not exist.")
-    referrer_email = store["codes"][code]
-    referrer = store["users"].get(referrer_email, {})
-    if referrer.get("disabled"):
-        raise ValueError("That referral code has been disabled.")
-    if not referee_email or "@" not in referee_email:
-        raise ValueError("A valid email address is required to use a referral code.")
-    if referee_email == referrer_email:
-        raise ValueError("You cannot refer yourself.")
-    if any(r["referee_email"] == referee_email for r in store["records"]):
-        raise ValueError("This account has already used a referral code.")
-    if _count_rewarded_or_pending(store, referrer_email) >= int(settings["max_referrals_per_user"]):
-        raise ValueError(
-            f"Referral limit reached ({settings['max_referrals_per_user']}). "
-            "This referrer cannot earn from more referrals."
-        )
-    if referee_device_id:
-        # Same-device abuse: the referee must not be on a device already
-        # bound to the referrer. Device bindings live in devices.py.
-        from .devices import device_owner
 
-        owner = device_owner(referee_device_id)
-        if owner and owner == referrer_email:
-            raise ValueError("Referral not allowed from the same device as the referrer.")
-    record = {
-        "id": uuid.uuid4().hex[:12],
-        "referrer_email": referrer_email,
-        "referee_email": referee_email,
-        "code": code,
-        "status": "pending_verification",
-        "created_at": int(time.time()),
-        "rewarded_at": None,
-        "upgrade_bonus_paid": False,
-    }
-    store["records"].append(record)
-    _save(store)
-    return dict(record)
+    previous_device_owner: the email the referee's device belonged to
+    BEFORE this registration bound it to the referee (the register
+    handler passes it). The same-device rule has to be checked against
+    that owner: by the time apply runs, the device is already bound to
+    the referee, so checking only the current owner would never fire.
+    A referee whose email is already confirmed is paid immediately
+    instead of waiting for a verification that will never come.
+
+    FAILURE MODE — the register handler calls this AFTER the account
+    is created and catches only ValueError, so ANY other exception
+    (a disk error writing referrals.json, a device-store failure)
+    would 500 the registration after the account already exists.
+    Unexpected errors are therefore converted here to a ValueError
+    with a plain message: registration succeeds, the user is told
+    the code could not be applied right now, and the failure is
+    logged. The referral itself is lost in that case — the honest
+    trade-off against a 500 on a created account.
+    """
+    try:
+        return _apply_referral(code, referee_email, referee_device_id, previous_device_owner)
+    except ValueError:
+        raise
+    except Exception:  # noqa: BLE001 — must never 500 a registration
+        logger.exception("apply_referral failed unexpectedly for referee %s", referee_email)
+        raise ValueError(
+            "Referral could not be applied right now — your registration "
+            "is unaffected. Please try the code again later."
+        ) from None
+
+
+def _apply_referral(code: str, referee_email: str, referee_device_id: str | None = None,
+                    previous_device_owner: str | None = None) -> dict:
+    """The apply_referral implementation — see apply_referral() for
+    the contract and the failure mode. Raises ValueError on rule
+    violations; any other exception is converted by the wrapper."""
+    with _LOCK:
+        code = (code or "").strip().upper()
+        referee_email = (referee_email or "").strip().lower()
+        store = _load()
+        settings = store["settings"]
+        if not code or code not in store["codes"]:
+            raise ValueError("That referral code does not exist.")
+        referrer_email = store["codes"][code]
+        referrer = store["users"].get(referrer_email, {})
+        if referrer.get("disabled"):
+            raise ValueError("That referral code has been disabled.")
+        if not referee_email or "@" not in referee_email:
+            raise ValueError("A valid email address is required to use a referral code.")
+        if referee_email == referrer_email:
+            raise ValueError("You cannot refer yourself.")
+        if any(r["referee_email"] == referee_email for r in store["records"]):
+            raise ValueError("This account has already used a referral code.")
+        if _count_rewarded_or_pending(store, referrer_email) >= int(settings["max_referrals_per_user"]):
+            raise ValueError(
+                f"Referral limit reached ({settings['max_referrals_per_user']}). "
+                "This referrer cannot earn from more referrals."
+            )
+        if referee_device_id or previous_device_owner:
+            # Same-device abuse: the referee must not be on a device
+            # already bound to the referrer. Device bindings live in
+            # devices.py. Check the current owner AND the owner before
+            # this registration (the device is re-bound to the referee
+            # during registration, so the current owner alone proves
+            # nothing on the signup path).
+            from .devices import device_owner
+
+            owners = {previous_device_owner.strip().lower()} if previous_device_owner else set()
+            if referee_device_id:
+                owner = device_owner(referee_device_id)
+                if owner:
+                    owners.add(owner)
+            if referrer_email in owners:
+                raise ValueError("Referral not allowed from the same device as the referrer.")
+        record = {
+            "id": uuid.uuid4().hex[:12],
+            "referrer_email": referrer_email,
+            "referee_email": referee_email,
+            "code": code,
+            "status": "pending_verification",
+            "created_at": int(time.time()),
+            "rewarded_at": None,
+            "upgrade_bonus_paid": False,
+        }
+        store["records"].append(record)
+        _save(store)
+        if referee_is_confirmed(referee_email):
+            # Already confirmed (verified earlier, or verification is
+            # off): pay now. reward_on_verification only touches
+            # pending records, so this can never double-pay.
+            reward_on_verification(referee_email)
+            fresh = _load()
+            paid = next((r for r in fresh["records"] if r["id"] == record["id"]), None)
+            if paid is not None:
+                return dict(paid)
+        return dict(record)
 
 
 def reward_on_verification(email: str) -> dict | None:
     """Pay referral rewards when an email is verified. Returns the reward
-    record, or None when this email has no pending referral."""
-    email = email.strip().lower()
-    store = _load()
-    settings = store["settings"]
-    for record in store["records"]:
-        if record["referee_email"] == email and record["status"] == "pending_verification":
-            record["status"] = "rewarded"
-            record["rewarded_at"] = int(time.time())
-            referrer_bal = _balance(store, record["referrer_email"])
-            referrer_bal["credits"] += int(settings["referrer_reward_credits"])
-            referrer_bal["minutes"] += int(settings["referrer_reward_minutes"])
-            referrer_bal["earned_credits"] += int(settings["referrer_reward_credits"])
-            referrer_bal["earned_minutes"] += int(settings["referrer_reward_minutes"])
-            referee_bal = _balance(store, email)
-            referee_bal["credits"] += int(settings["referee_reward_credits"])
-            referee_bal["minutes"] += int(settings["referee_reward_minutes"])
-            referee_bal["earned_credits"] += int(settings["referee_reward_credits"])
-            referee_bal["earned_minutes"] += int(settings["referee_reward_minutes"])
-            _save(store)
-            # Credit payout — audit-logged. Referral balances live in
-            # this module's own store (not credits.py), so without this
-            # line the payout left no audit trail anywhere.
-            from . import admin_audit as admin_audit_mod
-            admin_audit_mod.log_admin_event(
-                "referral_reward_paid",
-                f"Referral reward paid: referrer {record['referrer_email']} "
-                f"+{int(settings['referrer_reward_credits'])} credits, "
-                f"+{int(settings['referrer_reward_minutes'])} min; referee {email} "
-                f"+{int(settings['referee_reward_credits'])} credits, "
-                f"+{int(settings['referee_reward_minutes'])} min.",
-                "system")
-            return {
-                "referrer_email": record["referrer_email"],
-                "referee_email": email,
-                "referrer_reward_credits": int(settings["referrer_reward_credits"]),
-                "referrer_reward_minutes": int(settings["referrer_reward_minutes"]),
-                "referee_reward_credits": int(settings["referee_reward_credits"]),
-                "referee_reward_minutes": int(settings["referee_reward_minutes"]),
-            }
-    return None
+    record, or None when this email has no pending referral.
+
+    FAILURE MODE — same as apply_referral: the verification handler
+    calls this after the account is verified, so an unexpected error
+    (disk failure writing the payout) must not 500 the verification.
+    It is logged and None is returned instead: a failure before the
+    save leaves the record pending on disk, so a later verification
+    retry can still pay it — the reward is never double-paid."""
+    try:
+        return _reward_on_verification(email)
+    except Exception:  # noqa: BLE001 — must never 500 a verification
+        logger.exception("reward_on_verification failed unexpectedly for %s", email)
+        return None
+
+
+def _reward_on_verification(email: str) -> dict | None:
+    """The reward_on_verification implementation — see the wrapper
+    for the contract and the failure mode."""
+    with _LOCK:
+        email = email.strip().lower()
+        store = _load()
+        settings = store["settings"]
+        for record in store["records"]:
+            if record["referee_email"] == email and record["status"] == "pending_verification":
+                record["status"] = "rewarded"
+                record["rewarded_at"] = int(time.time())
+                referrer_bal = _balance(store, record["referrer_email"])
+                referrer_bal["credits"] += int(settings["referrer_reward_credits"])
+                referrer_bal["minutes"] += int(settings["referrer_reward_minutes"])
+                referrer_bal["earned_credits"] += int(settings["referrer_reward_credits"])
+                referrer_bal["earned_minutes"] += int(settings["referrer_reward_minutes"])
+                referee_bal = _balance(store, email)
+                referee_bal["credits"] += int(settings["referee_reward_credits"])
+                referee_bal["minutes"] += int(settings["referee_reward_minutes"])
+                referee_bal["earned_credits"] += int(settings["referee_reward_credits"])
+                referee_bal["earned_minutes"] += int(settings["referee_reward_minutes"])
+                # Task 3: the reward minutes ALSO land as minute
+                # buckets (source referral, 90-day expiry, minutes
+                # from the admin config above) — the unified "Extra
+                # minutes" list the user sees. The bucket is the
+                # SPENDABLE record; the balance above stays as the
+                # earned record (credits.py offsets it by the
+                # bucketed amount so one reward is never spendable
+                # twice). Dedupe: create_bucket keys on the
+                # referral id, so a retry can never grant twice for
+                # the same referral — and this whole function only
+                # runs for records still pending_verification.
+                from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+                from . import topups as topups_mod
+                _expires = _dt.now(_tz.utc) + _td(days=topups_mod.REFERRAL_VALIDITY_DAYS)
+                _ref = f"referral:{record.get('id') or record.get('referee_email') or 'unknown'}"
+                # Zero-minute rewards (admin turned the minutes off)
+                # simply create no bucket — a 0-minute bucket is
+                # refused by create_bucket and must not fail the
+                # whole reward.
+                if int(settings["referrer_reward_minutes"]) > 0:
+                    topups_mod.create_bucket(
+                        record["referrer_email"], "referral",
+                        int(settings["referrer_reward_minutes"]), _expires,
+                        reason=f"Referral reward for {email}", ref=_ref + ":referrer")
+                if int(settings["referee_reward_minutes"]) > 0:
+                    topups_mod.create_bucket(
+                        email, "referral",
+                        int(settings["referee_reward_minutes"]), _expires,
+                        reason=f"Referral reward (referred by {record['referrer_email']})",
+                        ref=_ref + ":referee")
+                _save(store)
+                # Credit payout — audit-logged. Referral balances live in
+                # this module's own store (not credits.py), so without this
+                # line the payout left no audit trail anywhere.
+                from . import admin_audit as admin_audit_mod
+                admin_audit_mod.log_admin_event(
+                    "referral_reward_paid",
+                    f"Referral reward paid: referrer {record['referrer_email']} "
+                    f"+{int(settings['referrer_reward_credits'])} credits, "
+                    f"+{int(settings['referrer_reward_minutes'])} min; referee {email} "
+                    f"+{int(settings['referee_reward_credits'])} credits, "
+                    f"+{int(settings['referee_reward_minutes'])} min.",
+                    "system")
+                return {
+                    "referrer_email": record["referrer_email"],
+                    "referee_email": email,
+                    "referrer_reward_credits": int(settings["referrer_reward_credits"]),
+                    "referrer_reward_minutes": int(settings["referrer_reward_minutes"]),
+                    "referee_reward_credits": int(settings["referee_reward_credits"]),
+                    "referee_reward_minutes": int(settings["referee_reward_minutes"]),
+                }
+        return None
 
 
 def apply_upgrade_bonus(referee_email: str, actor: str = "system") -> dict | None:
@@ -236,27 +385,43 @@ def apply_upgrade_bonus(referee_email: str, actor: str = "system") -> dict | Non
     exposed via an admin endpoint for testing. Audit-logged — this is
     a credit payout from this module's own store, so without this line
     it left no audit trail anywhere. Returns None when there is no
-    rewarded referral for this user or no bonus is set."""
-    referee_email = referee_email.strip().lower()
-    store = _load()
-    bonus = int(store["settings"].get("upgrade_bonus_credits") or 0)
-    if bonus <= 0:
+    rewarded referral for this user or no bonus is set.
+
+    FAILURE MODE — same as reward_on_verification: an unexpected
+    error (disk failure) is logged and None is returned instead of
+    500ing the upgrade/payment flow that called it. The bonus stays
+    unpaid on disk, so a later upgrade-bonus call can still pay it."""
+    try:
+        return _apply_upgrade_bonus(referee_email, actor)
+    except Exception:  # noqa: BLE001 — must never 500 an upgrade/payment
+        logger.exception("apply_upgrade_bonus failed unexpectedly for %s", referee_email)
         return None
-    for record in store["records"]:
-        if record["referee_email"] == referee_email and record["status"] == "rewarded" and not record["upgrade_bonus_paid"]:
-            record["upgrade_bonus_paid"] = True
-            bal = _balance(store, record["referrer_email"])
-            bal["credits"] += bonus
-            bal["earned_credits"] += bonus
-            _save(store)
-            from . import admin_audit as admin_audit_mod
-            admin_audit_mod.log_admin_event(
-                "referral_upgrade_bonus_paid",
-                f"Upgrade bonus of {bonus} credits paid to {record['referrer_email']} "
-                f"(referred user {referee_email} upgraded).",
-                actor)
-            return {"referrer_email": record["referrer_email"], "bonus_credits": bonus}
-    return None
+
+
+def _apply_upgrade_bonus(referee_email: str, actor: str = "system") -> dict | None:
+    """The apply_upgrade_bonus implementation — see the wrapper for
+    the contract and the failure mode."""
+    with _LOCK:
+        referee_email = referee_email.strip().lower()
+        store = _load()
+        bonus = int(store["settings"].get("upgrade_bonus_credits") or 0)
+        if bonus <= 0:
+            return None
+        for record in store["records"]:
+            if record["referee_email"] == referee_email and record["status"] == "rewarded" and not record["upgrade_bonus_paid"]:
+                record["upgrade_bonus_paid"] = True
+                bal = _balance(store, record["referrer_email"])
+                bal["credits"] += bonus
+                bal["earned_credits"] += bonus
+                _save(store)
+                from . import admin_audit as admin_audit_mod
+                admin_audit_mod.log_admin_event(
+                    "referral_upgrade_bonus_paid",
+                    f"Upgrade bonus of {bonus} credits paid to {record['referrer_email']} "
+                    f"(referred user {referee_email} upgraded).",
+                    actor)
+                return {"referrer_email": record["referrer_email"], "bonus_credits": bonus}
+        return None
 
 
 def set_code_disabled(code: str, disabled: bool) -> bool:

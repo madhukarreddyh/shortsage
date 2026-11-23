@@ -18,8 +18,30 @@ load_dotenv()
 BASE = os.environ.get("TEST_BASE", "http://127.0.0.1:8124")
 DEVICE = str(uuid.uuid4())
 EMAIL = f"shortsage-test-{secrets.token_hex(4)}@gmail.com"
-PW = "Test@" + "".join(secrets.choice("482913576") for _ in range(8))
-NEW_PW = "Test@" + "".join(secrets.choice("739164285") for _ in range(8))
+def _gen_pw(digits):
+    """Random Test@ + 8 digits that pass the app's password policy.
+    The digits are random, so a run can accidentally contain a 3-char
+    sequential run (123/987) or a triple repeat (111) — both are a
+    422 from the register endpoint, which used to flake this suite
+    about one run in ten (and the old diagnostic blamed it on email
+    confirmation). Regenerate until the password is clean."""
+    while True:
+        pw = "Test@" + "".join(secrets.choice(digits) for _ in range(8))
+        ok = True
+        for i in range(len(pw) - 2):
+            a, b, c = (ord(ch) for ch in pw[i:i + 3].lower())
+            if (b == a + 1 and c == a + 2) or (b == a - 1 and c == a - 2):
+                ok = False
+                break
+            if pw[i] == pw[i + 1] == pw[i + 2]:
+                ok = False
+                break
+        if ok:
+            return pw
+
+
+PW = _gen_pw("482913576")
+NEW_PW = _gen_pw("739164285")
 
 passed = failed = 0
 
@@ -121,7 +143,7 @@ def main():
         check("register strong -> 201/200 with user id",
               r.status_code in (200, 201) and bool(user_id) and user.get("email") == EMAIL,
               f"status={r.status_code} user_id={'set' if user_id else 'MISSING'} "
-              f"session={'yes' if has_session else 'no (email confirmation on)'}")
+              f"session={'yes' if has_session else 'no'} detail={body.get('detail')!r}")
     if not user_id:
         print("ABORT: no user id, cannot continue/clean up")
         return 1

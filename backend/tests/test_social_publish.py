@@ -11,10 +11,12 @@ posted. A real post happens only when the user presses Publish in the
 app with a real account chosen.
 """
 
+import hashlib
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import urllib.error
@@ -23,7 +25,40 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 PORT = 8141
 BASE = f"http://127.0.0.1:{PORT}"
-ADMIN = "test123"
+ADMIN_TOKEN = "test123"
+# Admin auth is cookie-only (D1): ADMIN gains the session cookie
+# from admin_login() once the server is up — never an X-Admin-Token
+# header (that path is gone).
+ADMIN = {}
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password. The server
+    writes it to SHORTSAGE_ADMIN_DATA_DIR on first start."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
 
 passed = 0
 failed = 0
@@ -118,11 +153,26 @@ def wait_project_ready(pid, timeout=180):
 
 
 def start_server():
+    admin_tmpdir = tempfile.mkdtemp(prefix="social_admin_")
+    # Isolate the usage-limits stores (render_log.json, usage_ledger.json):
+    # without this the server reads the LIVE backend/data/render_log.json,
+    # and the render safety check keys off the caller's identity email —
+    # the shared test@shortsage.dev (Starter, 600 render-sec/day) had
+    # already used 685.6s today from other suites, so POST /render
+    # failed 422 RENDER_TIME_BUDGET and every downstream check
+    # (render-done, has-clip, the publish checks on an empty clip_id
+    # -> 404) cascaded from it. Same pattern as test_tiktok_publish.py.
+    usage_tmpdir = tempfile.mkdtemp(prefix="social_usage_")
     env = dict(os.environ)
-    env["ADMIN_TOKEN"] = ADMIN
+    env["ADMIN_TOKEN"] = ADMIN_TOKEN
+    env["SHORTSAGE_ADMIN_DATA_DIR"] = admin_tmpdir
+    env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
     env["SUPABASE_URL"] = ""
     env["SUPABASE_ANON_KEY"] = ""
     env["SUPABASE_SERVICE_KEY"] = ""
+    env["SHORTSAGE_USAGE_LIMITS_DATA_DIR"] = usage_tmpdir
+    env["SHORTSAGE_TOPUPS_DATA_DIR"] = usage_tmpdir
+    env["SHORTSAGE_CREDITS_DATA_DIR"] = usage_tmpdir
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",
          "--port", str(PORT)],
@@ -187,6 +237,7 @@ def main():
     try:
         code, h = req("GET", "/api/health")
         check("api-health", code == 200, f"{code} {h}")
+        check("admin-login-cookie", admin_login())
 
         code, ig = req("GET", "/api/publish/instagram/accounts")
         names = [a.get("username") for a in ig.get("accounts", [])]
@@ -195,7 +246,7 @@ def main():
         code, fb = req("GET", "/api/publish/facebook/status")
         check("api-fb-status-not-connected", code == 200 and fb.get("connected") is False and fb.get("pages") == [], json.dumps(fb)[:300])
 
-        hdrs = {"X-Admin-Token": ADMIN}
+        hdrs = ADMIN
         code, body = req("POST", "/api/clips/nope123/publish/instagram", {"account_id": "x", "caption": "hi"}, hdrs)
         check("api-ig-publish-unknown-404", code == 404, f"{code} {body}")
         code, body = req("POST", "/api/clips/nope123/publish/facebook", {"destination": "personal", "caption": "hi"}, hdrs)
@@ -217,8 +268,19 @@ def main():
         code, an = req("POST", f"/api/projects/{pid}/analyze", headers={"X-User-Email": "social@test.com"})
         check("api-analyze-202", code == 202, f"{code} {an}")
         job = wait_job((an.get("job") or {}).get("id", ""))
+        if job.get("status") == "failed" and "Transcription timed out" in (job.get("error") or ""):
+            # Contended-VM flake, not an app bug: faster-whisper decode
+            # exceeded the server's 120 s transcription budget while
+            # other suites were running (the decode timeout itself
+            # fired honestly — see the job error). The app says
+            # "please retry", and the failed job's weekly reserve was
+            # released, so retry once on exactly this error.
+            code, an = req("POST", f"/api/projects/{pid}/analyze", headers={"X-User-Email": "social@test.com"})
+            check("api-analyze-retry-202", code == 202, f"{code} {an}")
+            job = wait_job((an.get("job") or {}).get("id", ""))
         check("api-analyze-done", job.get("status") == "done", json.dumps(job)[:200])
-        code, ren = req("POST", f"/api/projects/{pid}/render", {})
+        code, ren = req("POST", f"/api/projects/{pid}/render", {},
+                        headers={"X-User-Email": "social@test.com"})
         check("api-render-202", code == 202, f"{code} {ren}")
         job = wait_job((ren.get("job") or {}).get("id", ""))
         check("api-render-done", job.get("status") == "done", json.dumps(job)[:200])

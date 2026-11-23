@@ -27,15 +27,15 @@ export default function Footer() {
   ];
   const shown = SOCIALS.filter((s) => links[s.key]);
   return (
-    <footer className="border-t border-[#23233a] py-10">
+    <footer className="border-t border-[var(--ss-line)] py-10">
       <div className="mx-auto grid max-w-6xl gap-8 px-4 md:grid-cols-4">
         <div>
-          <p className="flex items-center gap-2 text-lg font-bold"><img src="/logo.png" alt="ShortSage logo" width={28} height={28} className="h-7 w-7 rounded-lg" />ShortSage</p>
-          <p className="mt-2 text-sm text-gray-400">Turn one long video into a wave of viral Shorts.</p>
+          <p className="font-display flex items-center gap-2 text-lg font-semibold"><img src="/logo.png" alt="ShortSage logo" width={28} height={28} className="h-7 w-7 rounded-lg" />ShortSage</p>
+          <p className="mt-2 text-sm text-[var(--ss-muted)]">Turn one long video into a wave of viral Shorts.</p>
           {shown.length > 0 && (
             <div className="mt-4 flex gap-3" aria-label="ShortSage on social media">
               {shown.map((s) => (
-                <a key={s.key} href={links[s.key]} target="_blank" rel="noopener noreferrer" aria-label={`ShortSage on ${s.label}`} className="rounded-full border border-white/10 p-2 text-gray-400 hover:text-white">
+                <a key={s.key} href={links[s.key]} target="_blank" rel="noopener noreferrer" aria-label={`ShortSage on ${s.label}`} className="rounded-lg border border-[var(--ss-line)] p-2 text-[var(--ss-muted)] hover:text-[var(--ss-text)]">
                   <s.icon size={18} />
                 </a>
               ))}
@@ -45,16 +45,16 @@ export default function Footer() {
         {cols.map((c) => (
           <div key={c.title}>
             <p className="font-semibold">{c.title}</p>
-            <ul className="mt-3 space-y-2 text-sm text-gray-400">
-              {c.links.map((l) => (<li key={l.href}><Link href={l.href} className="hover:text-white">{l.label}</Link></li>))}
+            <ul className="mt-3 space-y-2 text-sm text-[var(--ss-muted)]">
+              {c.links.map((l) => (<li key={l.href}><Link href={l.href} className="hover:text-[var(--ss-text)]">{l.label}</Link></li>))}
               {c.title === 'Legal' && customPages.map((p) => (
-                <li key={p.slug}><Link href={`/${p.slug}`} className="hover:text-white">{p.title}</Link></li>
+                <li key={p.slug}><Link href={`/${p.slug}`} className="hover:text-[var(--ss-text)]">{p.title}</Link></li>
               ))}
             </ul>
           </div>
         ))}
       </div>
-      <p className="mx-auto mt-8 max-w-6xl px-4 text-xs text-gray-500">© {new Date().getFullYear()} ShortSage. All rights reserved. Videos are stored only for the retention period of your plan, then deleted automatically.</p>
+      <p className="mx-auto mt-8 max-w-6xl px-4 text-xs text-[var(--ss-faint)]">© {new Date().getFullYear()} ShortSage. All rights reserved. Videos are stored only for the retention period of your plan, then deleted automatically.</p>
     </footer>
   );
 }

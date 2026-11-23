@@ -1,7 +1,10 @@
 'use client';
+import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { ApiError, COUNTRY_OPTIONS, currencyForCountry, disconnectConnection, fetchConnections, fetchUserCountry, setUserCountry, youtubeAuthUrl, youtubeExchange, type ConnectionInfo, type UserCountry } from '@/lib/api';
+import { ApiError, COUNTRY_OPTIONS, currencyForCountry, disconnectConnection, fetchConnections, fetchMeSettings, fetchUserCountry, metaAuthUrl, metaExchange, metaSelectPage, myTiktokAuthUrl, myTiktokExchange, setUserCountry, updateMeSettings, youtubeAuthUrl, youtubeExchange, type ConnectionInfo, type MetaPage, type UserCountry } from '@/lib/api';
+import { browserTimezone, COMMON_TIMEZONES } from '@/lib/limits';
+import UserWatermarkSection from '@/components/UserWatermarkSection';
 import { getSessionUser, isSignedIn } from '@/lib/auth';
 
 /** Settings — country. The country is set ONCE at signup and then
@@ -27,6 +30,25 @@ export default function SettingsPage() {
   const [ytAuthUrl, setYtAuthUrl] = useState('');
   const [ytCode, setYtCode] = useState('');
   const [ytBusy, setYtBusy] = useState(false);
+  // Meta (Instagram + Facebook) — Facebook Login flow. The user is
+  // sent to Meta, Meta redirects back to this page with
+  // ?code=...&state=..., and the pending flow (provider, redirect
+  // URI, one-time state) is read back from sessionStorage.
+  const [metaBusy, setMetaBusy] = useState(false);
+  const [metaPages, setMetaPages] = useState<MetaPage[]>([]);
+  const [metaProvider, setMetaProvider] = useState<'instagram' | 'facebook'>('instagram');
+  const [metaPageId, setMetaPageId] = useState('');
+  // TikTok — same code-paste flow as YouTube.
+  const [ttAuthUrl, setTtAuthUrl] = useState('');
+  const [ttCode, setTtCode] = useState('');
+  const [ttBusy, setTtBusy] = useState(false);
+  // Timezone — decides when your weekly processing minutes
+  // reset. Suggested default: this browser's timezone.
+  const [timezone, setTimezone] = useState(browserTimezone());
+  const [tzSaved, setTzSaved] = useState('');
+  const [tzError, setTzError] = useState('');
+  const [tzBusy, setTzBusy] = useState(false);
+  const [tzLoaded, setTzLoaded] = useState(false);
 
   async function loadConnections() {
     try {
@@ -65,12 +87,96 @@ export default function SettingsPage() {
     setYtBusy(true); setConnError(''); setConnMessage('');
     try {
       await disconnectConnection(provider);
-      setConnMessage(`${label} disconnected — its stored sign-in is deleted.`);
+      setConnMessage(provider === 'youtube'
+        ? `${label} disconnected — the sign-in was revoked at Google and deleted from ShortSage.`
+        : `${label} disconnected — its stored sign-in is deleted.`);
       await loadConnections();
     } catch (e) {
       setConnError(e instanceof Error ? e.message : `Could not disconnect ${label}.`);
     }
     setYtBusy(false);
+  }
+
+  // Meta connect (Instagram or Facebook, both via Facebook Login).
+  async function startMetaConnect(provider: 'instagram' | 'facebook') {
+    setMetaBusy(true); setConnError(''); setConnMessage('');
+    try {
+      const r = await metaAuthUrl(provider);
+      // Remember the pending flow so the callback (Meta redirects
+      // back here with ?code=...&state=...) can finish it.
+      sessionStorage.setItem('shortsage-meta-oauth', JSON.stringify({
+        provider: r.provider, redirect_uri: r.redirect_uri, state: r.state,
+      }));
+      window.location.href = r.auth_url;
+    } catch (e) {
+      setConnError(e instanceof Error ? e.message : 'Could not start the Meta sign-in.');
+      setMetaBusy(false);
+    }
+  }
+
+  async function finishMetaConnect(code: string, returnedState: string) {
+    setMetaBusy(true); setConnError(''); setConnMessage('');
+    try {
+      const raw = sessionStorage.getItem('shortsage-meta-oauth');
+      sessionStorage.removeItem('shortsage-meta-oauth');
+      if (!raw) { setConnError('That Meta sign-in was started in another tab or has expired — start the connect flow again.'); setMetaBusy(false); return; }
+      const pending = JSON.parse(raw) as { provider: string; redirect_uri: string; state: string };
+      if (pending.state !== returnedState) {
+        setConnError('That Meta sign-in does not match the one you started — start the connect flow again.');
+        setMetaBusy(false);
+        return;
+      }
+      const provider = (pending.provider === 'facebook' ? 'facebook' : 'instagram') as 'instagram' | 'facebook';
+      const r = await metaExchange(code, provider, pending.redirect_uri, returnedState);
+      setMetaProvider(provider);
+      setMetaPages(r.pages);
+      setMetaPageId(r.pages.length === 1 ? r.pages[0].id : '');
+      setConnMessage(r.message);
+    } catch (e) {
+      setConnError(e instanceof Error ? e.message : 'Could not connect with Meta.');
+    }
+    setMetaBusy(false);
+  }
+
+  async function finishMetaSelectPage() {
+    if (!metaPageId) { setConnError('Pick a Page first.'); return; }
+    setMetaBusy(true); setConnError(''); setConnMessage('');
+    try {
+      const r = await metaSelectPage(metaPageId);
+      setConnMessage(metaProvider === 'instagram'
+        ? `Instagram connected: ${r.account_name || r.page_name || 'your professional account'}.`
+        : `Facebook connected: Page ${r.page_name || ''}.`);
+      setMetaPages([]); setMetaPageId('');
+      await loadConnections();
+    } catch (e) {
+      setConnError(e instanceof Error ? e.message : 'Could not connect that Page.');
+    }
+    setMetaBusy(false);
+  }
+
+  // TikTok connect (code-paste flow, like YouTube).
+  async function startTiktokConnect() {
+    setTtBusy(true); setConnError(''); setConnMessage('');
+    try {
+      setTtAuthUrl(await myTiktokAuthUrl());
+    } catch (e) {
+      setConnError(e instanceof Error ? e.message : 'Could not start the TikTok sign-in.');
+    }
+    setTtBusy(false);
+  }
+
+  async function finishTiktokConnect() {
+    if (!ttCode.trim()) { setConnError('Paste the code from the TikTok sign-in page first.'); return; }
+    setTtBusy(true); setConnError(''); setConnMessage('');
+    try {
+      const r = await myTiktokExchange(ttCode.trim());
+      setConnMessage(r.account_name ? `TikTok connected: ${r.account_name}.` : 'TikTok connected.');
+      setTtAuthUrl(''); setTtCode('');
+      await loadConnections();
+    } catch (e) {
+      setConnError(e instanceof Error ? e.message : 'Could not connect TikTok.');
+    }
+    setTtBusy(false);
   }
   // `ready` is false on the server AND on the first client render, so
   // hydration always matches. Only after mount (useEffect) do we read
@@ -96,12 +202,47 @@ export default function SettingsPage() {
     setBusy(false); setLoaded(true);
   }
 
+  async function loadTimezone() {
+    try {
+      const s = await fetchMeSettings();
+      if (s.timezone) setTimezone(s.timezone);
+    } catch {
+      // Not saved yet — keep the browser's timezone as the
+      // suggested default. Saving is what stores it.
+    }
+    setTzLoaded(true);
+  }
+
+  async function saveTimezone() {
+    setTzBusy(true); setTzError(''); setTzSaved('');
+    try {
+      const s = await updateMeSettings(timezone);
+      setTimezone(s.timezone);
+      setTzSaved(`Timezone saved: ${s.timezone}. Your weekly processing minutes reset in this timezone.`);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) { toLogin(); return; }
+      setTzError(e instanceof Error ? e.message : 'Could not save timezone.');
+    }
+    setTzBusy(false);
+  }
+
   useEffect(() => {
     setReady(true);
     if (!isSignedIn()) { toLogin(); return; }
     setEmail(getSessionUser()?.email ?? '');
     load();
+    loadTimezone();
     loadConnections();
+    // Meta OAuth callback: Meta redirects back here with
+    // ?code=...&state=... after the user signs in with Facebook.
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get('code');
+    const state = params.get('state');
+    if (code && state) {
+      // Clean the code out of the address bar, then finish the flow.
+      router.replace('/dashboard/settings');
+      finishMetaConnect(code, state);
+    }
     /* eslint-disable-next-line react-hooks/exhaustive-deps */
   }, []);
 
@@ -124,8 +265,8 @@ export default function SettingsPage() {
   if (!ready) {
     return (
       <div className="mx-auto max-w-3xl px-4 py-10">
-        <h1 className="text-2xl font-bold md:text-3xl">Settings</h1>
-        <p className="mt-2 text-gray-400">Loading…</p>
+        <h1 className="page-title md:text-4xl">Settings</h1>
+        <p className="mt-2 text-[var(--ss-muted)]">Loading…</p>
       </div>
     );
   }
@@ -133,92 +274,168 @@ export default function SettingsPage() {
   if (!isSignedIn()) {
     return (
       <div className="mx-auto max-w-3xl px-4 py-10">
-        <h1 className="text-2xl font-bold md:text-3xl">Settings</h1>
-        <p className="mt-2 text-gray-400">Sign in to see your settings.</p>
+        <h1 className="page-title md:text-4xl">Settings</h1>
+        <p className="mt-2 text-[var(--ss-muted)]">Sign in to see your settings.</p>
       </div>
     );
   }
 
   return (
     <div className="mx-auto max-w-3xl px-4 py-10">
-      <h1 className="text-2xl font-bold md:text-3xl">Settings</h1>
-      <p className="mt-2 text-gray-400">Account settings. Your country decides your billing currency — India pays in ₹ (INR), every other country in $ (USD).</p>
+      <h1 className="page-title md:text-4xl">Settings</h1>
+      <p className="mt-2 text-[var(--ss-muted)]">Account settings. Your country decides your billing currency — India pays in ₹ (INR), every other country in $ (USD).</p>
+      <p className="mt-2 text-sm text-[var(--ss-muted)]">
+        See your current plan, billing period and usage on your <Link href="/dashboard/profile" className="font-semibold text-brand">profile page</Link>.
+      </p>
 
-      <div className="card mt-6 p-5">
-        <label className="label" htmlFor="settings-email">Account email</label>
-        <input id="settings-email" className="input" value={email} disabled aria-disabled="true" />
+      <div className="surface mt-6 p-5">
+        <label className="field-label" htmlFor="settings-email">Account email</label>
+        <input id="settings-email" className="field" value={email} disabled aria-disabled="true" />
         {error && <p role="alert" className="mt-3 rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-300">{error}</p>}
         {message && <p role="status" className="mt-3 rounded-lg border border-green-500/40 bg-green-500/10 p-3 text-sm text-green-300">{message}</p>}
       </div>
 
       {loaded && (
-        <div className="card mt-6 p-5">
-          <h2 className="text-xl font-bold">Country &amp; billing currency</h2>
+        <div className="surface mt-6 p-5">
+          <h2 className="section-title">Country &amp; billing currency</h2>
           {locked ? (
             <>
-              <label className="label mt-4" htmlFor="country-locked">Country</label>
-              <input id="country-locked" className="input" value={`${name} (${record!.country}) — ${record!.currency}`} disabled aria-disabled="true" />
+              <label className="field-label mt-4" htmlFor="country-locked">Country</label>
+              <input id="country-locked" className="field" value={`${name} (${record!.country}) — ${record!.currency}`} disabled aria-disabled="true" />
               <p role="status" className="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-200">
                 Country is locked after signup. Contact support to change it.
               </p>
-              <p className="mt-2 text-xs text-gray-500">
+              <p className="mt-2 text-xs text-[var(--ss-faint)]">
                 Saved {record!.set_at ? new Date(record!.set_at * 1000).toLocaleDateString() : ''} via {record!.source}. Only an admin can change it — every admin change is audit-logged. This lock prevents switching country to switch prices.
               </p>
             </>
           ) : (
             <>
-              <label className="label mt-4" htmlFor="country-pick">Country — set once, then locked</label>
-              <select id="country-pick" className="input" value={country} onChange={(e) => setCountry(e.target.value)}>
+              <label className="field-label mt-4" htmlFor="country-pick">Country — set once, then locked</label>
+              <select id="country-pick" className="field" value={country} onChange={(e) => setCountry(e.target.value)}>
                 {COUNTRY_OPTIONS.map((c) => (<option key={c.code} value={c.code}>{c.name} ({c.code}) — {currencyForCountry(c.code)}</option>))}
               </select>
-              <p className="mt-2 text-xs text-gray-500">You have not saved a country yet. Pick it once — after saving, you cannot change it yourself. India pays in ₹ (INR), other countries in $ (USD).</p>
-              <button className="btn-primary mt-4" onClick={saveOnce} disabled={busy}>{busy ? 'Saving…' : 'Save country'}</button>
+              <p className="mt-2 text-xs text-[var(--ss-faint)]">You have not saved a country yet. Pick it once — after saving, you cannot change it yourself. India pays in ₹ (INR), other countries in $ (USD).</p>
+              <button className="btn-brand mt-4" onClick={saveOnce} disabled={busy}>{busy ? 'Saving…' : 'Save country'}</button>
             </>
           )}
         </div>
       )}
 
-      <div className="card mt-6 p-5">
-        <h2 className="text-xl font-bold">Connected accounts</h2>
-        <p className="mt-2 text-sm text-gray-400">
+      {tzLoaded && (
+        <div className="surface mt-6 p-5">
+          <h2 className="section-title">Timezone</h2>
+          <p className="mt-2 text-sm text-[var(--ss-muted)]">
+            Your weekly processing minutes reset at the start of your billing-anchored week, in this timezone.
+          </p>
+          <label className="field-label mt-4" htmlFor="timezone-pick">Timezone</label>
+          <select id="timezone-pick" className="field" value={timezone} onChange={(e) => setTimezone(e.target.value)}>
+            {!COMMON_TIMEZONES.some((t) => t.value === timezone) && (
+              <option value={timezone}>{timezone} (your browser&apos;s timezone)</option>
+            )}
+            {COMMON_TIMEZONES.map((t) => (
+              <option key={t.value} value={t.value}>
+                {t.label}{t.value === browserTimezone() ? ' — your browser timezone' : ''}
+              </option>
+            ))}
+          </select>
+          <p className="mt-2 text-xs text-[var(--ss-faint)]">Suggested default: your browser&apos;s timezone ({browserTimezone()}). India uses Asia/Kolkata.</p>
+          {tzError && <p role="alert" className="mt-3 rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-300">{tzError}</p>}
+          {tzSaved && <p role="status" className="mt-3 rounded-lg border border-green-500/40 bg-green-500/10 p-3 text-sm text-green-300">{tzSaved}</p>}
+          <button className="btn-brand mt-4" onClick={saveTimezone} disabled={tzBusy}>{tzBusy ? 'Saving…' : 'Save timezone'}</button>
+        </div>
+      )}
+
+      <UserWatermarkSection />
+
+      <div className="surface mt-6 p-5">
+        <h2 className="section-title">Connected accounts</h2>
+        <p className="mt-2 text-sm text-[var(--ss-muted)]">
           Connect your own YouTube, Instagram, Facebook, or TikTok account, and upload clips from ShortSage to that account — like OpusClip.
           A connection is only ever used to upload a clip you choose when you press Publish. We never post anything else, and we never read your messages, followers, or feed.
           Disconnect any time — the stored sign-in is deleted immediately.
         </p>
         {connError && <p role="alert" className="mt-3 rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-300">{connError}</p>}
         {connMessage && <p role="status" className="mt-3 rounded-lg border border-green-500/40 bg-green-500/10 p-3 text-sm text-green-300">{connMessage}</p>}
-        {!connections && <p className="mt-4 text-sm text-gray-400">Loading…</p>}
+        {!connections && <p className="mt-4 text-sm text-[var(--ss-muted)]">Loading…</p>}
         {connections?.map((c) => (
-          <div key={c.provider} className="mt-4 rounded-lg border border-white/10 p-4">
+          <div key={c.provider} className="mt-4 rounded-lg border border-[var(--ss-line)] p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="font-semibold">{c.label}</span>
               {c.status === 'connected' ? (
-                <span className="rounded-full bg-green-500/15 px-3 py-1 text-xs text-green-300">Connected{c.account_name ? ` — ${c.account_name}` : ''}</span>
+                <span className="rounded-lg bg-green-500/15 px-3 py-1 text-xs text-green-300">Connected{c.account_name ? ` — ${c.account_name}` : ''}</span>
               ) : (
-                <span className="rounded-full bg-white/10 px-3 py-1 text-xs text-gray-300">Not connected</span>
+                <span className="rounded-lg bg-[var(--ss-raised)] px-3 py-1 text-xs text-[var(--ss-muted)]">Not connected</span>
               )}
             </div>
             {c.status === 'connected' ? (
-              <button className="btn-secondary mt-3" onClick={() => disconnect(c.provider, c.label)} disabled={ytBusy}>Disconnect {c.label}</button>
+              <button className="btn-outline mt-3" onClick={() => disconnect(c.provider, c.label)} disabled={ytBusy}>Disconnect {c.label}</button>
             ) : c.provider === 'youtube' ? (
               <>
                 {!ytAuthUrl ? (
-                  <button className="btn-primary mt-3" onClick={startYoutubeConnect} disabled={ytBusy}>{ytBusy ? 'Starting…' : 'Connect YouTube'}</button>
+                  <button className="btn-brand mt-3" onClick={startYoutubeConnect} disabled={ytBusy}>{ytBusy ? 'Starting…' : 'Connect YouTube'}</button>
                 ) : (
                   <div className="mt-3">
-                    <a href={ytAuthUrl} target="_blank" rel="noreferrer" className="text-sm text-sky-300 underline">Open Google sign-in for YouTube</a>
-                    <p className="mt-2 text-xs text-gray-500">Sign in with the Google account of your YouTube channel. Google then sends you to a page that won&apos;t load — copy the code from that page&apos;s address bar and paste it below.</p>
-                    <label className="label mt-3" htmlFor="yt-code">Code from Google</label>
-                    <input id="yt-code" className="input" value={ytCode} onChange={(e) => setYtCode(e.target.value)} placeholder="Paste the code here" autoComplete="off" />
+                    <a href={ytAuthUrl} target="_blank" rel="noreferrer" className="text-sm font-semibold text-brand underline">Open Google sign-in for YouTube</a>
+                    <p className="mt-2 text-xs text-[var(--ss-faint)]">ShortSage uses this connection only to upload clips you choose. We ask Google only for permission to upload videos and to see which channel is connected — nothing else. See <a href="https://policies.google.com/privacy" target="_blank" rel="noreferrer" className="underline">Google&apos;s Privacy Policy</a> and the <a href="https://www.youtube.com/t/terms" target="_blank" rel="noreferrer" className="underline">YouTube Terms of Service</a>.</p>
+                    <p className="mt-2 text-xs text-[var(--ss-faint)]">Sign in with the Google account of your YouTube channel. Google then sends you to a page that won&apos;t load — copy the code from that page&apos;s address bar and paste it below.</p>
+                    <label className="field-label mt-3" htmlFor="yt-code">Code from Google</label>
+                    <input id="yt-code" className="field" value={ytCode} onChange={(e) => setYtCode(e.target.value)} placeholder="Paste the code here" autoComplete="off" />
                     <div className="mt-3 flex gap-2">
-                      <button className="btn-primary" onClick={finishYoutubeConnect} disabled={ytBusy}>{ytBusy ? 'Connecting…' : 'Finish connecting'}</button>
-                      <button className="btn-secondary" onClick={() => { setYtAuthUrl(''); setYtCode(''); }}>Cancel</button>
+                      <button className="btn-brand" onClick={finishYoutubeConnect} disabled={ytBusy}>{ytBusy ? 'Connecting…' : 'Finish connecting'}</button>
+                      <button className="btn-outline" onClick={() => { setYtAuthUrl(''); setYtCode(''); }}>Cancel</button>
                     </div>
                   </div>
                 )}
               </>
+            ) : c.provider === 'instagram' || c.provider === 'facebook' ? (
+              <div className="mt-3">
+                <p className="text-sm text-[var(--ss-muted)]">
+                  {c.provider === 'instagram'
+                    ? 'Instagram needs a professional account (Business or Creator) linked to a Facebook Page. In the Instagram app: Settings → Accounts Centre → Pages, and link the Page. Then connect below and pick that Page.'
+                    : 'Facebook Reels post to a Page you manage — never to a personal profile. Connect below and pick the Page to post from.'}
+                </p>
+                <p className="mt-2 text-xs text-[var(--ss-faint)]">ShortSage uses this connection only to upload clips you choose. We ask Meta only for permission to publish videos and to see which Pages you manage — nothing else. See <a href="https://www.facebook.com/privacy/policy/" target="_blank" rel="noreferrer" className="underline">Meta&apos;s Privacy Policy</a> and the <a href="https://www.facebook.com/legal/terms" target="_blank" rel="noreferrer" className="underline">Meta Terms of Service</a>.</p>
+                {metaPages.length > 0 && metaProvider === c.provider ? (
+                  <div className="mt-3">
+                    <label className="field-label" htmlFor={`meta-page-${c.provider}`}>Pick the Page to publish from</label>
+                    <select id={`meta-page-${c.provider}`} className="field" value={metaPageId} onChange={(e) => setMetaPageId(e.target.value)}>
+                      <option value="">Choose a Page…</option>
+                      {metaPages.map((p) => (
+                        <option key={p.id} value={p.id}>{p.name}{p.has_instagram ? '' : ' (no Instagram account linked)'}</option>
+                      ))}
+                    </select>
+                    {c.provider === 'instagram' && <p className="mt-2 text-xs text-[var(--ss-faint)]">Only Pages with a linked Instagram professional account can publish Reels. If your Page is missing here, link the account in Meta Accounts Center first.</p>}
+                    <div className="mt-3 flex gap-2">
+                      <button className="btn-brand" onClick={finishMetaSelectPage} disabled={metaBusy || !metaPageId}>{metaBusy ? 'Connecting…' : 'Connect this Page'}</button>
+                      <button className="btn-outline" onClick={() => { setMetaPages([]); setMetaPageId(''); }}>Cancel</button>
+                    </div>
+                  </div>
+                ) : (
+                  <button className="btn-brand mt-3" onClick={() => startMetaConnect(c.provider as 'instagram' | 'facebook')} disabled={metaBusy}>{metaBusy ? 'Starting…' : c.provider === 'instagram' ? 'Connect Instagram' : 'Connect Facebook'}</button>
+                )}
+              </div>
+            ) : c.provider === 'tiktok' ? (
+              <div className="mt-3">
+                <p className="text-sm text-[var(--ss-muted)]">Connect your own TikTok account to post clips to it. ShortSage uses this connection only to upload clips you choose — we never post anything else.</p>
+                <p className="mt-2 text-xs text-[var(--ss-faint)]">Until TikTok approves (audits) the ShortSage app, TikTok keeps API posts visible only to the account owner, even if you pick Everyone. You choose the privacy for each post, and confirm the commercial-content disclosure, in the publish form.</p>
+                {!ttAuthUrl ? (
+                  <button className="btn-brand mt-3" onClick={startTiktokConnect} disabled={ttBusy}>{ttBusy ? 'Starting…' : 'Connect TikTok'}</button>
+                ) : (
+                  <div className="mt-3">
+                    <a href={ttAuthUrl} target="_blank" rel="noreferrer" className="text-sm font-semibold text-brand underline">Open TikTok sign-in</a>
+                    <p className="mt-2 text-xs text-[var(--ss-faint)]">Sign in with your TikTok account. TikTok then sends you to a page that won&apos;t load — copy the code from that page&apos;s address bar and paste it below.</p>
+                    <label className="field-label mt-3" htmlFor="tt-code">Code from TikTok</label>
+                    <input id="tt-code" className="field" value={ttCode} onChange={(e) => setTtCode(e.target.value)} placeholder="Paste the code here" autoComplete="off" />
+                    <div className="mt-3 flex gap-2">
+                      <button className="btn-brand" onClick={finishTiktokConnect} disabled={ttBusy}>{ttBusy ? 'Connecting…' : 'Finish connecting'}</button>
+                      <button className="btn-outline" onClick={() => { setTtAuthUrl(''); setTtCode(''); }}>Cancel</button>
+                    </div>
+                  </div>
+                )}
+              </div>
             ) : (
-              <p className="mt-2 text-sm text-gray-400">{c.setup_note || 'Not available yet.'}</p>
+              <p className="mt-2 text-sm text-[var(--ss-muted)]">{c.setup_note || 'Not available yet.'}</p>
             )}
           </div>
         ))}

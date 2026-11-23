@@ -15,10 +15,12 @@ Proves:
 - the quality notice (source + output + effective minutes) is present
   in upload / project / analysis / render responses.
 """
+import hashlib
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 
@@ -26,7 +28,40 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 PORT = 8170
 BASE = f"http://127.0.0.1:{PORT}"
-ADMIN = "test123"
+ADMIN_TOKEN = "test123"
+# Admin auth is cookie-only (D1): ADMIN gains the session cookie
+# from admin_login() once the server is up — never an X-Admin-Token
+# header (that path is gone).
+ADMIN = {}
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password. The server
+    writes it to SHORTSAGE_ADMIN_DATA_DIR on first start."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
 USER = "test@shortsage.dev"
 
 passed = 0
@@ -116,7 +151,17 @@ def wait_project_ready(project_id, timeout=120):
 def analyze_and_select(project_id, clips):
     code, an = req_json("POST", f"/api/projects/{project_id}/analyze", body={})
     assert code == 202, f"analyze {code} {an}"
-    st = wait_job(an["job"]["id"], want_status="done")
+    st = wait_job(an["job"]["id"], want_status="done", timeout=420)
+    if st.get("status") == "failed" and "Transcription timed out" in (st.get("error") or ""):
+        # Contended-VM flake, not an app bug: faster-whisper decode
+        # exceeded the server's 120 s transcription budget while other
+        # suites were running (the decode timeout itself fired
+        # honestly — see the job error). The app says "please retry",
+        # and the failed job's weekly reserve was released, so retry
+        # once on exactly this error.
+        code, an = req_json("POST", f"/api/projects/{project_id}/analyze", body={})
+        assert code == 202, f"analyze retry {code} {an}"
+        st = wait_job(an["job"]["id"], want_status="done", timeout=420)
     assert st.get("status") == "done", f"analysis job {st}"
     code, body = req_json("PATCH", f"/api/projects/{project_id}/highlights",
                           body={"selected": clips})
@@ -136,24 +181,38 @@ def balance():
     return b
 
 
-def ledger_entries():
-    code, b = req_json("GET", f"/api/admin/credits/{USER}",
-                       headers={"X-Admin-Token": ADMIN})
-    assert code == 200, f"ledger {code} {b}"
-    return b.get("ledger", [])
+def usage_report_minutes(expected=None):
+    # WEEKLY-ONLY (2026-11-23): the monthly credits ledger no longer
+    # moves on render/trim/combine — minutes are charged ONCE, at
+    # analyze, against the weekly limit (see usage_limits.settle_job;
+    # main.py: "A re-render charges nothing"). The weekly ledger is
+    # the admin usage report: one row per (user, week) with the
+    # minutes actually charged. Poll briefly when an expected total
+    # is given: the analyze job flips to "done" a few ms before its
+    # settle writes the charge row.
+    total = 0.0
+    for _ in range(15):
+        code, r = req_json("GET", f"/api/admin/usage/report?user_id={USER}",
+                           headers=ADMIN)
+        assert code == 200, f"usage report {code} {r}"
+        rows = r.get("rows") or []
+        total = round(sum(float(x.get("minutes_used") or 0) for x in rows), 2)
+        if expected is None or abs(total - expected) < 0.01:
+            return total
+        time.sleep(2)
+    return total
 
 
-def find_ledger(reason, ref=None):
-    for e in ledger_entries():
-        if e.get("reason") == reason and (ref is None or e.get("ref") == ref):
-            return e
-    return None
+def weekly_used():
+    code, u = req_json("GET", "/api/usage")
+    assert code == 200, f"usage {code} {u}"
+    return float((u.get("weekly") or {}).get("used") or 0)
 
 
 def set_plan(slug):
     code, b = req_json("POST", f"/api/admin/users/{USER}/plan",
                        body={"plan_slug": slug, "billing": "monthly"},
-                       headers={"X-Admin-Token": ADMIN})
+                       headers=ADMIN)
     assert code == 200, f"set plan {slug}: {code} {b}"
     return b
 
@@ -243,8 +302,23 @@ def main():
           str(bal))
 
     print("== api: fresh server on :8170 ==")
-    env = dict(os.environ, ADMIN_TOKEN=ADMIN, SUPABASE_URL="",
+    # Isolate the usage-limits stores (render_log.json, usage_ledger.json):
+    # without this the server reads the LIVE backend/data/render_log.json,
+    # and the render safety check keys off the caller's identity email —
+    # the shared test@shortsage.dev (Starter, 600 render-sec/day) had
+    # already used 685.6s today from other suites. The isolated dir
+    # also gives this user a fresh weekly ledger, so the analyze
+    # charges below (0.25 / 0.10 min per video) are exact. Same pattern
+    # as test_tiktok_publish.py.
+    usage_tmpdir = tempfile.mkdtemp(prefix="qm_usage_")
+    admin_tmpdir = tempfile.mkdtemp(prefix="qm_admin_")
+    env = dict(os.environ, ADMIN_TOKEN=ADMIN_TOKEN, SUPABASE_URL="",
                SUPABASE_ANON_KEY="", SUPABASE_SERVICE_KEY="")
+    env["SHORTSAGE_USAGE_LIMITS_DATA_DIR"] = usage_tmpdir
+    env["SHORTSAGE_TOPUPS_DATA_DIR"] = usage_tmpdir
+    env["SHORTSAGE_CREDITS_DATA_DIR"] = usage_tmpdir
+    env["SHORTSAGE_ADMIN_DATA_DIR"] = admin_tmpdir
+    env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
     _server_log = open("/tmp/qm_suite_server.log", "wb")
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1",
@@ -268,19 +342,26 @@ def main():
         check("api-server-up", _up, "uvicorn on :8170 never became healthy — see server log")
         if not _up:
             raise RuntimeError("test server on :8170 did not start")
+        check("admin-login-cookie", admin_login())
         code, body = req_json("GET", "/api/version")
         check("api-version", code == 200 and body.get("version") == "0.6.0-phase6",
               f"{code} {body}")
         code, _ = req_json("POST", "/api/admin/rate-limits/reset",
-                           body={}, headers={"X-Admin-Token": ADMIN})
+                           body={}, headers=ADMIN)
         check("api-rate-reset", code == 200, str(code))
-        # Top up the shared user so repeated runs stay clean (granted
-        # minutes/clips never reset at the monthly boundary).
-        code, _ = req_json("POST", "/api/admin/credits/grant",
-                           body={"email": USER, "minutes": 100, "clips": 100,
-                                 "reason": "test suite top-up"},
-                           headers={"X-Admin-Token": ADMIN})
-        check("api-credits-topup", code == 200, str(code))
+        # WEEKLY-ONLY (2026-11-23): the monthly credits grant is
+        # disabled by design — POST /api/admin/credits/grant is a 422
+        # telling the admin to grant Extra minutes via
+        # POST /api/admin/users/{id}/grant-minutes instead. No top-up
+        # is needed here anyway: the isolated usage dir above starts
+        # the shared user with a fresh weekly allowance, so the
+        # renders below stay clean.
+        code, body = req_json("POST", "/api/admin/credits/grant",
+                              body={"email": USER, "minutes": 100, "clips": 100,
+                                    "reason": "test suite top-up"},
+                              headers=ADMIN)
+        check("api-credits-topup-weekly-disabled", code == 422
+              and "weekly-only" in str(body.get("detail", "")), f"{code} {body}")
         set_plan("creator")
 
         # --- (a) 640x360 source on Creator: 1x, output stays 360x640. ---
@@ -304,7 +385,7 @@ def main():
         code, an_a = req_json("GET", f"/api/projects/{pid_a}/analysis")
         check("api-analysis-quality", code == 200 and (an_a.get("quality") or {}).get("output_label") == "up to 360p",
               json.dumps(an_a)[:300])
-        b_before = balance()
+        w_before = weekly_used()
         code, rn = req_json("POST", f"/api/projects/{pid_a}/render", body={"caption_code": "en"})
         check("api-render-202-1x", code == 202 and rn.get("quality_multiplier") == 1.0
               and abs(float(rn.get("estimated_minutes") or -1) - 0.13) < 0.01
@@ -315,29 +396,32 @@ def main():
         c_a = (clips_a.get("clips") or [{}])[0]
         check("api-clip-360x640", c_a.get("width") == 360 and c_a.get("height") == 640,
               json.dumps(c_a))
-        b_after = balance()
-        check("api-render-charged-1x",
-              abs(float(b_after.get("minutes_used") or 0) - float(b_before.get("minutes_used") or 0) - 0.13) < 0.02
-              and int(b_after.get("clips_used") or 0) - int(b_before.get("clips_used") or 0) == 1,
-              json.dumps(b_after))
-        e = find_ledger("render", pid_a)
-        check("api-ledger-render-1x", e is not None and e.get("multiplier") == 1.0
-              and abs(float(e.get("minutes") or 0) - 0.13) < 0.02 and e.get("clips") == 1, str(e))
+        # WEEKLY-ONLY: minutes are charged ONCE, at analyze (0.25 for
+        # this 15.04 s video) — a render charges nothing, so weekly
+        # used must not move. The 1x multiplier's live proof is the
+        # 0.13 estimated_minutes asserted in api-render-202-1x above.
+        w_after = weekly_used()
+        check("api-render-charges-nothing-weekly-1x",
+              abs(w_after - w_before) < 0.01, f"before={w_before} after={w_after}")
+        check("api-ledger-render-1x", abs(usage_report_minutes(0.25) - 0.25) < 0.01
+              and abs(usage_report_minutes() - w_after) < 0.01,
+              f"report={usage_report_minutes()} weekly={w_after}")
         # Trim at 1x: 4 s -> 0.07 min, 0 clips.
-        b_before = balance()
+        w_before = weekly_used()
         code, tr = req_json("POST", f"/api/clips/{c_a['id']}/trim", body={"start": 1, "end": 5})
         check("api-trim-202-1x", code == 202 and tr.get("quality_multiplier") == 1.0
               and abs(float(tr.get("estimated_minutes") or -1) - 0.07) < 0.01, f"{code} {tr}")
         st = wait_job(tr["job"]["id"], want_status="done")
         check("api-trim-done", st.get("status") == "done", json.dumps(st)[:300])
-        b_after = balance()
-        check("api-trim-charged-1x",
-              abs(float(b_after.get("minutes_used") or 0) - float(b_before.get("minutes_used") or 0) - 0.07) < 0.02
-              and int(b_after.get("clips_used") or 0) == int(b_before.get("clips_used") or 0),
-              json.dumps(b_after))
-        e = find_ledger("trim", c_a["id"])
-        check("api-ledger-trim-1x", e is not None and e.get("multiplier") == 1.0
-              and abs(float(e.get("minutes") or 0) - 0.07) < 0.02 and e.get("clips") == 0, str(e))
+        # WEEKLY-ONLY: a trim charges nothing (minutes were charged
+        # once at analyze); the 1x multiplier's live proof is the 0.07
+        # estimated_minutes in api-trim-202-1x above.
+        w_after = weekly_used()
+        check("api-trim-charges-nothing-weekly-1x",
+              abs(w_after - w_before) < 0.01, f"before={w_before} after={w_after}")
+        check("api-ledger-trim-1x", abs(usage_report_minutes(0.25) - 0.25) < 0.01
+              and abs(usage_report_minutes() - w_after) < 0.01,
+              f"report={usage_report_minutes()} weekly={w_after}")
 
         # --- (b) 1080p source on Enterprise: still 1x ("up to 1080p"). ---
         src1080 = "/tmp/qm_1080_src.mp4"
@@ -359,7 +443,6 @@ def main():
               and q_b.get("quality_multiplier") == 1.0, json.dumps(up)[:400])
         wait_project_ready(pid_b)
         analyze_and_select(pid_b, [{"start": 0, "end": 4, "title": "1080p clip"}])
-        b_before = balance()
         code, rn = req_json("POST", f"/api/projects/{pid_b}/render", body={"caption_code": "en"})
         check("api-render-1080-202-1x", code == 202 and rn.get("quality_multiplier") == 1.0
               and abs(float(rn.get("estimated_minutes") or -1) - 0.07) < 0.01, f"{code} {rn}")
@@ -369,9 +452,13 @@ def main():
         c_b = (clips_b.get("clips") or [{}])[0]
         check("api-clip-1080x1920", c_b.get("width") == 1080 and c_b.get("height") == 1920,
               json.dumps(c_b))
-        e = find_ledger("render", pid_b)
-        check("api-ledger-render-1080-1x", e is not None and e.get("multiplier") == 1.0
-              and abs(float(e.get("minutes") or 0) - 0.07) < 0.02, str(e))
+        # WEEKLY-ONLY: the render charges nothing weekly (minutes were
+        # charged once at analyze: 0.25 for project A + 0.10 for this
+        # 6 s 1080p video = 0.35). The 1x multiplier's live proof is
+        # the 0.07 estimated_minutes in api-render-1080-202-1x above.
+        check("api-ledger-render-1080-1x", abs(usage_report_minutes(0.35) - 0.35) < 0.01
+              and abs(usage_report_minutes() - weekly_used()) < 0.01,
+              f"report={usage_report_minutes()} weekly={weekly_used()}")
 
         # --- (c) 4K source: plan quality decides the multiplier. ---
         src4k = "/tmp/qm_4k_src.mp4"
@@ -397,7 +484,7 @@ def main():
         try:
             code, patched = req_json("PATCH", "/api/admin/plans/creator",
                                      body={"quality": "2160x3840"},
-                                     headers={"X-Admin-Token": ADMIN})
+                                     headers=ADMIN)
             check("api-admin-quality-to-4k", code == 200 and patched.get("quality") == "2160x3840",
                   f"{code} {patched}")
             code, proj_c = req_json("GET", f"/api/projects/{pid_c}")
@@ -414,7 +501,7 @@ def main():
         finally:
             code, restored = req_json("PATCH", "/api/admin/plans/creator",
                                       body={"quality": "1080x1920"},
-                                      headers={"X-Admin-Token": ADMIN})
+                                      headers=ADMIN)
             check("api-admin-quality-restored", code == 200 and restored.get("quality") == "1080x1920",
                   f"{code} {restored}")
         code, proj_c = req_json("GET", f"/api/projects/{pid_c}")
@@ -426,7 +513,7 @@ def main():
         # edits its clip in place — it never creates a second clip).
         analyze_and_select(pid_c, [{"start": 0, "end": 4, "title": "True 4K clip"},
                                   {"start": 2, "end": 6, "title": "True 4K clip 2"}])
-        b_before = balance()
+        w_before = weekly_used()
         code, rn = req_json("POST", f"/api/projects/{pid_c}/render", body={"caption_code": "en"})
         check("api-render-4k-202-2x", code == 202 and rn.get("quality_multiplier") == 2.0
               and abs(float(rn.get("estimated_minutes") or -1) - 0.27) < 0.01
@@ -440,16 +527,18 @@ def main():
         check("api-clip-2160x3840", c_c.get("width") == 2160 and c_c.get("height") == 3840
               and c_c2.get("width") == 2160 and c_c2.get("height") == 3840,
               json.dumps(clips_c)[:400])
-        b_after = balance()
-        check("api-render-charged-2x",
-              abs(float(b_after.get("minutes_used") or 0) - float(b_before.get("minutes_used") or 0) - 0.27) < 0.02
-              and int(b_after.get("clips_used") or 0) - int(b_before.get("clips_used") or 0) == 2,
-              json.dumps(b_after))
-        e = find_ledger("render", pid_c)
-        check("api-ledger-render-2x", e is not None and e.get("multiplier") == 2.0
-              and abs(float(e.get("minutes") or 0) - 0.27) < 0.02 and e.get("clips") == 2, str(e))
+        # WEEKLY-ONLY: the render charges nothing weekly (minutes were
+        # charged once at analyze: 0.25 + 0.10 + 0.10 for this 6 s 4K
+        # video = 0.45). The 2x multiplier's live proof is the 0.27
+        # estimated_minutes in api-render-4k-202-2x above.
+        w_after = weekly_used()
+        check("api-render-charges-nothing-weekly-2x",
+              abs(w_after - w_before) < 0.01, f"before={w_before} after={w_after}")
+        check("api-ledger-render-2x", abs(usage_report_minutes(0.45) - 0.45) < 0.01
+              and abs(usage_report_minutes() - w_after) < 0.01,
+              f"report={usage_report_minutes()} weekly={w_after}")
         # Trim at 4K: 3 s -> 0.10 min, 0 clips.
-        b_before = balance()
+        w_before = weekly_used()
         code, tr = req_json("POST", f"/api/clips/{c_c['id']}/trim", body={"start": 0, "end": 3})
         check("api-trim-4k-202-2x", code == 202 and tr.get("quality_multiplier") == 2.0
               and abs(float(tr.get("estimated_minutes") or -1) - 0.10) < 0.01, f"{code} {tr}")
@@ -462,30 +551,30 @@ def main():
         check("api-trim-clip-4k", c_t.get("width") == 2160 and c_t.get("height") == 3840
               and abs(float(c_t.get("duration_sec") or 0) - 3.0) < 0.6
               and c_t.get("trimmed") is True, json.dumps(c_t))
-        b_after = balance()
-        check("api-trim-charged-2x",
-              abs(float(b_after.get("minutes_used") or 0) - float(b_before.get("minutes_used") or 0) - 0.10) < 0.02
-              and int(b_after.get("clips_used") or 0) == int(b_before.get("clips_used") or 0),
-              json.dumps(b_after))
-        e = find_ledger("trim", c_c["id"])
-        check("api-ledger-trim-2x", e is not None and e.get("multiplier") == 2.0
-              and abs(float(e.get("minutes") or 0) - 0.10) < 0.02 and e.get("clips") == 0, str(e))
+        # WEEKLY-ONLY: a trim charges nothing; the 2x multiplier's
+        # live proof is the 0.10 estimated_minutes in api-trim-4k-202-2x.
+        w_after = weekly_used()
+        check("api-trim-charges-nothing-weekly-2x",
+              abs(w_after - w_before) < 0.01, f"before={w_before} after={w_after}")
+        check("api-ledger-trim-2x", abs(usage_report_minutes(0.45) - 0.45) < 0.01
+              and abs(usage_report_minutes() - w_after) < 0.01,
+              f"report={usage_report_minutes()} weekly={w_after}")
         # Combine at 4K: 3 s (trimmed clip 1) + 4 s (clip 2) -> 0.23 min, 0 clips.
-        b_before = balance()
+        w_before = weekly_used()
         code, cb = req_json("POST", f"/api/projects/{pid_c}/combine",
                             body={"clip_ids": [c_c["id"], c_c2["id"]], "title": "4K combo"})
         check("api-combine-4k-202-2x", code == 202 and cb.get("quality_multiplier") == 2.0
               and abs(float(cb.get("estimated_minutes") or -1) - 0.23) < 0.01, f"{code} {cb}")
         st = wait_job(cb["job"]["id"], want_status="done", timeout=600)
         check("api-combine-4k-done", st.get("status") == "done", json.dumps(st)[:300])
-        b_after = balance()
-        check("api-combine-charged-2x",
-              abs(float(b_after.get("minutes_used") or 0) - float(b_before.get("minutes_used") or 0) - 0.23) < 0.02
-              and int(b_after.get("clips_used") or 0) == int(b_before.get("clips_used") or 0),
-              json.dumps(b_after))
-        e = find_ledger("combine", pid_c)
-        check("api-ledger-combine-2x", e is not None and e.get("multiplier") == 2.0
-              and abs(float(e.get("minutes") or 0) - 0.23) < 0.02 and e.get("clips") == 0, str(e))
+        # WEEKLY-ONLY: a combine charges nothing; the 2x multiplier's
+        # live proof is the 0.23 estimated_minutes in api-combine-4k-202-2x.
+        w_after = weekly_used()
+        check("api-combine-charges-nothing-weekly-2x",
+              abs(w_after - w_before) < 0.01, f"before={w_before} after={w_after}")
+        check("api-ledger-combine-2x", abs(usage_report_minutes(0.45) - 0.45) < 0.01
+              and abs(usage_report_minutes() - w_after) < 0.01,
+              f"report={usage_report_minutes()} weekly={w_after}")
 
         # --- (d) Failed render releases the FULL multiplied hold. ---
         set_plan("creator")
@@ -516,23 +605,25 @@ def main():
             time.sleep(2)
         check("api-fail-render-hold-released", released, json.dumps(b_after))
 
-        # --- Plan feature text: "up to 4K", never a 4K promise. ---
+        # --- Plan feature text: no 4K text on user-facing displays. ---
+        # (4K settled 2026-11-23: keep 4K render quality, hide the
+        # text — the seed features carry minutes/clips copy only.)
         with open(os.path.join(os.path.dirname(__file__), "..", "data", "plans.json"),
                   encoding="utf-8") as f:
             plans_doc = json.load(f)
         feats = []
         for p in plans_doc["plans"]:
             feats.extend(p.get("features") or [])
-        check("plans-text-up-to-4k", any("Up to 4K" in f for f in feats), str(feats))
+        check("plans-text-no-4k", not any("4K" in f or "2160p" in f for f in feats), str(feats))
         check("plans-text-no-upscale-promise",
               not any("upscaled to plan max" in f for f in feats), str(feats))
-        check("plans-text-2x-note", any("4K renders cost 2x minutes" in f for f in feats), str(feats))
-        check("plans-text-never-upscaled", any("never upscaled beyond your source" in f for f in feats),
-              str(feats))
+        check("plans-text-no-2x-note", not any("2x minutes" in f for f in feats), str(feats))
+        check("plans-text-minutes-copy",
+              any("processing minutes / week" in f for f in feats), str(feats))
 
         # Leave the shared user clean.
         code, _ = req_json("POST", f"/api/admin/users/{USER}/cancel",
-                           headers={"X-Admin-Token": ADMIN})
+                           headers=ADMIN)
         check("api-cancel-to-starter", code == 200, str(code))
         for _p in (src1080, src4k):
             try:

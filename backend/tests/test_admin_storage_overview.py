@@ -59,7 +59,41 @@ load_dotenv(ROOT / ".env", override=True)
 PORTS = (8174, 18174, 28174, 38174)
 BASE = ["http://127.0.0.1:8174"]
 ADMIN_TOKEN = "test123"
-ADMIN = {"X-Admin-Token": ADMIN_TOKEN}
+# Admin auth is cookie-only (D1): populated by admin_login() once the
+# server is up — the session cookie is sent as a Cookie header, never
+# as X-Admin-Token (that header path is gone).
+ADMIN = {}
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password. The server
+    writes it to SHORTSAGE_ADMIN_DATA_DIR on first start."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN.
+    The token is never in the login body — it arrives only as
+    Set-Cookie. Returns True on 200."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE[0] + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
 VIDEO = ROOT / "tests" / "media" / "test_en.mp4"
 VIDEO_SIZE = VIDEO.stat().st_size
 GB = 1024 ** 3
@@ -83,7 +117,7 @@ _DATA_DIR_VARS = [
     "SHORTSAGE_CONNECTIONS_DATA_DIR", "SHORTSAGE_COUNTRY_DATA_DIR",
     "SHORTSAGE_CREDITS_DATA_DIR", "SHORTSAGE_CUSTOM_AI_DATA_DIR",
     "SHORTSAGE_DEVICES_DATA_DIR", "SHORTSAGE_EMAIL_DATA_DIR",
-    "SHORTSAGE_EMERGENCY_DATA_DIR", "SHORTSAGE_FLAGS_DATA_DIR",
+    "SHORTSAGE_FLAGS_DATA_DIR",
     "SHORTSAGE_LIVE_WATCH_DATA_DIR", "SHORTSAGE_MAINTENANCE_DATA_DIR",
     "SHORTSAGE_NOTIFICATIONS_DATA_DIR", "SHORTSAGE_PAGES_DATA_DIR",
     "SHORTSAGE_PAYMENTS_DATA_DIR", "SHORTSAGE_RATE_LIMITS_DATA_DIR",
@@ -169,8 +203,14 @@ def set_plan(email: str, plan_slug: str) -> bool:
 
 
 def grant(email: str, minutes: int = 60, clips: int = 10) -> bool:
-    code, _ = req("POST", "/api/admin/credits/grant",
-                  body={"email": email, "minutes": minutes, "clips": clips,
+    # WEEKLY-ONLY (2026-11-23): the monthly credits grant is disabled
+    # by design (422) — grant Extra minutes via grant-minutes instead.
+    # `clips` stays in the signature for call-site compatibility; the
+    # weekly system has no clip grants. The grants here only top up
+    # the user's Extra minutes before they upload; the storage
+    # assertions below do not depend on the grant itself.
+    code, _ = req("POST", f"/api/admin/users/{email}/grant-minutes",
+                  body={"minutes": minutes, "source": "promo", "expiry_days": 90,
                         "reason": "storage overview test top-up"}, headers=ADMIN)
     return code == 200
 
@@ -207,14 +247,6 @@ def main() -> int:
                       "storage_gb": 0, "max_file_mb": 500})
     plans["plans"].append(zero_plan)
     (tmpdir / "plans.json").write_text(json.dumps(plans, indent=2), encoding="utf-8")
-    (tmpdir / "emergency.json").write_text(json.dumps({
-        "lockdown": False, "reason": None, "triggered_by": None, "triggered_at": None,
-        "auto_lockdown": {"admin_login_burst": True, "sqli_burst": True,
-                          "auth_failures": True, "mass_delete": True,
-                          "new_admin_ip": True},
-        "known_admin_ips": [],
-    }, indent=2), encoding="utf-8")
-    (tmpdir / "security_events.json").write_text(json.dumps({"events": []}), encoding="utf-8")
     # Three seeded subscribers: A creator, B + C starter (no projects).
     now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -233,6 +265,8 @@ def main() -> int:
     }, indent=2), encoding="utf-8")
 
     env = dict(os.environ, ADMIN_TOKEN=ADMIN_TOKEN, PYTHONUNBUFFERED="1")
+
+    env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
     # User identity in this suite is the local-dev X-User-Email header,
     # which only works when NO Supabase keys are configured (see
     # _identity_email) — so blank them in the server process, exactly
@@ -264,6 +298,8 @@ def main() -> int:
                 try:
                     status, _ = req("GET", "/api/health")
                     if status == 200:
+                        if not admin_login():
+                            break  # not our server (or no credential) — try the next port
                         o_status, _ = overview()
                         if o_status == 200:
                             ok = True
@@ -327,9 +363,9 @@ def main() -> int:
         # --- seed real usage: D uploads, then downgrades to zero --------
         print("== seed usage ==")
         check("set-plan D creator", set_plan(USER_D, "creator"))
-        check("grant D credits", grant(USER_D))
-        check("grant E credits", grant(USER_E))
-        check("grant F credits", grant(USER_F))
+        check("grant D minutes", grant(USER_D))
+        check("grant E minutes", grant(USER_E))
+        check("grant F minutes", grant(USER_F))
         check("reset upload rate limits", reset_limits())
         code, up_d = req_upload(USER_D, VIDEO)
         proj_d = (up_d.get("project") or {}).get("id")

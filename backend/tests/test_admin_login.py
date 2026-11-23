@@ -9,9 +9,15 @@ backend/data/admin_credentials.json is never touched.
     bad email rejected, session create/verify, tampered and expired
     tokens rejected, lockout bookkeeping;
   * API: 501 with no credential, 401 wrong email / wrong password
-    (same message), 200 + token on correct login, token works on
-    /api/admin/me and /api/admin/plans, raw ADMIN_TOKEN still works
-    (old path intact), garbage token 401, no token 401, 5 wrong
+    (same message), 200 + NO token in the body on correct login
+    (the session arrives only as the HttpOnly cookie), the cookie
+    works on /api/admin/me and /api/admin/plans, the raw
+    ADMIN_TOKEN and a session token in the X-Admin-Token header
+    are BOTH refused now (401 — the header path is gone),
+    garbage token 401, no token 401, logout revokes the session
+    (the same cookie is 401 afterwards, a fresh login works),
+    a foreign Origin on a mutating admin request is 403 (CSRF)
+    while the allowed origin and no Origin pass, 5 wrong
     attempts on one email -> 429 with Retry-After while a different
     email still logs in.
 
@@ -125,6 +131,22 @@ sig = hmac_mod.new(secret, payload, hashlib.sha256).hexdigest()
 expired = base64.urlsafe_b64encode(payload).decode().rstrip("=") + "." + sig
 check("session-expired", aa.verify_admin_session(expired) is None)
 
+# Two logins mint different tokens (per-session nonce), so revoking
+# one never revokes the other.
+session_b = aa.create_admin_session(EMAIL)
+check("session-nonce-distinct", bool(session_b and session_b.get("token") != session.get("token")) if session else False)
+check("session-b-verifies", aa.verify_admin_session(session_b["token"]) == EMAIL.lower() if session_b else False)
+
+# Logout revocation (denylist): revoke one session, it stops
+# verifying at once; the other session is untouched; revoking
+# garbage / nothing is a safe no-op.
+check("revoke-session", aa.revoke_admin_session(session["token"]) is True if session else False)
+check("revoked-session-refused", aa.verify_admin_session(session["token"]) is None if session else False)
+check("other-session-survives-revoke", aa.verify_admin_session(session_b["token"]) == EMAIL.lower() if session_b else False)
+check("revoke-none", aa.revoke_admin_session(None) is False)
+check("revoke-garbage", aa.revoke_admin_session("not-a-token") is False)
+check("revoked-check-garbage", aa.is_admin_session_revoked("not-a-token") is False)
+
 # ---------------------------------------------------------------- API tests
 print("== api: fresh server on :8137 ==")
 env = dict(os.environ, ADMIN_TOKEN=ADMIN, SUPABASE_URL="", SUPABASE_ANON_KEY="",
@@ -143,20 +165,26 @@ try:
         time.sleep(0.5)
     check("server-up", s == 200, f"health status {s}")
 
-    # This suite deliberately makes ~10 failed admin attempts in a few
-    # seconds — the emergency auto-lockdown's admin-login-burst trigger
-    # (10 fails / 60s) would lock the app down. Switch that trigger
-    # OFF for the test (remembering the original), restore it at the end.
-    s, raw = req("GET", "/api/admin/emergency", headers={"X-Admin-Token": ADMIN})
-    orig_emergency = jget(raw)
-    orig_auto = (orig_emergency.get("auto_lockdown") or {}).copy()
-    s, raw = req("PATCH", "/api/admin/emergency",
-                 body={"auto_lockdown": {**orig_auto, "admin_login_burst": False}},
-                 headers={"X-Admin-Token": ADMIN})
-    check("test-disables-burst-trigger", s == 200 and jget(raw).get("auto_lockdown", {}).get("admin_login_burst") is False, f"got {s} {raw[:120]}")
 
     def login(email, password):
         return req("POST", "/api/admin/login", body={"email": email, "password": password})
+
+    def login_cookie(email, password):
+        """Log in and return (status, body, cookie-header-or-None):
+        the session arrives ONLY as the Set-Cookie header — the
+        body must carry no token (M7)."""
+        data = json.dumps({"email": email, "password": password}).encode()
+        r = urllib.request.Request(BASE + "/api/admin/login", data=data, method="POST",
+                                   headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(r, timeout=10) as resp:
+                raw = resp.read().decode()
+                cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), None)
+                return resp.status, jget(raw), cookie
+        except urllib.error.HTTPError as e:
+            return e.code, jget(e.read().decode()), None
+        except Exception as e:  # noqa: BLE001 — connection failure is a fail
+            return 0, {}, None
 
     s, raw = login(EMAIL, WRONG)
     check("api-wrong-password-401", s == 401, f"got {s} {raw[:120]}")
@@ -165,32 +193,60 @@ try:
     check("api-wrong-email-401", s == 401, f"got {s} {raw[:120]}")
     check("api-wrong-email-same-message", jget(raw).get("detail") == "Email or password is wrong.", raw[:120])
 
-    s, raw = login(EMAIL, PASSWORD)
-    data = jget(raw)
-    check("api-login-200", s == 200, f"got {s} {raw[:120]}")
-    check("api-login-returns-token", bool(data.get("token")), raw[:120])
-    check("api-login-returns-email", data.get("email") == EMAIL.lower(), raw[:120])
-    check("api-login-ttl", data.get("expires_in") == 86400, raw[:120])
-    check("api-login-no-password-echo", "password" not in raw.lower().replace("password is wrong", ""), raw[:200])
-    token = data.get("token", "")
+    s, data, set_cookie = login_cookie(EMAIL, PASSWORD)
+    check("api-login-200", s == 200, f"got {s} {data}")
+    check("api-login-no-token-in-body", "token" not in data, str(data))
+    check("api-login-returns-email", data.get("email") == EMAIL.lower(), str(data))
+    check("api-login-ttl", data.get("expires_in") == 86400, str(data))
+    check("api-login-no-password-echo", "password" not in str(data).lower().replace("password is wrong", ""), str(data))
+    check("api-login-sets-cookie", bool(set_cookie and set_cookie.startswith("shortsage-admin=")), str(set_cookie)[:120])
+    cookie = (set_cookie or "").split(";", 1)[0]
+    COOKIE = {"Cookie": cookie}
+    token = ""  # no token is ever returned now; the cookie is the session
 
-    s, raw = req("GET", "/api/admin/me", headers={"X-Admin-Token": token})
+    s, raw = req("GET", "/api/admin/me", headers=COOKIE)
     check("api-me-session", s == 200 and jget(raw).get("email") == EMAIL.lower(), f"got {s} {raw[:120]}")
     check("api-me-via-session", jget(raw).get("via") == "session", raw[:120])
-    s, raw = req("GET", "/api/admin/plans", headers={"X-Admin-Token": token})
-    check("api-plans-session-token", s == 200, f"got {s} {raw[:120]}")
+    s, raw = req("GET", "/api/admin/plans", headers=COOKIE)
+    check("api-plans-session-cookie", s == 200, f"got {s} {raw[:120]}")
     s, raw = req("GET", "/api/admin/plans", headers={"X-Admin-Token": ADMIN})
-    check("api-plans-raw-token-still-works", s == 200, f"got {s} {raw[:120]}")
+    check("api-plans-raw-token-401", s == 401, f"got {s} {raw[:120]}")
     s, raw = req("GET", "/api/admin/me", headers={"X-Admin-Token": ADMIN})
-    check("api-me-raw-token", s == 200 and jget(raw).get("via") == "token", f"got {s} {raw[:120]}")
+    check("api-me-raw-token-401", s == 401, f"got {s} {raw[:120]}")
     s, raw = req("GET", "/api/admin/plans", headers={"X-Admin-Token": "garbage"})
     check("api-plans-garbage-401", s == 401, f"got {s} {raw[:120]}")
     s, raw = req("GET", "/api/admin/plans")
     check("api-plans-no-token-401", s == 401, f"got {s} {raw[:120]}")
-    s, raw = req("GET", "/api/admin/me", headers={"X-Admin-Token": token[:-2] + "xx"})
-    check("api-me-tampered-401", s == 401, f"got {s} {raw[:120]}")
     s, raw = req("GET", "/api/admin/me", headers={"X-Admin-Token": expired})
     check("api-me-expired-401", s == 401, f"got {s} {raw[:120]}")
+    tampered = cookie[:-2] + "xx" if len(cookie) > 2 else "xx"
+    s, raw = req("GET", "/api/admin/me", headers={"Cookie": tampered})
+    check("api-me-tampered-cookie-401", s == 401, f"got {s} {raw[:120]}")
+
+    # CSRF (M2): a mutating admin request from a foreign origin is
+    # refused; the allowed origin and a missing Origin both pass.
+    s, raw = req("POST", "/api/admin/rate-limits/reset", headers={**COOKIE, "Origin": "https://evil.example"})
+    check("api-csrf-foreign-403", s == 403, f"got {s} {raw[:120]}")
+    s, raw = req("POST", "/api/admin/rate-limits/reset", headers={**COOKIE, "Origin": "http://localhost:3000"})
+    check("api-csrf-allowed-origin-200", s == 200, f"got {s} {raw[:120]}")
+    s, raw = req("POST", "/api/admin/rate-limits/reset", headers=COOKIE)
+    check("api-csrf-no-origin-200", s == 200, f"got {s} {raw[:120]}")
+    s, raw = req("POST", "/api/admin/login", body={"email": EMAIL, "password": PASSWORD},
+                 headers={"Origin": "https://evil.example"})
+    check("api-csrf-login-foreign-403", s == 403, f"got {s} {raw[:120]}")
+
+    # Logout (M3): the same cookie is refused afterwards; a fresh
+    # login works (the new token has a fresh nonce).
+    s, raw = req("POST", "/api/admin/logout", headers=COOKIE)
+    check("api-logout-200", s == 200, f"got {s} {raw[:120]}")
+    s, raw = req("GET", "/api/admin/me", headers=COOKIE)
+    check("api-me-after-logout-401", s == 401, f"got {s} {raw[:120]}")
+    s, data, set_cookie = login_cookie(EMAIL, PASSWORD)
+    check("api-relogin-200", s == 200, f"got {s} {data}")
+    check("api-relogin-new-cookie", bool(set_cookie and set_cookie.split(";", 1)[0] != cookie), str(set_cookie)[:120])
+    COOKIE = {"Cookie": (set_cookie or "").split(";", 1)[0]}
+    s, raw = req("GET", "/api/admin/me", headers=COOKIE)
+    check("api-me-after-relogin-200", s == 200, f"got {s} {raw[:120]}")
 
     # Lockout: 4 wrong attempts -> 401; the 5th wrong attempt locks the
     # email and returns 429; the lock holds while a different email still logs in.
@@ -209,16 +265,6 @@ try:
     s, raw = login(EMAIL, PASSWORD)
     check("api-lockout-other-email-still-works", s == 200, f"got {s} {raw[:120]}")
 
-    # Restore the burst trigger and make sure the app is not left locked.
-    s, raw = req("PATCH", "/api/admin/emergency",
-                 body={"auto_lockdown": orig_auto}, headers={"X-Admin-Token": ADMIN})
-    check("test-restores-burst-trigger", s == 200 and jget(raw).get("auto_lockdown", {}) == orig_auto, f"got {s} {raw[:120]}")
-    s, raw = req("GET", "/api/admin/emergency", headers={"X-Admin-Token": ADMIN})
-    if jget(raw).get("lockdown"):
-        s, raw = req("POST", "/api/admin/emergency/unlock", body={}, headers={"X-Admin-Token": ADMIN})
-        check("test-unlocks-if-tripped", s == 200 and jget(raw).get("lockdown") is False, f"got {s} {raw[:120]}")
-    else:
-        check("test-no-lockdown-left", True)
 finally:
     server.terminate()
     try:

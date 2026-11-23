@@ -134,7 +134,7 @@ def tier_for(email: str) -> str:
         from . import subscriptions as subscriptions_mod
 
         plan = subscriptions_mod.effective_plan(email)
-        if (plan.price_inr or 0) > 0 or (plan.price_usd or 0) > 0:
+        if (plan.price_monthly_inr_paise or 0) > 0 or (plan.price_monthly_usd_cents or 0) > 0:
             return "paid"
     except Exception:  # noqa: BLE001 — fall back to free rather than fail
         logger.exception("tier_for failed for %s", email)

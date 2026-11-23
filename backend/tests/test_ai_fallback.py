@@ -6,10 +6,12 @@ on-device rule picker is the last resort, marked honestly as a
 fallback. No test here calls a real paid API with a real key.
 """
 
+import hashlib
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import urllib.error
@@ -19,7 +21,40 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 PORT = 8142
 BASE = f"http://127.0.0.1:{PORT}"
-ADMIN = "test123"
+ADMIN_TOKEN = "test123"
+# Admin auth is cookie-only (D1): ADMIN gains the session cookie
+# from admin_login() once the server is up — never an X-Admin-Token
+# header (that path is gone).
+ADMIN = {}
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password. The server
+    writes it to SHORTSAGE_ADMIN_DATA_DIR on first start."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
 
 passed = 0
 failed = 0
@@ -114,8 +149,11 @@ def wait_project_ready(pid, timeout=180):
 
 
 def start_server():
+    admin_tmpdir = tempfile.mkdtemp(prefix="aifb_admin_")
     env = dict(os.environ)
-    env["ADMIN_TOKEN"] = ADMIN
+    env["ADMIN_TOKEN"] = ADMIN_TOKEN
+    env["SHORTSAGE_ADMIN_DATA_DIR"] = admin_tmpdir
+    env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
     env["SUPABASE_URL"] = ""
     env["SUPABASE_ANON_KEY"] = ""
     env["SUPABASE_SERVICE_KEY"] = ""
@@ -251,7 +289,8 @@ def main():
     try:
         code, h = req("GET", "/api/health")
         check("api-health", code == 200, f"{code} {h}")
-        hdrs = {"X-Admin-Token": ADMIN}
+        check("admin-login-cookie", admin_login())
+        hdrs = ADMIN
         code, ai = req("GET", "/api/admin/ai", headers=hdrs)
         check("api-ai-status", code == 200 and "openrouter_configured" in ai, json.dumps(ai)[:200])
         code, body = req("PATCH", "/api/admin/ai", {}, hdrs)

@@ -57,7 +57,9 @@ import uuid
 from pathlib import Path
 
 from . import captions as captions_mod
+from . import caption_style as caption_style_mod
 from . import clip_duration as clip_duration_mod
+from . import job_timings as job_timings_mod
 from . import plans as plans_mod
 from . import progress as progress_mod
 from . import projects as projects_mod
@@ -121,7 +123,7 @@ def caption_allowed_for_plan(code: str, plan_slug: str) -> tuple[bool, str]:
     allowed = CAPTION_PLANS.get(plan_slug)
     if allowed is not None and code not in allowed:
         if plan_slug == "starter":
-            return False, "Your Starter plan includes English subtitles only. Creator and above unlock Hindi and Telugu captions."
+            return False, "Your Free plan includes English subtitles only. Creator and above unlock Hindi and Telugu captions."
         return False, f"Your plan includes English, Hindi and Telugu captions. Studio Pro and above unlock every language."
     return True, "OK"
 
@@ -472,11 +474,30 @@ def render_clip(
     segments: list,
     out_path: str,
     ass_path: str,
+    user_email: str | None = None,
+    caption_style: dict | None = None,
+    caption_lines: list | None = None,
+    job_id: str | None = None,
+    clip_id: str | None = None,
 ) -> dict:
     """Render ONE clip with FFmpeg. Returns the validated clip facts
     {width, height, duration_sec, size_bytes, has_audio}. Raises
     ValueError / RuntimeError on any failure — the caller records the
-    clip as failed and moves on."""
+    clip as failed and moves on.
+
+    ``job_id`` / ``clip_id`` (optional, timing only): when given, the
+    final ffprobe validation is timed as the job's ``validation``
+    stage — it never changes what is rendered or validated.
+
+    Captions: animated word-highlight ASS when the style asks for it
+    AND the transcript has usable word timestamps — otherwise the
+    sentence ASS, with the reason recorded in the returned facts
+    (``caption_mode`` "word"/"sentence", ``caption_fallback``). The
+    SRT download is always the sentence text. ``caption_lines`` is
+    the user's edited lines (from the caption editor) — when given,
+    they replace the transcript segments for this render. Changing
+    only the caption style or the lines re-renders; it never
+    re-transcribes (this function never touches the transcript)."""
     start = float(clip["start"])
     end = float(clip["end"])
     duration = end - start
@@ -499,17 +520,49 @@ def render_clip(
 
     # Subtitles: ASS (burn-in) + SRT (download). Font from the caption
     # language — never a Latin-only fallback for a non-Latin script.
+    # Edited caption lines (from the caption editor) replace the
+    # transcript segments for this render — text, timing and words.
     font_family, font_file = captions_mod.font_for_language(caption_code)
     font_path = resolve_font(font_file)
     font_dir = str(Path(font_path).parent)
-    font_size = max(28, round(54 * out_h / 1920))
-    ass_text = build_ass(segments, start, end, font_family, font_size,
-                         play_res_x=out_w, play_res_y=out_h)
+    if caption_lines:
+        eff_segments = [{
+            "start": float(ln.get("start") or 0),
+            "end": float(ln.get("end") or 0),
+            "text": str(ln.get("text") or ""),
+            "words": [{
+                "start": float(w.get("start") or 0),
+                "end": float(w.get("end") or 0),
+                "word": str(w.get("word") or ""),
+            } for w in (ln.get("words") or [])],
+        } for ln in caption_lines]
+    else:
+        eff_segments = segments
+    style = {**caption_style_mod.get_caption_style(), **(caption_style or {})}
+    # Word-highlight ASS only when the style asks for it AND the word
+    # timestamps are good — otherwise sentence captions, and the
+    # reason is recorded so the user is told (never a silent swap).
+    caption_mode = "sentence"
+    caption_fallback = ""
+    if str(style.get("animation")) == "word_highlight":
+        usable, reason = caption_style_mod.words_usable(eff_segments, start, end)
+        if usable:
+            caption_mode = "word"
+        else:
+            caption_fallback = reason or "Word timestamps are not available for this clip."
+    if caption_mode == "word":
+        ass_text = caption_style_mod.build_word_ass(
+            eff_segments, start, end, style, font_family,
+            play_res_x=out_w, play_res_y=out_h)
+    else:
+        font_size = max(28, round(54 * out_h / 1920))
+        ass_text = build_ass(eff_segments, start, end, font_family, font_size,
+                             play_res_x=out_w, play_res_y=out_h)
     with open(ass_path, "w", encoding="utf-8") as f:
         f.write(ass_text)
     srt_path = str(Path(out_path).with_suffix(".srt"))
     with open(srt_path, "w", encoding="utf-8") as f:
-        f.write(build_srt(segments, start, end))
+        f.write(build_srt(eff_segments, start, end))
 
     # Watermark fonts (Noto Sans regular + bold, same resolution).
     wm_font = resolve_font("NotoSans-Regular.ttf")
@@ -546,28 +599,57 @@ def render_clip(
     else:
         sub_in = "[vr]"
     chain += f";{sub_in}subtitles='{ass_path}':fontsdir='{font_dir}'[vs]"
-    wm = watermark_mod.build_ffmpeg_watermark_filters(
-        plan_slug, None, width=out_w, height=out_h,
-        font_file=wm_font, bold_font_file=wm_bold, input_label="[vs]",
-    )
+    # --- Watermark: the user's own logo REPLACES the ShortSage mark
+    # (paid plans only, one mark only). The gate is re-checked here at
+    # render time (plan + stored record), so a Free user never gets a
+    # custom logo even if a file somehow exists. The stored logo is
+    # already a transparent PNG; resolving it here also proves it is
+    # still readable — if it is not, the render falls back to the
+    # plan's ShortSage watermark instead of failing on a missing
+    # [1:v] input. A watermark lookup/conversion never breaks a
+    # render: any failure drops the custom logo, never the clip.
+    custom_logo_input = None
+    if user_email:
+        try:
+            from . import user_watermark as user_watermark_mod
+
+            _custom = user_watermark_mod.resolve_logo_path(user_email, plan_slug)
+            if _custom:
+                custom_logo_input = _transparent_logo_path(_custom)
+        except Exception:  # noqa: BLE001 - watermark lookup never breaks a render
+            custom_logo_input = None
+    if custom_logo_input:
+        wm = watermark_mod.build_custom_logo_filters(
+            width=out_w, height=out_h, input_label="[vs]",
+        )
+        watermark_kind = "custom"
+    else:
+        wm = watermark_mod.build_ffmpeg_watermark_filters(
+            plan_slug, None, width=out_w, height=out_h,
+            font_file=wm_font, bold_font_file=wm_bold, input_label="[vs]",
+        )
+        watermark_kind = "shortsage" if wm else "none"
     logo_input: list[str] = []
     if wm:
         chain += ";" + wm
         if "[1:v]" in wm:
-            settings = watermark_mod.load_settings()
-            logo_src = settings.logo_url or settings.logo_key
-            if logo_src and os.path.exists(logo_src):
-                # Auto-transparent: the logo is burned in ONLY as a
-                # transparent PNG (watermark.make_transparent) — never
-                # with its background box around it. The converted file
-                # is cached next to the source and reused until the
-                # source changes; a failed conversion skips the logo
-                # layer instead of breaking the render.
-                try:
-                    logo_input = ["-i", _transparent_logo_path(logo_src)]
-                except Exception as e:  # noqa: BLE001
-                    print(f"[render] logo transparency failed, skipping logo layer: {e}")
-                    logo_input = []
+            if custom_logo_input:
+                logo_input = ["-i", custom_logo_input]
+            else:
+                settings = watermark_mod.load_settings()
+                logo_src = settings.logo_url or settings.logo_key
+                if logo_src and os.path.exists(logo_src):
+                    # Auto-transparent: the logo is burned in ONLY as a
+                    # transparent PNG (watermark.make_transparent) — never
+                    # with its background box around it. The converted file
+                    # is cached next to the source and reused until the
+                    # source changes; a failed conversion skips the logo
+                    # layer instead of breaking the render.
+                    try:
+                        logo_input = ["-i", _transparent_logo_path(logo_src)]
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[render] logo transparency failed, skipping logo layer: {e}")
+                        logo_input = []
     else:
         chain += ";[vs]null[vout]"
 
@@ -595,29 +677,44 @@ def render_clip(
         raise RuntimeError(f"FFmpeg render failed for '{clip.get('title', '')}': {' | '.join(tail)[:300]}")
 
     # FFprobe-validate the output (a clip only exists when this passes).
-    out_probe = _ffprobe(out_path)
-    out_v = _video_stream(out_probe)
-    if out_v is None:
-        raise RuntimeError(f"Rendered clip '{clip.get('title', '')}' has no video stream.")
-    ow, oh = int(out_v.get("width") or 0), int(out_v.get("height") or 0)
-    if ow <= 0 or oh <= 0:
-        raise RuntimeError(f"Rendered clip '{clip.get('title', '')}' has no dimensions.")
-    if max(ow, oh) > plan_long_side(plan_slug):
-        raise RuntimeError(f"Rendered clip is {ow}x{oh} — over the {plan_slug} plan's quality cap.")
-    fmt = out_probe.get("format", {})
-    out_dur = float(fmt.get("duration") or 0)
-    if abs(out_dur - duration) > 0.6:
-        raise RuntimeError(f"Rendered clip is {out_dur:.1f}s, expected {duration:.1f}s.")
+    # Benchmark: the validation probe is timed as the job's
+    # `validation` stage (recorded even when a check fails, in the
+    # finally — a failed validation still cost server time).
+    _validation_t0 = time.monotonic() if job_id else None
+    try:
+        out_probe = _ffprobe(out_path)
+        out_v = _video_stream(out_probe)
+        if out_v is None:
+            raise RuntimeError(f"Rendered clip '{clip.get('title', '')}' has no video stream.")
+        ow, oh = int(out_v.get("width") or 0), int(out_v.get("height") or 0)
+        if ow <= 0 or oh <= 0:
+            raise RuntimeError(f"Rendered clip '{clip.get('title', '')}' has no dimensions.")
+        if max(ow, oh) > plan_long_side(plan_slug):
+            raise RuntimeError(f"Rendered clip is {ow}x{oh} — over the {plan_slug} plan's quality cap.")
+        fmt = out_probe.get("format", {})
+        out_dur = float(fmt.get("duration") or 0)
+        if abs(out_dur - duration) > 0.6:
+            raise RuntimeError(f"Rendered clip is {out_dur:.1f}s, expected {duration:.1f}s.")
+    finally:
+        if _validation_t0 is not None:
+            job_timings_mod.record_stage(
+                job_id, "validation", time.monotonic() - _validation_t0,
+                meta={"clip_id": clip_id} if clip_id else None)
     size = os.path.getsize(out_path)
     if size <= 0:
         raise RuntimeError(f"Rendered clip '{clip.get('title', '')}' is empty.")
     return {
         "width": ow, "height": oh, "duration_sec": round(out_dur, 2),
         "size_bytes": size, "has_audio": _has_audio(out_probe),
+        "watermark_on": watermark_kind != "none",
+        "watermark_kind": watermark_kind,
         "face_center_x": round(float(face["center_x"]), 3),
         "face_found": bool(face["face_found"]),
         "face_frames_checked": int(face["frames_checked"]),
         "face_frames_with_face": int(face["frames_with_face"]),
+        "caption_mode": caption_mode,
+        "caption_fallback": caption_fallback,
+        "caption_style": style,
     }
 
 
@@ -680,9 +777,9 @@ def trigger_render(
     # Plan clip cap (max clips per video) is enforced at selection time;
     # the render also refuses to render more than the plan allows.
     plan = plans_mod.get_plan(plan_slug)
-    if plan is not None and len(selected) > int(plan.clips_per_video or 20):
+    if plan is not None and len(selected) > int(plan.max_clips_per_video or 20):
         raise ValueError(
-            f"Your {plan.name} plan renders at most {plan.clips_per_video} clips per video — "
+            f"Your {plan.name} plan renders at most {plan.max_clips_per_video} clips per video — "
             f"you selected {len(selected)}. Remove some clips or upgrade."
         )
     # Clip length cap: no saved clip may be longer than the project's
@@ -705,12 +802,32 @@ def trigger_render(
     ok, msg = ratios_mod.validate_ratio_for_plan(ratio.id, plan_slug)
     if not ok:
         raise ValueError(msg)
-    code = (caption_code or (analysis.get("language") or "en")).strip().lower()
-    ok, msg = caption_allowed_for_plan(code, plan_slug)
-    if not ok:
-        raise ValueError(msg)
-    if not captions_mod.get_language(code):
-        raise ValueError(f"Unknown caption language: {code}.")
+    explicit_code = (caption_code or "").strip().lower()
+    detected = (analysis.get("language") or "en").strip().lower()
+    fallback_from = None
+    if explicit_code:
+        # The user picked a caption language — validate it strictly.
+        code = explicit_code
+        ok, msg = caption_allowed_for_plan(code, plan_slug)
+        if not ok:
+            raise ValueError(msg)
+    elif captions_mod.get_language(detected) is not None:
+        # Auto-detected language is a configured caption language.
+        code = detected
+        ok, msg = caption_allowed_for_plan(code, plan_slug)
+        if not ok:
+            raise ValueError(msg)
+    else:
+        # Auto-detected language is NOT a configured caption language
+        # (faster-whisper can detect ~99 languages; the admin only
+        # configures a few, and mis-detection happens on noisy audio).
+        # Render with the default language's font instead of failing
+        # the whole job — the transcript text is still burned in, and
+        # the fallback is recorded on the job and every clip so the UI
+        # can tell the user which language the captions used.
+        default_lang = captions_mod.get_default_language()
+        code = (default_lang.code if default_lang else "en")
+        fallback_from = detected
 
     job = progress_mod.create_job(
         video_name=project.get("name") or project.get("original_filename") or "Untitled video",
@@ -726,13 +843,15 @@ def trigger_render(
     progress_mod.JOBS[job["id"]]["render"] = {
         "ratio_id": ratio.id,
         "caption_code": code,
+        "caption_language_fallback": fallback_from,
         "plan_slug": plan_slug,
         "clips": selected,
         "reservation_id": reservation_id,
     }
     progress_mod._save()
     queue_pos = enqueue(job["id"])
-    return {"job": job, "queue_position": queue_pos, "clips": selected}
+    return {"job": job, "queue_position": queue_pos, "clips": selected,
+            "caption_code": code, "caption_language_fallback": fallback_from}
 
 
 def process_render_job(job_id: str) -> None:
@@ -740,7 +859,19 @@ def process_render_job(job_id: str) -> None:
     one at a time, reporting real progress. A failed clip is recorded
     as failed and the job moves on; the job only fails when NOTHING
     rendered. The job finishes with mark_done (never report_progress
-    with stage 'done' — that raises and freezes the job)."""
+    with stage 'done' — that raises and freezes the job). The
+    ``finally`` closes out the job's timing record on every path
+    (success or failure) so failed jobs are timed too."""
+    job = progress_mod.JOBS.get(job_id)
+    if job is None:
+        return
+    try:
+        _process_render_job_inner(job_id)
+    finally:
+        job_timings_mod.finish_job(job_id)
+
+
+def _process_render_job_inner(job_id: str) -> None:
     job = progress_mod.JOBS.get(job_id)
     if job is None:
         return
@@ -770,6 +901,7 @@ def process_render_job(job_id: str) -> None:
             return
     ratio = ratios_mod.get_ratio(spec.get("ratio_id") or "9:16") or ratios_mod.get_default_ratio()
     caption_code = spec.get("caption_code") or "en"
+    caption_language_fallback = spec.get("caption_language_fallback")
     selected = spec.get("clips") or []
     total = len(selected)
     if total == 0:
@@ -802,11 +934,33 @@ def process_render_job(job_id: str) -> None:
         clip_id = f"clip_{uuid.uuid4().hex[:12]}"
         out_path = str(out_dir / f"{clip_id}.mp4")
         ass_path = str(out_dir / f"{clip_id}.ass")
+        render_started = time.monotonic()
         try:
-            facts = render_clip(
-                source_path, clip, ratio, plan_slug, caption_code,
-                segments, out_path, ass_path,
-            )
+            # Benchmark: the whole FFmpeg render of this clip, with
+            # its resolution (known only after it returns) and length.
+            clip_seconds = round(float(clip.get("end") or 0) - float(clip.get("start") or 0), 2)
+            with job_timings_mod.stage_timer(
+                    job_id, "clip_render", clip_id=clip_id, title=title,
+                    clip_length_sec=clip_seconds) as clip_timer:
+                facts = render_clip(
+                    source_path, clip, ratio, plan_slug, caption_code,
+                    segments, out_path, ass_path,
+                    user_email=job.get("user_email"),
+                    job_id=job_id, clip_id=clip_id,
+                )
+                clip_timer.set_meta(resolution=f"{facts['width']}x{facts['height']}")
+            # Fair-use safety limits (2026-11-23): record the REAL
+            # wall-clock render time per clip — the render-seconds
+            # budget and the daily clip cap read this log. Never
+            # breaks the render itself.
+            try:
+                from . import usage_limits as _usage_mod
+
+                _usage_mod.record_render(
+                    job.get("user_email") or "", project_id, clip_id, title,
+                    time.monotonic() - render_started, kind="render")
+            except Exception:  # noqa: BLE001
+                pass
         except Exception as e:  # noqa: BLE001 — one bad clip must not kill the job
             failed.append({"title": title, "error": str(e)[:300]})
             for p in (out_path, ass_path):
@@ -831,16 +985,25 @@ def process_render_job(job_id: str) -> None:
             "ratio": ratio.id,
             "ratio_label": ratio.label,
             "caption_code": caption_code,
+            "caption_language_fallback": caption_language_fallback,
             "width": facts["width"],
             "height": facts["height"],
             "size_bytes": facts["size_bytes"],
             "has_audio": facts["has_audio"],
-            "watermark_on": watermark_mod.watermark_applies(plan_slug),
+            "watermark_on": facts.get("watermark_on", watermark_mod.watermark_applies(plan_slug)),
+            "watermark_kind": facts.get("watermark_kind", "shortsage" if watermark_mod.watermark_applies(plan_slug) else "none"),
             "forensic_code": forensic["code"],
             "forensic_embedded": False,  # LSB embedding is NOT implemented in Phase 4
             "status": "done",
-            "score": _clean_score(clip.get("score")),
+            "score": _clean_score(clip.get("virality_score") if clip.get("virality_score") is not None else clip.get("score")),
             "score_reason": str(clip.get("score_reason") or "")[:200],
+            "virality_score": _clean_score(clip.get("virality_score") if clip.get("virality_score") is not None else clip.get("score")),
+            "hook_score": _clean_score(clip.get("hook_score")),
+            "context_score": _clean_score(clip.get("context_score")),
+            "engagement_score": _clean_score(clip.get("engagement_score")),
+            "caption_mode": facts.get("caption_mode", "sentence"),
+            "caption_fallback": facts.get("caption_fallback", ""),
+            "caption_style": facts.get("caption_style"),
             "face_center_x": facts.get("face_center_x"),
             "face_found": bool(facts.get("face_found")),
             "order": len(existing),
@@ -849,8 +1012,11 @@ def process_render_job(job_id: str) -> None:
             "created_at": int(time.time()),
         }
         rendered.append(record)
-        existing.append(record)
-        _save_clips(project_id, existing)
+        # Benchmark: persisting the rendered clip file + its record
+        # is the job's `upload` stage (the clip becomes downloadable).
+        with job_timings_mod.stage_timer(job_id, "upload", clip_id=clip_id, title=title):
+            existing.append(record)
+            _save_clips(project_id, existing)
         progress_mod.report_progress(
             job_id, "rendering", stage_fraction=(i + 1) / total,
             message=f"Rendered clip {i + 1} of {total}: {title}",

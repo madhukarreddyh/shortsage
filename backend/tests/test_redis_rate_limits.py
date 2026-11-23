@@ -19,10 +19,12 @@ verification you did not do.
 
 Run:  backend/.venv/bin/python backend/tests/test_redis_rate_limits.py
 """
+import hashlib
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -31,7 +33,42 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent  # backend/
 BASE = "http://127.0.0.1:8160"
 FALLBACK_BASE = "http://127.0.0.1:8161"
-ADMIN = {"X-Admin-Token": "test123", "X-Forwarded-For": "203.0.113.254"}
+ADMIN_TOKEN = "test123"
+# Admin auth is cookie-only (D1): ADMIN gains the session cookie
+# from admin_login() once the server is up — never an X-Admin-Token
+# header (that path is gone). The X-Forwarded-For stays: the
+# admin calls in this suite are keyed to that test IP.
+ADMIN = {"X-Forwarded-For": "203.0.113.254"}
+ADMIN_TMPDIR = tempfile.mkdtemp(prefix="redis_rl_admin_")
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password. The server
+    writes it to SHORTSAGE_ADMIN_DATA_DIR on first start."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
 STRONG_PASSWORD = "ShortSage@7391"  # passes the strong policy (no 123 run)
 REDIS_BUILD = Path.home() / "workspace" / ".tmp" / "redis-build" / "redis-stable" / "src" / "redis-server"
 REAL_REDIS_PORT = 6390
@@ -75,42 +112,18 @@ def admin_reset(base: str = BASE, ip: str = "203.0.113.254") -> None:
     assert status == 200, f"admin reset failed on {base}: {status}"
 
 
-_EMERGENCY_SEED = {
-    "lockdown": False, "reason": None, "triggered_by": None, "triggered_at": None,
-    "auto_lockdown": {"admin_login_burst": True, "sqli_burst": True, "auth_failures": True,
-                      "mass_delete": True, "new_admin_ip": True},
-    "known_admin_ips": [],
-}
 
 
-def _reset_emergency_state() -> dict:
-    snaps: dict[str, str | None] = {}
-    for name in ("emergency.json", "security_events.json"):
-        p = ROOT / "data" / name
-        snaps[name] = p.read_text(encoding="utf-8") if p.exists() else None
-    (ROOT / "data" / "emergency.json").write_text(json.dumps(_EMERGENCY_SEED, indent=2),
-                                                  encoding="utf-8")
-    (ROOT / "data" / "security_events.json").write_text(json.dumps({"events": []}),
-                                                        encoding="utf-8")
-    return snaps
 
 
-def _restore_emergency_state(snaps: dict[str, str | None]) -> None:
-    for name, content in snaps.items():
-        p = ROOT / "data" / name
-        if content is None:
-            try:
-                p.unlink()
-            except FileNotFoundError:
-                pass
-        else:
-            p.write_text(content, encoding="utf-8")
 
 
 def start_server(port: int, redis_url: str) -> subprocess.Popen:
-    env = dict(os.environ, ADMIN_TOKEN="test123", PYTHONUNBUFFERED="1",
+    env = dict(os.environ, ADMIN_TOKEN=ADMIN_TOKEN, PYTHONUNBUFFERED="1",
                REDIS_URL=redis_url,
                SUPABASE_URL="", SUPABASE_ANON_KEY="", SUPABASE_SERVICE_KEY="")
+    env["SHORTSAGE_ADMIN_DATA_DIR"] = ADMIN_TMPDIR
+    env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
     proc = subprocess.Popen(
         [str(ROOT / ".venv" / "bin" / "python"), "-m", "uvicorn", "app.main:app",
          "--port", str(port), "--log-level", "warning"],
@@ -143,7 +156,6 @@ def stop_server(proc: subprocess.Popen) -> None:
 
 
 def main() -> int:
-    emergency_snaps = _reset_emergency_state()
     redis_proc: subprocess.Popen | None = None
     proc: subprocess.Popen | None = None
     fallback_proc: subprocess.Popen | None = None
@@ -178,17 +190,8 @@ def main() -> int:
         print(f"BACKEND UNDER TEST: {'REAL redis' if real_redis else 'fakeredis'} ({redis_url})")
 
         proc = start_server(8160, redis_url)
+        check("admin-login-cookie", admin_login())
 
-        # Guard: release a lockdown left over from a previous run.
-        try:
-            st, _, txt = req(BASE, "GET", "/api/emergency/status", headers=ADMIN)
-            if st == 200 and body_json(txt).get("lockdown"):
-                ust, _, _ = req(BASE, "POST", "/api/admin/emergency/unlock", headers=ADMIN)
-                assert ust == 200, f"emergency unlock failed: {ust}"
-        except AssertionError:
-            raise
-        except Exception:
-            pass
 
         # --- 1. General limit enforced via Redis, with headers ---
         print("1. General limit (Starter 60/min) via Redis backend")
@@ -295,12 +298,6 @@ def main() -> int:
         # --- 6. Fallback: dead REDIS_URL -> in-memory, still limited ---
         print("6. Fallback to in-memory when Redis is unreachable")
         fallback_proc = start_server(8161, "redis://127.0.0.1:6399/0")
-        try:
-            st, _, txt = req(FALLBACK_BASE, "GET", "/api/emergency/status", headers=ADMIN)
-            if st == 200 and body_json(txt).get("lockdown"):
-                req(FALLBACK_BASE, "POST", "/api/admin/emergency/unlock", headers=ADMIN)
-        except Exception:
-            pass
         admin_reset(FALLBACK_BASE)
         ip = "203.0.113.45"
         statuses = [req(FALLBACK_BASE, "GET", "/api/plans",
@@ -347,7 +344,6 @@ def main() -> int:
                 redis_proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 redis_proc.kill()
-        _restore_emergency_state(emergency_snaps)
 
 
 if __name__ == "__main__":

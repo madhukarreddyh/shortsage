@@ -3,7 +3,7 @@ import AdminShell from '@/components/AdminShell';
 import { useEffect, useState } from 'react';
 import {
   adminListBetaFeatures, adminCreateBetaFeature, adminUpdateBetaFeature,
-  adminDeleteBetaFeature, adminReleaseBetaFeature, getAdminSession, type BetaFeature,
+  adminDeleteBetaFeature, adminReleaseBetaFeature, type BetaFeature,
 } from '@/lib/api';
 
 /** Admin — beta features (early access, percentage rollout). Each
@@ -34,15 +34,9 @@ export default function AdminBetaFeaturesPage() {
   const [confirmRelease, setConfirmRelease] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
 
-  function token(): string {
-    const session = getAdminSession();
-    if (!session) throw new Error('Sign in as admin first — go to /handrika/login.');
-    return session.token;
-  }
-
   async function load() {
     try {
-      setFeatures(await adminListBetaFeatures(token()));
+      setFeatures(await adminListBetaFeatures());
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not load beta features.');
     }
@@ -75,7 +69,7 @@ export default function AdminBetaFeaturesPage() {
     }
     setBusy(true);
     try {
-      await adminCreateBetaFeature(token(), {
+      await adminCreateBetaFeature({
         name: name.trim(), description: description.trim(),
         enabled, free_rollout_percent: freePct, paid_rollout_percent: paidPct,
       });
@@ -92,7 +86,7 @@ export default function AdminBetaFeaturesPage() {
   async function handleSavePercents(feature: BetaFeature) {
     setError(''); setMessage('');
     try {
-      await adminUpdateBetaFeature(token(), feature.id, {
+      await adminUpdateBetaFeature(feature.id, {
         free_rollout_percent: pctValue(feature, 'free'),
         paid_rollout_percent: pctValue(feature, 'paid'),
       });
@@ -106,7 +100,7 @@ export default function AdminBetaFeaturesPage() {
   async function handleToggle(feature: BetaFeature) {
     setError(''); setMessage('');
     try {
-      await adminUpdateBetaFeature(token(), feature.id, { enabled: !feature.enabled });
+      await adminUpdateBetaFeature(feature.id, { enabled: !feature.enabled });
       setMessage(feature.enabled ? `“${feature.name}” disabled.` : `“${feature.name}” enabled — users who get it were notified.`);
       await load();
     } catch (e) {
@@ -122,7 +116,7 @@ export default function AdminBetaFeaturesPage() {
     setConfirmRelease(null);
     setError(''); setMessage('');
     try {
-      await adminReleaseBetaFeature(token(), feature.id);
+      await adminReleaseBetaFeature(feature.id);
       setMessage(`“${feature.name}” released to all users — the Beta badge is off and every user was notified.`);
       await load();
     } catch (e) {
@@ -138,7 +132,7 @@ export default function AdminBetaFeaturesPage() {
     setConfirmDelete(null);
     setError(''); setMessage('');
     try {
-      await adminDeleteBetaFeature(token(), feature.id);
+      await adminDeleteBetaFeature(feature.id);
       setMessage(`“${feature.name}” deleted.`);
       await load();
     } catch (e) {
@@ -152,8 +146,8 @@ export default function AdminBetaFeaturesPage() {
       {message && <p className="mb-4 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 text-sm text-emerald-300">{message}</p>}
 
       <section className="card">
-        <h2 className="text-lg font-semibold text-[#F8FAFC]">Add a beta feature</h2>
-        <p className="mt-1 text-sm text-[#94A3B8]">
+        <h2 className="section-title text-[var(--ss-text)]">Add a beta feature</h2>
+        <p className="mt-1 text-sm text-[var(--ss-muted)]">
           Free rollout defaults to 0% (never all free users); paid rollout defaults to 100% (all paid users).
           Assignment is deterministic — the same user always gets the same answer. Users who don’t get a feature simply don’t see it.
         </p>
@@ -175,7 +169,7 @@ export default function AdminBetaFeaturesPage() {
             <input id="beta-paid" type="number" min={0} max={100} value={paidPct} onChange={(e) => setPaidPct(Math.max(0, Math.min(100, Number(e.target.value) || 0)))} className="input" />
           </div>
         </div>
-        <label className="mt-4 flex items-center gap-2 text-sm text-[#E3E1E9]">
+        <label className="mt-4 flex items-center gap-2 text-sm text-[var(--ss-text)]">
           <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
           Enabled now (users who get it are notified when it is created enabled)
         </label>
@@ -186,10 +180,10 @@ export default function AdminBetaFeaturesPage() {
 
       <section className="mt-6">
         {features === null ? (
-          <p className="text-sm text-[#94A3B8]">Loading…</p>
+          <p className="text-sm text-[var(--ss-muted)]">Loading…</p>
         ) : features.length === 0 ? (
           <div className="card">
-            <p className="text-sm text-[#94A3B8]">No beta features yet. The registry starts empty — add the first feature above when one ships.</p>
+            <p className="text-sm text-[var(--ss-muted)]">No beta features yet. The registry starts empty — add the first feature above when one ships.</p>
           </div>
         ) : (
           <ul className="space-y-4">
@@ -198,19 +192,19 @@ export default function AdminBetaFeaturesPage() {
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="text-base font-semibold text-[#F8FAFC]">{feature.name}</h3>
+                      <h3 className="text-base font-semibold text-[var(--ss-text)]">{feature.name}</h3>
                       {feature.status === 'released' ? (
                         <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">Released to all</span>
                       ) : (
-                        <span className="rounded-full bg-violet-500/20 px-2 py-0.5 text-[11px] font-semibold text-violet-300">Beta</span>
+                        <span className="rounded-full bg-[var(--ss-ember-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--ss-ember)]">Beta</span>
                       )}
-                      <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${feature.enabled ? 'bg-emerald-500/20 text-emerald-300' : 'bg-white/10 text-[#94A3B8]'}`}>
+                      <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${feature.enabled ? 'bg-emerald-500/20 text-emerald-300' : 'bg-white/10 text-[var(--ss-muted)]'}`}>
                         {feature.enabled ? 'Enabled' : 'Disabled'}
                       </span>
                     </div>
-                    {feature.description && <p className="mt-1 text-sm text-[#94A3B8]">{feature.description}</p>}
+                    {feature.description && <p className="mt-1 text-sm text-[var(--ss-muted)]">{feature.description}</p>}
                     {feature.recipients && (
-                      <p className="mt-1 text-xs text-[#64748B]">
+                      <p className="mt-1 text-xs text-[var(--ss-faint)]">
                         Reaches about {feature.recipients.recipients} of {feature.recipients.known_users} known users
                         {' '}({feature.recipients.paid_recipients} paid, {feature.recipients.free_recipients} free)
                       </p>

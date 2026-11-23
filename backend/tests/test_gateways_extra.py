@@ -41,7 +41,40 @@ FAKE_GW_PORT = 8154
 BASE = f"http://127.0.0.1:{PORT}"
 BASE2 = f"http://127.0.0.1:{PORT2}"
 FAKE_GW = f"http://127.0.0.1:{FAKE_GW_PORT}"
-ADMIN = {"X-Admin-Token": "test123"}
+ADMIN_TOKEN = "test123"
+# Admin auth is cookie-only (D1): ADMIN gains the session cookie
+# from admin_login() once the server is up — never an X-Admin-Token
+# header (that path is gone).
+ADMIN = {}
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password. The server
+    writes it to SHORTSAGE_ADMIN_DATA_DIR on first start."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
 
 # Test secrets (fake only — never real keys).
 EB_KEY, EB_SALT = "eb_test_key", "eb_test_salt"
@@ -199,7 +232,7 @@ class FakeGateway(BaseHTTPRequestHandler):
             return self._json(201, {"status": "COMPLETED",
                                     "purchase_units": [{"payments": {"captures": [
                                         {"id": f"PP-CAP-{oid}", "status": "COMPLETED",
-                                         "amount": {"currency_code": "INR", "value": "299.00"}}]}}]})
+                                         "amount": {"currency_code": "INR", "value": "799.00"}}]}}]})
         if self.path.rstrip("/") == "/v1/notifications/verify-webhook-signature":
             # PayPal webhook verification. A bad transmission signature
             # fails, exactly like the real API would.
@@ -244,7 +277,7 @@ class FakeGateway(BaseHTTPRequestHandler):
                 return self._json(500, {"success": False, "code": "INTERNAL_ERROR"})
             return self._json(200, {"success": True, "code": "PAYMENT_SUCCESS",
                                     "data": {"merchantId": PE_MID, "transactionId": "PPE-RF-123",
-                                             "amount": 29900, "paymentState": "COMPLETED",
+                                             "amount": 79900, "paymentState": "COMPLETED",
                                              "responseCode": "SUCCESS"}})
         if self.path.rstrip("/") == "/orders":
             # Razorpay order (Basic auth). Unique per receipt.
@@ -255,7 +288,7 @@ class FakeGateway(BaseHTTPRequestHandler):
             except Exception:
                 body = {}
             receipt = str(body.get("receipt") or "x")
-            return self._json(200, {"id": f"rzp_{receipt}", "amount": body.get("amount", 29900),
+            return self._json(200, {"id": f"rzp_{receipt}", "amount": body.get("amount", 79900),
                                     "currency": body.get("currency", "INR"), "status": "created"})
         return self._json(404, {"error": "unknown fake endpoint"})
 
@@ -271,11 +304,11 @@ class FakeGateway(BaseHTTPRequestHandler):
             if CONTROL["fail_phonepe_status"] or txn not in PE_CREATED:
                 return self._json(200, {"success": True, "code": "PAYMENT_ERROR",
                                         "data": {"merchantId": PE_MID, "merchantTransactionId": txn,
-                                                 "transactionId": "", "amount": 29900,
+                                                 "transactionId": "", "amount": 79900,
                                                  "state": "FAILED", "responseCode": "PAYMENT_ERROR"}})
             return self._json(200, {"success": True, "code": "PAYMENT_SUCCESS",
                                     "data": {"merchantId": PE_MID, "merchantTransactionId": txn,
-                                             "transactionId": f"PPE-TXN-{txn[-8:]}", "amount": 29900,
+                                             "transactionId": f"PPE-TXN-{txn[-8:]}", "amount": 79900,
                                              "state": "COMPLETED", "responseCode": "SUCCESS"}})
         return self._json(404, {"error": "unknown fake endpoint"})
 
@@ -288,7 +321,9 @@ def set_control(**flags):
 def start_server(port, tmp):
     kill_stale_server(port)
     env = dict(os.environ)
-    env["ADMIN_TOKEN"] = "test123"
+    env["ADMIN_TOKEN"] = ADMIN_TOKEN
+    env["SHORTSAGE_ADMIN_DATA_DIR"] = str(tmp)
+    env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
     env["SUPABASE_URL"] = ""
     env["SUPABASE_ANON_KEY"] = ""
     env["SUPABASE_SERVICE_KEY"] = ""
@@ -370,6 +405,7 @@ def main():
         from app import payments as pay_mod
         pay_mod.DATA_DIR = tmp  # in-process signing helpers use the same dir
         shutil.copy(BACKEND / "data" / "plans.json", tmp / "plans.json")
+        check("admin-login-cookie", admin_login())
 
         # ---- phase A: nothing configured -> honest 501 ------------------
         print("== phase A: no keys ==")
@@ -406,7 +442,7 @@ def main():
         u_eb = "gx-eb@shortsage.test"
         code, body = make_order("easybuzz", u_eb, phone="9876543210")
         check("gx-order-easybuzz-201",
-              code == 201 and body.get("order", {}).get("amount_minor") == 29900
+              code == 201 and body.get("order", {}).get("amount_minor") == 79900
               and body.get("order", {}).get("gateway_order_id") == body["order"]["order_id"]
               and body.get("checkout", {}).get("pay_url", "").endswith("/pay/eb_access_123")
               and body.get("gateway_used") == "easybuzz" and body.get("fallback_used") is False,
@@ -416,7 +452,7 @@ def main():
         u_pp = "gx-pp@shortsage.test"
         code, body = make_order("paypal", u_pp)
         check("gx-order-paypal-201",
-              code == 201 and body.get("order", {}).get("amount_minor") == 29900
+              code == 201 and body.get("order", {}).get("amount_minor") == 79900
               and str(body.get("order", {}).get("gateway_order_id", "")).startswith("PP-ORDER-")
               and body.get("checkout", {}).get("approve_url", "").startswith("https://www.sandbox.paypal.com/")
               and body.get("gateway_used") == "paypal", f"{code} {body}")
@@ -425,7 +461,7 @@ def main():
         u_pe = "gx-pe@shortsage.test"
         code, body = make_order("phonepe", u_pe)
         check("gx-order-phonepe-201",
-              code == 201 and body.get("order", {}).get("amount_minor") == 29900
+              code == 201 and body.get("order", {}).get("amount_minor") == 79900
               and body.get("order", {}).get("gateway_order_id") == body["order"]["order_id"]
               and body.get("checkout", {}).get("redirect_url") == "https://fake.phonepe/pay/abc"
               and body.get("gateway_used") == "phonepe", f"{code} {body}")
@@ -436,13 +472,13 @@ def main():
         check("gx-reset-limits-c", reset_limits())
         # Easybuzz success post-back (reverse SHA512, PayU format).
         eb_form = {
-            "status": "success", "txnid": eb_order["order_id"], "amount": "299.00",
+            "status": "success", "txnid": eb_order["order_id"], "amount": "799.00",
             "email": u_eb, "firstname": "gx-eb", "productinfo": "ShortSage Creator plan",
             "key": EB_KEY, "easepayid": "EB-PAY-123",
         }
         eb_form["hash"] = pay_mod._payu_response_hash(
             EB_SALT, "success", u_eb, "gx-eb", "ShortSage Creator plan",
-            "299.00", eb_order["order_id"], EB_KEY)
+            "799.00", eb_order["order_id"], EB_KEY)
         raw = urllib.parse.urlencode(eb_form)
         code, body = req("POST", "/api/payments/webhook/easybuzz", raw_body=raw,
                          ctype="application/x-www-form-urlencoded")
@@ -458,7 +494,7 @@ def main():
 
         # PhonePe callback (base64 + X-VERIFY).
         pe_data = {"merchantId": PE_MID, "merchantTransactionId": pe_order["order_id"],
-                   "transactionId": "PPE-TXN-456", "amount": 29900,
+                   "transactionId": "PPE-TXN-456", "amount": 79900,
                    "state": "COMPLETED", "responseCode": "SUCCESS"}
         pe_b64 = base64.b64encode(json.dumps(pe_data).encode()).decode()
         pe_sig = hashlib.sha256(f"{pe_b64}{PE_SALT_KEY}".encode()).hexdigest() + "###" + PE_SALT_INDEX
@@ -476,7 +512,7 @@ def main():
         # then with it saved (verified + activated).
         pp_event = {"id": "WH-EVENT-1", "event_type": "PAYMENT.CAPTURE.COMPLETED",
                     "resource": {"id": "PP-CAP-999", "custom_id": pp_order["order_id"],
-                                 "amount": {"currency_code": "INR", "value": "299.00"},
+                                 "amount": {"currency_code": "INR", "value": "799.00"},
                                  "supplementary_data": {"related_ids": {"order_id": "PP-ORDER-123"}}}}
         pp_headers = {"paypal-auth-algo": "SHA256withRSA",
                       "paypal-cert-url": "https://api.sandbox.paypal.com/v1/notifications/certs/CERT-1",
@@ -730,7 +766,7 @@ def main():
     os.chmod(sec_path, 0o600)
     event = {"event_type": "PAYMENT.CAPTURE.COMPLETED",
              "resource": {"id": "PP-CAP-X", "custom_id": "ord_x",
-                          "amount": {"currency_code": "INR", "value": "299.00"}}}
+                          "amount": {"currency_code": "INR", "value": "799.00"}}}
     try:
         pay_unit.verify_webhook("paypal", _json.dumps(event).encode(), {})
         check("gx-unit-paypal-no-webhook-id-401", False, "should have raised")

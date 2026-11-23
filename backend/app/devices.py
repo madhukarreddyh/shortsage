@@ -34,7 +34,11 @@ import os
 import time
 from pathlib import Path
 
-DATA_DIR = Path(os.environ.get("SHORTSAGE_DEVICES_DATA_DIR", "")) or Path(__file__).resolve().parent.parent / "data"
+# None-aware env form (never `Path(os.environ.get("X", "")) or fallback`
+# — Path("") is truthy, so that form silently resolves DATA_DIR to CWD
+# and the server reads/writes ./devices.json instead of data/).
+_DATA_DIR_ENV = os.environ.get("SHORTSAGE_DEVICES_DATA_DIR")
+DATA_DIR = Path(_DATA_DIR_ENV) if _DATA_DIR_ENV else Path(__file__).resolve().parent.parent / "data"
 DEVICES_PATH = DATA_DIR / "devices.json"
 AUDIT_PATH = DATA_DIR / "device_audit.log"
 

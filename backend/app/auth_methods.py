@@ -26,7 +26,11 @@ import json
 import os
 from pathlib import Path
 
-DATA_DIR = Path(os.environ.get("SHORTSAGE_AUTH_METHODS_DATA_DIR", "")) or Path(__file__).resolve().parent.parent / "data"
+# None-aware env form (never `Path(os.environ.get("X", "")) or fallback`
+# — Path("") is truthy, so that form silently resolves DATA_DIR to CWD
+# and the server reads/writes ./admin_settings.json instead of data/).
+_DATA_DIR_ENV = os.environ.get("SHORTSAGE_AUTH_METHODS_DATA_DIR")
+DATA_DIR = Path(_DATA_DIR_ENV) if _DATA_DIR_ENV else Path(__file__).resolve().parent.parent / "data"
 SETTINGS_PATH = DATA_DIR / "admin_settings.json"
 
 DEFAULTS = {"email_verification_enabled": True, "pin_enabled": True, "google_login_enabled": True}

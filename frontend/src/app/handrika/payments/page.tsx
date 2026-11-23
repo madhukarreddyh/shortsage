@@ -4,7 +4,7 @@ import AdminShell from '@/components/AdminShell';
 import {
   adminListGateways, adminSetGatewayKeys, adminListOrders, adminRefundOrder, adminListAudit,
   adminGetGatewayPriority, adminSetGatewayPriority, adminFetchGatewayBalances,
-  getAdminSession, type PaymentGatewayInfo, type PaymentOrderResult, type PaymentAuditEvent,
+  type PaymentGatewayInfo, type PaymentOrderResult, type PaymentAuditEvent,
   type GatewayBalance,
 } from '@/lib/api';
 
@@ -74,14 +74,12 @@ export default function AdminPayments() {
 
   async function load() {
     try {
-      const session = getAdminSession();
-      if (!session) throw new Error('Sign in as admin first — go to /handrika/login.');
       const [g, o, a, p, b] = await Promise.all([
-        adminListGateways(session.token),
-        adminListOrders(session.token),
-        adminListAudit(session.token, 100),
-        adminGetGatewayPriority(session.token),
-        adminFetchGatewayBalances(session.token),
+        adminListGateways(),
+        adminListOrders(),
+        adminListAudit(100),
+        adminGetGatewayPriority(),
+        adminFetchGatewayBalances(),
       ]);
       setGateways(g);
       setOrders(o as OrderRow[]);
@@ -104,16 +102,29 @@ export default function AdminPayments() {
   async function saveKeys(gateway: string) {
     setBusy(true); setError(''); setMessage('');
     try {
-      const session = getAdminSession();
-      if (!session) throw new Error('Sign in as admin first — go to /handrika/login.');
       const body: Record<string, string> = {};
       for (const [field, value] of Object.entries(values[gateway] ?? {})) {
         if (value.trim()) body[field] = value.trim();
       }
       if (Object.keys(body).length === 0) throw new Error('Paste at least one key field first.');
-      const res = await adminSetGatewayKeys(session.token, gateway, body);
+      const res = await adminSetGatewayKeys(gateway, body);
       setMessage(`${gateway} keys saved — ${res.configured ? 'gateway configured.' : 'still missing required fields.'}`);
       setValues((v) => ({ ...v, [gateway]: {} }));
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Save failed.');
+    }
+    setBusy(false);
+  }
+
+  /** Enable / disable a gateway without touching its keys.
+   *  The server stores the switch separately (gateway_settings.json)
+   *  and the checkout skips disabled gateways. */
+  async function toggleGateway(gateway: string, currentlyEnabled: boolean) {
+    setBusy(true); setError(''); setMessage('');
+    try {
+      const res = await adminSetGatewayKeys(gateway, { enabled: !currentlyEnabled });
+      setMessage(`${gateway} ${res.enabled === false ? 'disabled' : 'enabled'}.`);
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Save failed.');
@@ -135,9 +146,7 @@ export default function AdminPayments() {
   async function savePriority() {
     setBusy(true); setError(''); setMessage('');
     try {
-      const session = getAdminSession();
-      if (!session) throw new Error('Sign in as admin first — go to /handrika/login.');
-      const res = await adminSetGatewayPriority(session.token, priority);
+      const res = await adminSetGatewayPriority(priority);
       setPriority(res.order);
       setMessage('Gateway fallback order saved.');
     } catch (e) {
@@ -149,9 +158,7 @@ export default function AdminPayments() {
   async function resetPriority() {
     setBusy(true); setError(''); setMessage('');
     try {
-      const session = getAdminSession();
-      if (!session) throw new Error('Sign in as admin first — go to /handrika/login.');
-      const res = await adminSetGatewayPriority(session.token, defaultPriority);
+      const res = await adminSetGatewayPriority(defaultPriority);
       setPriority(res.order);
       setMessage('Gateway fallback order reset to the default.');
     } catch (e) {
@@ -163,9 +170,7 @@ export default function AdminPayments() {
   async function refund(orderId: string) {
     setBusy(true); setError(''); setMessage('');
     try {
-      const session = getAdminSession();
-      if (!session) throw new Error('Sign in as admin first — go to /handrika/login.');
-      const res = await adminRefundOrder(session.token, orderId, refundReason.trim() || undefined);
+      const res = await adminRefundOrder(orderId, refundReason.trim() || undefined);
       setMessage(res.refunded
         ? `Order ${orderId} refunded through the gateway; the buyer's plan was reversed.`
         : `Order ${orderId} was already refunded.`);
@@ -180,7 +185,7 @@ export default function AdminPayments() {
 
   return (
     <AdminShell active="payments" title="Payments" description="Gateway keys, orders, refunds and the payment audit log.">
-      <p className="mt-2 text-gray-400">
+      <p className="mt-2 text-[var(--ss-muted)]">
         Test / sandbox mode only — no real payment is taken until real gateway keys are saved here. Keys are stored 0600 on the server and never shown back: these fields always start empty, and saving a field replaces it. Every payment event is written to the audit log below.
       </p>
 
@@ -188,18 +193,32 @@ export default function AdminPayments() {
       {message && <p role="status" className="mt-6 rounded-lg border border-green-500/40 bg-green-500/10 p-3 text-sm text-green-300">{message}</p>}
 
       <section className="card mt-6 p-5">
-        <h2 className="text-xl font-bold">Gateway keys</h2>
-        <p className="mt-2 text-sm text-gray-400">One form per gateway. Only the fields for that gateway are accepted. Refunds use these same keys — no separate refund key is needed for any gateway. The Refund button appears on each paid order below. If the gateway a user picks fails at checkout, the server automatically tries the next configured gateway in the fallback order below — and tells the user which gateway actually took the payment. Refunds never fall back: a refund always goes through the gateway that took the payment.</p>
+        <h2 className="section-title">Gateway keys</h2>
+        <p className="mt-2 text-sm text-[var(--ss-muted)]">One form per gateway. Only the fields for that gateway are accepted. Refunds use these same keys — no separate refund key is needed for any gateway. The Refund button appears on each paid order below. If the gateway a user picks fails at checkout, the server automatically tries the next configured gateway in the fallback order below — and tells the user which gateway actually took the payment. Refunds never fall back: a refund always goes through the gateway that took the payment.</p>
         <div className="mt-4 grid gap-4 lg:grid-cols-2">
           {GATEWAY_FIELDS.map((gw) => {
             const info = gateways.find((g) => g.gateway === gw.gateway);
             return (
-              <div key={gw.gateway} className="rounded-lg border border-[#262B3D] p-4">
+              <div key={gw.gateway} className={`rounded-lg border border-[var(--ss-line)] p-4 ${info?.enabled === false ? 'opacity-60' : ''}`}>
                 <div className="flex flex-wrap items-center gap-2">
                   <h3 className="font-semibold capitalize">{gw.gateway}</h3>
                   <span aria-hidden="true" className={`h-2.5 w-2.5 rounded-full ${info?.configured ? 'bg-green-400' : 'bg-amber-400'}`} />
-                  <span className="text-sm text-gray-400">{info?.configured ? 'Configured' : 'Not configured'}</span>
-                  <span className="text-xs text-gray-500">{info?.currencies.join(', ')}</span>
+                  <span className="text-sm text-[var(--ss-muted)]">{info?.configured ? 'Configured' : 'Not configured'}</span>
+                  {info?.enabled === false && (
+                    <span className="chip">Disabled</span>
+                  )}
+                  <span className="text-xs text-[var(--ss-faint)]">{info?.currencies.join(', ')}</span>
+                  {info && (
+                    <button
+                      id={`gateway-${gw.gateway}-toggle`}
+                      type="button"
+                      className="btn-ghost ml-auto px-3 py-1 text-xs"
+                      onClick={() => toggleGateway(gw.gateway, info.enabled !== false)}
+                      disabled={busy}
+                    >
+                      {info.enabled === false ? 'Enable' : 'Disable'}
+                    </button>
+                  )}
                 </div>
                 {gw.fields.map((f) => (
                   <div key={f.name}>
@@ -224,26 +243,26 @@ export default function AdminPayments() {
 
       <section className="card mt-6 p-5">
         <div className="flex flex-wrap items-center gap-2">
-          <h2 className="text-xl font-bold">Gateway balances</h2>
+          <h2 className="section-title">Gateway balances</h2>
           <button id="balances-refresh" type="button" className="btn-ghost ml-auto px-3 py-1 text-xs" onClick={() => load()} disabled={busy}>Refresh balances</button>
         </div>
-        <p className="mt-2 text-sm text-gray-400">Real balances fetched server-side from each gateway with the keys saved above — the browser never sees a key. Only Stripe and PayPal expose a balance API; the other gateways have none, so they show that honestly instead of a number. A failed call shows the gateway&apos;s own error, never a made-up balance.</p>
-        {balancesLoaded && balances.length === 0 && <p className="mt-4 text-sm text-gray-400">No balance data yet.</p>}
+        <p className="mt-2 text-sm text-[var(--ss-muted)]">Real balances fetched server-side from each gateway with the keys saved above — the browser never sees a key. Only Stripe and PayPal expose a balance API; the other gateways have none, so they show that honestly instead of a number. A failed call shows the gateway&apos;s own error, never a made-up balance.</p>
+        {balancesLoaded && balances.length === 0 && <p className="mt-4 text-sm text-[var(--ss-muted)]">No balance data yet.</p>}
         {balances.length > 0 && (
           <div className="mt-4 grid gap-4 lg:grid-cols-2">
             {balances.map((b) => (
-              <div key={b.gateway} className="rounded-lg border border-[#262B3D] p-4">
+              <div key={b.gateway} className="rounded-lg border border-[var(--ss-line)] p-4">
                 <div className="flex flex-wrap items-center gap-2">
                   <h3 className="font-semibold capitalize">{b.name}</h3>
                   <span aria-hidden="true" className={`h-2.5 w-2.5 rounded-full ${b.status === 'ok' ? 'bg-green-400' : b.status === 'error' ? 'bg-red-400' : 'bg-amber-400'}`} />
-                  <span className="text-sm text-gray-400">
+                  <span className="text-sm text-[var(--ss-muted)]">
                     {b.status === 'ok' ? 'Balance available' : b.status === 'not_supported' ? 'No balance API' : b.status === 'not_configured' ? 'Not configured' : 'Error'}
                   </span>
                 </div>
                 {b.status === 'ok' && b.balance !== null && b.currency && (
-                  <p className="mt-3 text-2xl font-bold tabular-nums">{b.balance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} {b.currency}</p>
+                  <p className="mt-3 stat-num tabular-nums">{b.balance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} {b.currency}</p>
                 )}
-                {b.note && <p className="mt-3 text-sm text-gray-400">{b.note}</p>}
+                {b.note && <p className="mt-3 text-sm text-[var(--ss-muted)]">{b.note}</p>}
               </div>
             ))}
           </div>
@@ -251,18 +270,18 @@ export default function AdminPayments() {
       </section>
 
       <section className="card mt-6 p-5">
-        <h2 className="text-xl font-bold">Gateway fallback order</h2>
-        <p className="mt-2 text-sm text-gray-400">When the gateway a user picks fails (not configured, network error, gateway rejects the order), the server tries the next configured gateway in this order. Unconfigured gateways are skipped. The user is always told which gateway actually took the payment — never silently switched.</p>
+        <h2 className="section-title">Gateway fallback order</h2>
+        <p className="mt-2 text-sm text-[var(--ss-muted)]">When the gateway a user picks fails (not configured, network error, gateway rejects the order), the server tries the next configured gateway in this order. Unconfigured gateways are skipped. The user is always told which gateway actually took the payment — never silently switched.</p>
         {priority.length > 0 && (
           <ol className="mt-4 space-y-2">
             {priority.map((gw, i) => {
               const info = gateways.find((g) => g.gateway === gw);
               return (
-                <li key={gw} className="flex flex-wrap items-center gap-2 rounded-lg border border-[#262B3D] px-3 py-2">
-                  <span className="w-6 text-sm text-gray-500">{i + 1}.</span>
+                <li key={gw} className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--ss-line)] px-3 py-2">
+                  <span className="w-6 text-sm text-[var(--ss-faint)]">{i + 1}.</span>
                   <span className="font-semibold capitalize">{gw}</span>
                   <span aria-hidden="true" className={`h-2.5 w-2.5 rounded-full ${info?.configured ? 'bg-green-400' : 'bg-amber-400'}`} />
-                  <span className="text-sm text-gray-400">{info?.configured ? 'Configured' : 'Not configured'}</span>
+                  <span className="text-sm text-[var(--ss-muted)]">{info?.configured ? 'Configured' : 'Not configured'}</span>
                   <span className="ml-auto flex gap-2">
                     <button id={`priority-${gw}-up`} type="button" className="btn-ghost px-3 py-1 text-xs" onClick={() => movePriority(gw, -1)} disabled={busy || i === 0}>↑ Move up</button>
                     <button id={`priority-${gw}-down`} type="button" className="btn-ghost px-3 py-1 text-xs" onClick={() => movePriority(gw, 1)} disabled={busy || i === priority.length - 1}>↓ Move down</button>
@@ -279,13 +298,13 @@ export default function AdminPayments() {
       </section>
 
       <section className="card mt-6 p-5">
-        <h2 className="text-xl font-bold">Orders ({orders.length})</h2>
-        {orders.length === 0 && <p className="mt-4 text-sm text-gray-400">No orders yet. When a user pays, the order appears here with a Refund button — the refund goes through the same gateway with the same keys, for the full stored amount.</p>}
+        <h2 className="section-title">Orders ({orders.length})</h2>
+        {orders.length === 0 && <p className="mt-4 text-sm text-[var(--ss-muted)]">No orders yet. When a user pays, the order appears here with a Refund button — the refund goes through the same gateway with the same keys, for the full stored amount.</p>}
         {orders.length > 0 && (
           <div className="mt-4 overflow-x-auto">
             <table className="w-full min-w-[640px] text-sm">
               <thead>
-                <tr className="text-left text-xs uppercase tracking-wide text-gray-500">
+                <tr className="text-left text-xs uppercase tracking-wide text-[var(--ss-faint)]">
                   <th className="py-2 pr-3">Order</th>
                   <th className="py-2 pr-3">User</th>
                   <th className="py-2 pr-3">Plan</th>
@@ -296,10 +315,10 @@ export default function AdminPayments() {
               </thead>
               <tbody>
                 {orders.map((o) => (
-                  <tr key={o.order_id} className="border-t border-[#262B3D] align-top">
+                  <tr key={o.order_id} className="border-t border-[var(--ss-line)] align-top">
                     <td className="py-2 pr-3">
                       <span className="font-mono text-xs">{o.order_id}</span>
-                      <span className="block text-xs text-gray-500">{o.gateway} · {new Date(o.created_at).toLocaleString()}</span>
+                      <span className="block text-xs text-[var(--ss-faint)]">{o.gateway} · {new Date(o.created_at).toLocaleString()}</span>
                     </td>
                     <td className="py-2 pr-3">{o.email ?? '—'}</td>
                     <td className="py-2 pr-3">{o.plan_slug} ({o.billing})</td>
@@ -323,10 +342,10 @@ export default function AdminPayments() {
                             <button type="button" className="btn-primary px-3 py-1.5 text-xs" onClick={() => refund(o.order_id)} disabled={busy}>Confirm refund</button>
                             <button type="button" className="btn-ghost px-3 py-1.5 text-xs" onClick={() => { setRefundFor(''); setRefundReason(''); }}>Cancel</button>
                           </span>
-                          <span className="mt-1 block text-xs text-gray-500">Refunds the stored amount through the gateway and reverses the plan.</span>
+                          <span className="mt-1 block text-xs text-[var(--ss-faint)]">Refunds the stored amount through the gateway and reverses the plan.</span>
                         </span>
                       )}
-                      {o.status !== 'paid' && <span className="text-xs text-gray-500">—</span>}
+                      {o.status !== 'paid' && <span className="text-xs text-[var(--ss-faint)]">—</span>}
                     </td>
                   </tr>
                 ))}
@@ -337,14 +356,14 @@ export default function AdminPayments() {
       </section>
 
       <section className="card mt-6 p-5">
-        <h2 className="text-xl font-bold">Audit log ({audit.length})</h2>
-        <p className="mt-2 text-sm text-gray-400">Every payment event, newest first: order created, webhook received / verified / rejected, signature results, amount checks, activations, duplicates, expiry refusals, refunds.</p>
-        {audit.length === 0 && <p className="mt-4 text-sm text-gray-400">No payment events yet.</p>}
+        <h2 className="section-title">Audit log ({audit.length})</h2>
+        <p className="mt-2 text-sm text-[var(--ss-muted)]">Every payment event, newest first: order created, webhook received / verified / rejected, signature results, amount checks, activations, duplicates, expiry refusals, refunds.</p>
+        {audit.length === 0 && <p className="mt-4 text-sm text-[var(--ss-muted)]">No payment events yet.</p>}
         {audit.length > 0 && (
           <div className="mt-4 overflow-x-auto">
             <table className="w-full min-w-[640px] text-sm">
               <thead>
-                <tr className="text-left text-xs uppercase tracking-wide text-gray-500">
+                <tr className="text-left text-xs uppercase tracking-wide text-[var(--ss-faint)]">
                   <th className="py-2 pr-3">When</th>
                   <th className="py-2 pr-3">Event</th>
                   <th className="py-2 pr-3">Order</th>
@@ -354,7 +373,7 @@ export default function AdminPayments() {
               </thead>
               <tbody>
                 {audit.map((e, i) => (
-                  <tr key={i} className="border-t border-[#262B3D] align-top">
+                  <tr key={i} className="border-t border-[var(--ss-line)] align-top">
                     <td className="py-2 pr-3 whitespace-nowrap">{e.at ? new Date(e.at).toLocaleString() : new Date(e.ts * 1000).toLocaleString()}</td>
                     <td className="py-2 pr-3">{e.event}</td>
                     <td className="py-2 pr-3 font-mono text-xs">{e.order_id ?? '—'}</td>

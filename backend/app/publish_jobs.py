@@ -1,0 +1,910 @@
+"""Publish jobs (Phase 2 YouTube, Phase 3 Instagram / Facebook /
+TikTok) + the post scheduler (Phase 3): background uploads with states.
+
+A user presses Publish on one rendered clip (with the account,
+title, description, hashtags and visibility they chose). That press
+creates a publish job — never an immediate upload:
+
+  queued -> uploading -> processing -> published (with the video link)
+                         -> failed (readable reason + Retry)
+  scheduled -> queued (when its time comes) -> ... (same as above)
+  scheduled/queued -> cancelled (the user cancelled it)
+
+Nothing is ever marked published unless the platform API confirms
+it (a video/media id came back). A failed job can be retried from
+the UI. A job that is still processing on the platform after the
+poll budget is reported as "processing", never as published.
+
+Quota: videos.insert costs 1600 YouTube API units. Usage is tracked
+per day (YouTube quota day = midnight Pacific Time) in
+api_quota_usage.json. When the central daily budget is used up, the
+job stays queued with the reset time ("Will upload after quota
+resets") instead of failing silently. A per-user daily upload cap
+(default 5) is enforced at creation. Instagram/Facebook/TikTok have
+per-platform daily post budgets instead of quota units (Meta's and
+TikTok's published caps: 50 / 30 / 15 posts per day).
+
+Scheduler: a job with scheduled_for runs when its time comes, in
+the timezone the user picked. Every scheduled job carries an
+idempotency key — creating the same key twice returns the first job,
+and a retry never posts twice. A failed attempt retries with
+backoff (max 3 attempts). Tokens are refreshed before a due job
+runs. The retention sweeper never deletes a project with a pending
+scheduled post (see has_pending_jobs_for_project).
+
+The worker is one daemon thread in this process (sequential uploads
+keep quota accounting exact). ``process_one_job`` takes an optional
+uploader so tests can drive the same code path with a stub — the
+production uploader dispatches per platform (YouTube, Instagram
+Graph API, Facebook Reels API, TikTok Content Posting API).
+
+Storage: backend/data/publish_jobs.json + api_quota_usage.json (env
+overrides SHORTSAGE_PUBLISH_JOBS_DATA_DIR / SHORTSAGE_QUOTA_DATA_DIR).
+"""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import threading
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from . import publish_settings as settings_mod
+from . import render as render_mod
+
+_DATA_DIR_ENV = os.environ.get("SHORTSAGE_PUBLISH_JOBS_DATA_DIR")
+DATA_DIR = Path(_DATA_DIR_ENV) if _DATA_DIR_ENV else Path(__file__).resolve().parent.parent / "data"
+JOBS_PATH = DATA_DIR / "publish_jobs.json"
+
+_QUOTA_DIR_ENV = os.environ.get("SHORTSAGE_QUOTA_DATA_DIR")
+QUOTA_DIR = Path(_QUOTA_DIR_ENV) if _QUOTA_DIR_ENV else Path(__file__).resolve().parent.parent / "data"
+QUOTA_PATH = QUOTA_DIR / "api_quota_usage.json"
+
+_LOCK = threading.RLock()
+_PT = ZoneInfo("America/Los_Angeles")
+UPLOAD_COST = settings_mod.YOUTUBE_UPLOAD_QUOTA_COST  # 1600 units
+
+PLATFORMS = ("youtube", "instagram", "facebook", "tiktok")
+# Quota-unit cost per upload attempt (YouTube's real cost; the other
+# platforms are capped by daily post budgets instead, so 1 unit each).
+UPLOAD_COSTS = {"youtube": 1600, "instagram": 1, "facebook": 1, "tiktok": 1}
+# A failed attempt retries with backoff (60s, 240s, 540s) — at most
+# this many attempts in total before the job is marked failed.
+MAX_ATTEMPTS = 3
+RETRY_BACKOFF_BASE_SEC = 60
+
+STATUSES = ("queued", "uploading", "processing", "published", "failed",
+            "scheduled", "cancelled")
+# Terminal states: a job here never runs again (a retry re-queues it).
+TERMINAL_STATUSES = ("published", "failed", "cancelled")
+
+
+def _load_jobs() -> dict:
+    if JOBS_PATH.exists():
+        try:
+            with open(JOBS_PATH, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except (json.JSONDecodeError, OSError):
+            pass
+    return {}
+
+
+def _save_jobs(jobs: dict) -> None:
+    # Unique temp name per write: the publish worker and the API (and
+    # a test calling process_one_job in-process) can save concurrently,
+    # and a fixed "<name>.tmp" lets one writer's os.replace delete the
+    # other's temp file mid-save (FileNotFoundError).
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=JOBS_PATH.stem + ".", suffix=".tmp",
+                               dir=str(DATA_DIR))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(jobs, f, indent=2)
+        os.replace(tmp, JOBS_PATH)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _load_quota() -> dict:
+    if QUOTA_PATH.exists():
+        try:
+            with open(QUOTA_PATH, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except (json.JSONDecodeError, OSError):
+            pass
+    return {}
+
+
+def _save_quota(quota: dict) -> None:
+    # Unique temp name per write (same race as _save_jobs: the worker
+    # records quota on every attempt while the API reads/writes it).
+    QUOTA_DIR.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=QUOTA_PATH.stem + ".", suffix=".tmp",
+                               dir=str(QUOTA_DIR))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(quota, f, indent=2)
+        os.replace(tmp, QUOTA_PATH)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def quota_day() -> str:
+    """Today's YouTube quota day (midnight Pacific Time)."""
+    return datetime.now(_PT).date().isoformat()
+
+
+def next_quota_reset_iso() -> str:
+    """Next YouTube quota reset (midnight Pacific Time) as UTC ISO."""
+    now_pt = datetime.now(_PT)
+    midnight = (now_pt + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return midnight.astimezone(timezone.utc).isoformat()
+
+
+def next_utc_day_reset_iso() -> str:
+    """Next UTC midnight as ISO — the reset time for the per-platform
+    daily post budgets (Instagram / Facebook / TikTok)."""
+    now = datetime.now(timezone.utc)
+    midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return midnight.isoformat()
+
+
+def quota_used_today(platform: str = "youtube") -> int:
+    with _LOCK:
+        return int((_load_quota().get(platform) or {}).get(quota_day()) or 0)
+
+
+def record_quota_use(platform: str, units: int) -> int:
+    """Add units to today's tally. Returns the new total."""
+    with _LOCK:
+        quota = _load_quota()
+        day = quota_day()
+        per_platform = quota.get(platform) or {}
+        per_platform[day] = int(per_platform.get(day) or 0) + int(units)
+        quota[platform] = per_platform
+        _save_quota(quota)
+        return int(per_platform[day])
+
+
+def _parse_when(value: str | None) -> datetime | None:
+    """Parse an ISO timestamp (UTC when naive). None when unparseable."""
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def create_job(user_email: str, project_id: str, clip_id: str, title: str,
+               description: str = "", tags: list | None = None,
+               privacy: str = "private", connection: str = "user",
+               deferred_reason: str | None = None,
+               next_attempt_at: str | None = None,
+               platform: str = "youtube",
+               scheduled_for: str | None = None,
+               timezone_name: str | None = None,
+               idempotency_key: str | None = None,
+               page_id: str | None = None,
+               commercial_content: bool = False,
+               music_consent: bool = True,
+               is_aigc: bool = False) -> dict:
+    """Insert a publish job. The caller has already validated flags,
+    plan, ownership and connection.
+
+    Idempotency: when idempotency_key is given and a job already
+    exists for the same user + clip + platform + key, the existing
+    job is returned instead of creating a duplicate — a double-tap
+    or a retried request can never post twice, even when the first
+    job already published (a replayed request returns the published
+    job, it does not post again). scheduled_for (ISO, UTC) puts the
+    job in "scheduled" until its time comes; without it the job is
+    "queued" straight away."""
+    platform = (platform or "youtube").strip().lower()
+    if platform not in PLATFORMS:
+        raise ValueError(f"Unknown platform: {platform}.")
+    key = (idempotency_key or "").strip() or f"key_{uuid.uuid4().hex}"
+    with _LOCK:
+        jobs = _load_jobs()
+        for existing in jobs.values():
+            if (existing.get("user_id") == (user_email or "").strip().lower()
+                    and existing.get("clip_id") == clip_id
+                    and existing.get("platform") == platform
+                    and existing.get("idempotency_key") == key):
+                return dict(existing)
+        scheduled_dt = _parse_when(scheduled_for)
+        status = "scheduled" if scheduled_dt else "queued"
+        job = {
+            "id": f"pub_{uuid.uuid4().hex[:12]}",
+            "user_id": (user_email or "").strip().lower(),
+            "project_id": project_id,
+            "clip_id": clip_id,
+            "connection_id": connection,
+            "platform": platform,
+            "title": (title or "ShortSage clip").strip()[:100] or "ShortSage clip",
+            "description": (description or "").strip()[:5000],
+            "tags": list(tags or [])[:30],
+            # TikTok stores its own privacy levels (SELF_ONLY /
+            # MUTUAL_FOLLOW_FRIENDS / FOLLOWER_OF_CREATOR /
+            # PUBLIC_TO_EVERYONE) verbatim — coercing them to "private"
+            # would silently force every TikTok "Everyone" post private.
+            "privacy": privacy if privacy in (
+                "private", "unlisted", "public", "SELF_ONLY",
+                "MUTUAL_FOLLOW_FRIENDS", "FOLLOWER_OF_CREATOR",
+                "PUBLIC_TO_EVERYONE") else "private",
+            "status": status,
+            "platform_video_id": None,
+            "platform_url": None,
+            "actual_privacy": None,
+            "forced_private": False,
+            "error_code": None,
+            "error_message": None,
+            "deferred_reason": deferred_reason,
+            "next_attempt_at": next_attempt_at,
+            "attempts": 0,
+            "last_error": None,
+            "scheduled_for": scheduled_dt.isoformat() if scheduled_dt else None,
+            "timezone": (timezone_name or "UTC").strip() or "UTC",
+            "idempotency_key": key,
+            "page_id": (page_id or "").strip() or None,
+            "commercial_content": bool(commercial_content),
+            "music_consent": bool(music_consent),
+            "is_aigc": bool(is_aigc),
+            "created_at": _now_iso(),
+            "updated_at": _now_iso(),
+        }
+        jobs[job["id"]] = job
+        _save_jobs(jobs)
+    _ensure_worker()
+    return dict(job)
+
+
+def get_job(job_id: str) -> dict | None:
+    with _LOCK:
+        job = _load_jobs().get(job_id)
+    return dict(job) if job else None
+
+
+def list_jobs_for_user(user_email: str, limit: int = 50) -> list[dict]:
+    email = (user_email or "").strip().lower()
+    with _LOCK:
+        jobs = [j for j in _load_jobs().values() if j.get("user_id") == email]
+    jobs.sort(key=lambda j: j.get("created_at") or "", reverse=True)
+    return [dict(j) for j in jobs[:limit]]
+
+
+def list_jobs_for_clip(clip_id: str) -> list[dict]:
+    with _LOCK:
+        jobs = [j for j in _load_jobs().values() if j.get("clip_id") == clip_id]
+    jobs.sort(key=lambda j: j.get("created_at") or "", reverse=True)
+    return [dict(j) for j in jobs]
+
+
+def list_all_jobs(limit: int = 200) -> list[dict]:
+    """Admin view: every job, newest first (no tokens in any row)."""
+    with _LOCK:
+        jobs = list(_load_jobs().values())
+    jobs.sort(key=lambda j: j.get("created_at") or "", reverse=True)
+    return [dict(j) for j in jobs[:limit]]
+
+
+def list_jobs_by_platform(platform: str, limit: int = 200) -> list[dict]:
+    """Admin view filtered to one platform, newest first."""
+    with _LOCK:
+        jobs = [j for j in _load_jobs().values()
+                if j.get("platform") == (platform or "").strip().lower()]
+    jobs.sort(key=lambda j: j.get("created_at") or "", reverse=True)
+    return [dict(j) for j in jobs[:limit]]
+
+
+def list_scheduled_for_user(user_email: str, limit: int = 100) -> list[dict]:
+    """The user's scheduled (not yet posted) jobs, soonest first."""
+    email = (user_email or "").strip().lower()
+    with _LOCK:
+        jobs = [j for j in _load_jobs().values()
+                if j.get("user_id") == email and j.get("status") == "scheduled"]
+    jobs.sort(key=lambda j: j.get("scheduled_for") or "")
+    return [dict(j) for j in jobs[:limit]]
+
+
+def list_scheduled_for_clip(clip_id: str) -> list[dict]:
+    with _LOCK:
+        jobs = [j for j in _load_jobs().values()
+                if j.get("clip_id") == clip_id and j.get("status") == "scheduled"]
+    jobs.sort(key=lambda j: j.get("scheduled_for") or "")
+    return [dict(j) for j in jobs]
+
+
+def scheduled_count_for_user(user_email: str) -> int:
+    """How many future posts this user has queued (plan cap)."""
+    email = (user_email or "").strip().lower()
+    with _LOCK:
+        return sum(1 for j in _load_jobs().values()
+                   if j.get("user_id") == email and j.get("status") == "scheduled")
+
+
+def posts_today(platform: str) -> int:
+    """Posts started today (UTC day) on one platform, across all
+    users — the central daily budget counts attempts, not just
+    successes."""
+    platform = (platform or "").strip().lower()
+    today = datetime.now(timezone.utc).date().isoformat()
+    with _LOCK:
+        count = 0
+        for job in _load_jobs().values():
+            if job.get("platform") != platform:
+                continue
+            if job.get("status") not in ("queued", "uploading", "processing",
+                                         "published", "scheduled"):
+                continue
+            if str(job.get("created_at") or "")[:10] == today:
+                count += 1
+    return count
+
+
+def pending_jobs_for_project(project_id: str) -> list[dict]:
+    """Jobs for one project that have not reached a terminal state —
+    the retention sweeper must never delete a project that still has
+    one of these (a scheduled post would lose its clip)."""
+    with _LOCK:
+        jobs = [j for j in _load_jobs().values()
+                if j.get("project_id") == project_id
+                and j.get("status") not in TERMINAL_STATUSES]
+    jobs.sort(key=lambda j: j.get("scheduled_for") or j.get("created_at") or "")
+    return [dict(j) for j in jobs]
+
+
+def has_pending_jobs_for_project(project_id: str) -> bool:
+    return bool(pending_jobs_for_project(project_id))
+
+
+def cancel_job(job_id: str, user_email: str) -> dict:
+    """Cancel a scheduled or queued job (owner only). A job already
+    uploading cannot be cancelled — it is already on its way."""
+    with _LOCK:
+        jobs = _load_jobs()
+        job = jobs.get(job_id)
+        if job is None:
+            raise ValueError(f"Publish job not found: {job_id}.")
+        if job.get("user_id") != (user_email or "").strip().lower():
+            raise ValueError("This publish job belongs to another account.")
+        if job.get("status") not in ("scheduled", "queued"):
+            raise ValueError(f"This job is {job.get('status')} — only a scheduled or queued job can be cancelled.")
+        job["status"] = "cancelled"
+        job["updated_at"] = _now_iso()
+        _save_jobs(jobs)
+    return dict(job)
+
+
+def reschedule_job(job_id: str, user_email: str, scheduled_for: str,
+                   timezone_name: str | None = None) -> dict:
+    """Move a scheduled job to a new time (owner only). The new time
+    must be in the future, and the clip must still exist then
+    (retention) — moving a post past the clip's expiry is refused
+    with the same explanation as scheduling it there."""
+    target = _parse_when(scheduled_for)
+    if target is None:
+        raise ValueError("Give a valid date and time to schedule the post for.")
+    if target <= datetime.now(timezone.utc):
+        raise ValueError("The scheduled time must be in the future.")
+    with _LOCK:
+        jobs = _load_jobs()
+        job = jobs.get(job_id)
+        if job is None:
+            raise ValueError(f"Publish job not found: {job_id}.")
+        if job.get("user_id") != (user_email or "").strip().lower():
+            raise ValueError("This publish job belongs to another account.")
+        if job.get("status") != "scheduled":
+            raise ValueError(f"This job is {job.get('status')} — only a scheduled job can be rescheduled.")
+        try:
+            from . import projects as projects_mod
+
+            project = projects_mod.get_project(job.get("project_id") or "")
+            expires_at = (project or {}).get("expires_at") if isinstance(project, dict) else None
+            if expires_at:
+                expiry = _parse_when(str(expires_at))
+                if expiry is not None and target > expiry:
+                    raise ValueError(
+                        f"This clip is kept only until {expiry.strftime('%Y-%m-%d %H:%M UTC')} — "
+                        "it would be deleted before the new time. Pick an earlier time or extend the project's retention.")
+        except ValueError:
+            raise
+        except Exception:  # noqa: BLE001 — a missing project record never blocks a reschedule
+            pass
+        job["scheduled_for"] = target.isoformat()
+        job["timezone"] = (timezone_name or job.get("timezone") or "UTC").strip() or "UTC"
+        job["updated_at"] = _now_iso()
+        _save_jobs(jobs)
+    return dict(job)
+
+
+def uploads_today(user_email: str, platform: str | None = None) -> int:
+    """Jobs this user started today (UTC day) that are queued,
+    uploading, processing or already published — the daily cap counts
+    attempts, not just successes. Filtered to one platform when
+    given (YouTube keeps the old unfiltered call)."""
+    email = (user_email or "").strip().lower()
+    platform = (platform or "").strip().lower() or None
+    today = datetime.now(timezone.utc).date().isoformat()
+    with _LOCK:
+        count = 0
+        for job in _load_jobs().values():
+            if job.get("user_id") != email:
+                continue
+            if platform and job.get("platform") != platform:
+                continue
+            if job.get("status") not in ("queued", "uploading", "processing", "published"):
+                continue
+            created = str(job.get("created_at") or "")[:10]
+            if created == today:
+                count += 1
+    return count
+
+
+def retry_job(job_id: str, user_email: str) -> dict:
+    """Re-queue a failed job (owner only). Raises ValueError when
+    the job is missing, not theirs, or not in a retryable state."""
+    with _LOCK:
+        jobs = _load_jobs()
+        job = jobs.get(job_id)
+        if job is None:
+            raise ValueError(f"Publish job not found: {job_id}.")
+        if job.get("user_id") != (user_email or "").strip().lower():
+            raise ValueError("This publish job belongs to another account.")
+        if job.get("status") not in ("failed", "queued"):
+            raise ValueError(f"This job is {job.get('status')} — only a failed job can be retried.")
+        job["status"] = "queued"
+        job["error_code"] = None
+        job["error_message"] = None
+        job["last_error"] = None
+        job["deferred_reason"] = None
+        job["next_attempt_at"] = None
+        job["attempts"] = 0
+        job["updated_at"] = _now_iso()
+        _save_jobs(jobs)
+    _ensure_worker()
+    return dict(job)
+
+
+def _update_job(job_id: str, **fields) -> dict | None:
+    with _LOCK:
+        jobs = _load_jobs()
+        job = jobs.get(job_id)
+        if job is None:
+            return None
+        job.update(fields)
+        job["updated_at"] = _now_iso()
+        _save_jobs(jobs)
+        return dict(job)
+
+
+def _error_code(message: str) -> str:
+    low = (message or "").lower()
+    if "not connected" in low or "not set up" in low:
+        return "NOT_CONNECTED"
+    if "expired or was revoked" in low or "revoked" in low:
+        return "CONNECTION_EXPIRED"
+    if "quota" in low:
+        return "QUOTA_EXCEEDED"
+    return "UPLOAD_FAILED"
+
+
+def _app_base_url() -> str:
+    """The app's public base URL (for Instagram signed media URLs).
+    APP_URL first, then NEXT_PUBLIC_APP_URL, then localhost."""
+    return (os.environ.get("APP_URL") or os.environ.get("NEXT_PUBLIC_APP_URL")
+            or "http://localhost:3000").rstrip("/")
+
+
+def _refresh_connection(job: dict) -> None:
+    """Refresh the platform token before a due job runs, so a
+    scheduled post does not die on an expired token. Best effort —
+    a failed refresh never stops the attempt (the upload itself
+    reports the expired token honestly). TikTok refreshes inside
+    its own uploader."""
+    platform = job.get("platform") or "youtube"
+    user = job.get("user_id") or ""
+    try:
+        if platform == "instagram":
+            from . import instagram_graph as instagram_graph_mod
+            instagram_graph_mod.refresh_token_for_user(user)
+        elif platform == "facebook":
+            from . import facebook_graph as facebook_graph_mod
+            facebook_graph_mod.refresh_page_token_for_user(user)
+    except Exception:  # noqa: BLE001 - refresh is best effort
+        pass
+
+
+def _default_uploader(job: dict) -> dict:
+    """The real upload, dispatched per platform. Returns
+    {video_id, url, privacy, actual_privacy} (and "processing": True
+    when the platform is still working on it after the poll budget —
+    the worker marks that "processing", never "published")."""
+    platform = job.get("platform") or "youtube"
+    project_id, clip = render_mod.find_clip(job["clip_id"])
+    if clip is None or project_id is None:
+        raise ValueError("The clip is gone — render it again first.")
+    path = render_mod.CLIPS_DIR / project_id / f"{job['clip_id']}.mp4"
+    if not path.is_file():
+        raise ValueError("The clip file is missing — render it again first.")
+    if platform == "youtube":
+        from . import youtube_publish as youtube_publish_mod
+
+        if job.get("connection_id") == "owner":
+            return youtube_publish_mod.upload_video(
+                str(path), job["title"], job.get("description") or "",
+                job.get("privacy") or "private", job.get("tags") or [])
+        return youtube_publish_mod.upload_video_as_user(
+            job["user_id"], str(path), job["title"], job.get("description") or "",
+            job.get("privacy") or "private", job.get("tags") or [])
+    if platform == "instagram":
+        from . import instagram_graph as instagram_graph_mod
+
+        ttl = int(settings_mod.get("signed_url_ttl_minutes") or 60)
+        return instagram_graph_mod.publish_reel_as_user(
+            job["user_id"], str(path),
+            _instagram_caption(job), _app_base_url(), ttl)
+    if platform == "facebook":
+        from . import facebook_graph as facebook_graph_mod
+
+        return facebook_graph_mod.publish_reel_as_user(
+            job["user_id"], str(path), _facebook_caption(job),
+            page_id=job.get("page_id"))
+    if platform == "tiktok":
+        from . import tiktok_publish as tiktok_publish_mod
+
+        result = tiktok_publish_mod.publish_video_as_user(
+            job["user_id"], str(path), job["title"],
+            _tiktok_privacy(job))
+        # Unaudited apps are forced private by TikTok even when the
+        # user picked Everyone — the admin audit setting is the
+        # record of that, so the job says so honestly instead of
+        # claiming the post is public.
+        requested_tt = _tiktok_privacy(job)
+        actual_tt = str(result.get("privacy") or "SELF_ONLY")
+        if (settings_mod.get("tiktok_audit_status") == "pending"
+                and requested_tt != "SELF_ONLY"):
+            actual_tt = "SELF_ONLY"
+        if result.get("status") == "processing":
+            return {"video_id": str(result.get("publish_id") or ""),
+                    "url": str(result.get("url") or ""),
+                    "privacy": requested_tt,
+                    "actual_privacy": actual_tt,
+                    "processing": True}
+        return {"video_id": str(result.get("post_id") or result.get("publish_id") or ""),
+                "url": str(result.get("url") or ""),
+                "privacy": requested_tt,
+                "actual_privacy": actual_tt}
+    raise ValueError(f"Unknown platform: {platform}.")
+
+
+def _instagram_caption(job: dict) -> str:
+    """Instagram caption = description + hashtags (2200 chars max)."""
+    parts = [str(job.get("description") or "").strip()]
+    tags = [str(t).strip() for t in (job.get("tags") or []) if str(t).strip()]
+    if tags:
+        parts.append(" ".join(f"#{t.lstrip('#')}" for t in tags))
+    caption = "\n\n".join(p for p in parts if p)
+    if not caption:
+        caption = str(job.get("title") or "ShortSage clip")
+    return caption[:2200]
+
+
+def _facebook_caption(job: dict) -> str:
+    """Facebook Reel text = title + description (5000 chars max)."""
+    parts = [str(job.get("title") or "").strip(),
+             str(job.get("description") or "").strip()]
+    return "\n\n".join(p for p in parts if p)[:5000] or "ShortSage clip"
+
+
+def _tiktok_privacy(job: dict) -> str:
+    """Map the job's privacy to TikTok's levels. TikTok's API only
+    knows SELF_ONLY / MUTUAL_FOLLOW_FRIENDS / FOLLOWER_OF_CREATOR /
+    PUBLIC_TO_EVERYONE; anything else is private. The job already
+    stores a TikTok level (the API maps it on creation), so a level
+    passes through unchanged — mapping twice would turn every public
+    post into SELF_ONLY."""
+    privacy = (job.get("privacy") or "private").strip()
+    if privacy in ("SELF_ONLY", "MUTUAL_FOLLOW_FRIENDS",
+                   "FOLLOWER_OF_CREATOR", "PUBLIC_TO_EVERYONE"):
+        return privacy
+    mapping = {"private": "SELF_ONLY",
+               "unlisted": "MUTUAL_FOLLOW_FRIENDS",
+               "public": "PUBLIC_TO_EVERYONE"}
+    return mapping.get(privacy, "SELF_ONLY")
+
+
+def _is_due(job: dict) -> bool:
+    """True when a queued/scheduled job may run now: not deferred
+    past its next attempt, and (for scheduled jobs) its time has come."""
+    if job.get("next_attempt_at"):
+        try:
+            if datetime.fromisoformat(job["next_attempt_at"]) > datetime.now(timezone.utc):
+                return False
+        except ValueError:
+            pass
+    if job.get("status") == "scheduled":
+        scheduled = _parse_when(job.get("scheduled_for"))
+        if scheduled is None or scheduled > datetime.now(timezone.utc):
+            return False
+    return True
+
+
+def _fail_or_retry(job_id: str, job: dict, message: str) -> dict | None:
+    """After a failed attempt: retry with backoff (max MAX_ATTEMPTS)
+    or mark the job failed. Returns the updated job record."""
+    attempts = int(job.get("attempts") or 0)
+    if attempts < MAX_ATTEMPTS:
+        backoff = RETRY_BACKOFF_BASE_SEC * attempts * attempts
+        when = (datetime.now(timezone.utc) + timedelta(seconds=backoff)).isoformat()
+        return _update_job(
+            job_id, status="queued", next_attempt_at=when,
+            error_code=_error_code(message), error_message=message,
+            last_error=message)
+    updated = _update_job(job_id, status="failed",
+                          error_code=_error_code(message), error_message=message,
+                          last_error=message)
+    _notify(job, False, message)
+    return updated
+
+
+def process_one_job(job_id: str, uploader=None) -> dict | None:
+    """Run one queued/scheduled job to completion (or back to queued
+    when the quota is out / an attempt failed and retries remain).
+    Returns the final job record, or None when the job is missing,
+    not runnable, or still deferred. ``uploader`` is a test seam: a
+    function taking the job dict and returning the upload result
+    {video_id, url, privacy, actual_privacy} (and "processing": True
+    when the platform is still working on it)."""
+    job = get_job(job_id)
+    if job is None or job.get("status") not in ("queued", "scheduled"):
+        return None
+    if not _is_due(job):
+        return None
+    platform = job.get("platform") or "youtube"
+    # A scheduled job becomes a normal queued job when its time comes.
+    if job.get("status") == "scheduled":
+        _update_job(job_id, status="queued")
+        job = get_job(job_id) or job
+    # Refresh the platform token first, so a scheduled post does not
+    # die on an expired token.
+    _refresh_connection(job)
+    upload = uploader or _default_uploader
+    attempts = int(job.get("attempts") or 0) + 1
+    _update_job(job_id, status="uploading", attempts=attempts)
+    job = get_job(job_id) or job
+    # The attempt itself consumes the quota — record it before the
+    # call so the budget can never be overspent by a race.
+    record_quota_use(platform, UPLOAD_COSTS.get(platform, 1))
+    try:
+        result = upload(job)
+    except Exception as e:  # noqa: BLE001 — any upload failure is a job failure, never a crash
+        message = str(e)[:500]
+        if "quota" in message.lower():
+            updated = _update_job(
+                job_id, status="queued", deferred_reason="quota",
+                next_attempt_at=next_quota_reset_iso(),
+                error_code="QUOTA_EXCEEDED", error_message=message,
+                last_error=message)
+            return updated
+        return _fail_or_retry(job_id, job, message)
+    video_id = str((result or {}).get("video_id") or "")
+    if not video_id and not (result or {}).get("processing"):
+        return _fail_or_retry(
+            job_id, job, "The upload finished but the platform returned no video id.")
+    if (result or {}).get("processing"):
+        # The platform is still working on it — honestly "processing",
+        # never "published". The worker re-checks it on the next pass.
+        return _update_job(job_id, status="processing",
+                           platform_video_id=video_id or None,
+                           platform_url=str((result or {}).get("url") or "") or None,
+                           container_id=str((result or {}).get("container_id") or "") or None,
+                           error_code=None, error_message=None,
+                           deferred_reason=None, next_attempt_at=None)
+    requested = job.get("privacy") or "private"
+    actual = str((result or {}).get("actual_privacy") or requested)
+    # "Private" is spelled differently per platform: TikTok's
+    # private level is SELF_ONLY, YouTube/Instagram/Facebook use
+    # "private"/"public".
+    if platform == "tiktok":
+        forced_private = bool(requested != "SELF_ONLY" and actual == "SELF_ONLY")
+    else:
+        forced_private = bool(requested != "private" and actual == "private")
+    updated = _update_job(
+        job_id, status="published",
+        platform_video_id=video_id,
+        platform_url=str((result or {}).get("url") or _platform_fallback_url(platform, video_id)),
+        actual_privacy=actual, forced_private=forced_private,
+        error_code=None, error_message=None, last_error=None,
+        deferred_reason=None, next_attempt_at=None)
+    _notify(updated, True, "")
+    return updated
+
+
+def _platform_fallback_url(platform: str, video_id: str) -> str:
+    if platform == "youtube":
+        return f"https://youtu.be/{video_id}"
+    if platform == "instagram":
+        return f"https://www.instagram.com/p/{video_id}/"
+    if platform == "facebook":
+        return f"https://www.facebook.com/watch/?v={video_id}"
+    if platform == "tiktok":
+        return f"https://www.tiktok.com/video/{video_id}"
+    return ""
+
+
+def _notify(job: dict, ok: bool, message: str) -> None:
+    try:
+        from . import notifications as notifications_mod
+
+        platform = (job.get("platform") or "youtube").strip().lower()
+        label = {"youtube": "YouTube", "instagram": "Instagram",
+                 "facebook": "Facebook", "tiktok": "TikTok"}.get(platform, "YouTube")
+        title = job.get("title") or "Your clip"
+        if ok:
+            note = ""
+            if job.get("forced_private"):
+                approval = {"youtube": "YouTube", "tiktok": "TikTok"}.get(platform)
+                if approval:
+                    note = f" It was uploaded as private because ShortSage is awaiting {approval} approval."
+            notifications_mod.notify_user(
+                job["user_id"], "publish",
+                f"Your clip is on {label}",
+                f"'{title}' was published to {label}.{note}",
+                link=job.get("platform_url") or None)
+        else:
+            notifications_mod.notify_user(
+                job["user_id"], "publish",
+                f"Your {label} upload failed",
+                f"'{title}' could not be published: {message} Open the clip to retry.",
+                link=None)
+    except Exception:  # noqa: BLE001 — a notification never breaks a publish job
+        pass
+
+
+def recheck_processing_job(job_id: str) -> dict | None:
+    """Re-check a job stuck in "processing": ask the platform whether
+    the post finished. Returns the updated job, or None when the job
+    is not processing or is still processing. A platform failure
+    retries with backoff like any other attempt."""
+    job = get_job(job_id)
+    if job is None or job.get("status") != "processing":
+        return None
+    platform = job.get("platform") or "youtube"
+    user = job.get("user_id") or ""
+    try:
+        if platform == "instagram":
+            from . import connections as connections_mod
+            from . import meta_graph as meta_graph_mod
+
+            record = connections_mod.get_instagram_tokens(user)
+            if not record:
+                raise ValueError("Instagram is not connected — connect your Instagram account in Settings first.")
+            container_id = str(job.get("container_id") or "")
+            if not container_id:
+                raise ValueError("The Instagram container id is missing — the post cannot be checked.")
+            token = str(record.get("access_token") or "")
+            status = meta_graph_mod.get_ig_container_status(container_id, token)
+            if not status.get("ok"):
+                raise ValueError(str(status.get("error") or "Instagram would not report the container status."))
+            code = status.get("status_code") or ""
+            if code == "ERROR":
+                return _fail_or_retry(job_id, job, "Instagram could not process this video (container error).")
+            if code != "FINISHED":
+                return None
+            ig_user_id = str(record.get("ig_user_id") or "")
+            published = meta_graph_mod.publish_ig_container(ig_user_id, token, container_id)
+            if not published.get("ok"):
+                raise ValueError(str(published.get("error") or "Instagram would not publish the Reel."))
+            media_id = str(published["media_id"])
+            url = meta_graph_mod.get_ig_permalink(media_id, token) or f"https://www.instagram.com/p/{media_id}/"
+            updated = _update_job(job_id, status="published",
+                                  platform_video_id=media_id, platform_url=url,
+                                  actual_privacy="public", forced_private=False,
+                                  error_code=None, error_message=None, last_error=None)
+            _notify(updated, True, "")
+            return updated
+        if platform == "facebook":
+            from . import connections as connections_mod
+            from . import meta_graph as meta_graph_mod
+
+            record = connections_mod.get_facebook_tokens(user)
+            if not record:
+                raise ValueError("Facebook is not connected — connect your Facebook account in Settings first.")
+            video_id = str(job.get("platform_video_id") or "")
+            status = meta_graph_mod.get_fb_video_status(video_id, str(record.get("page_token") or ""))
+            if not status.get("ok"):
+                raise ValueError(str(status.get("error") or "Facebook would not report the Reel status."))
+            state = (status.get("status") or "").lower()
+            if state in ("error", "expired", "upload_failed"):
+                return _fail_or_retry(job_id, job, f"Facebook could not process this Reel (status: {state}).")
+            if state not in ("ready", "upload_complete", "published"):
+                return None
+            updated = _update_job(job_id, status="published",
+                                  platform_url=f"https://www.facebook.com/watch/?v={video_id}",
+                                  actual_privacy="public", forced_private=False,
+                                  error_code=None, error_message=None, last_error=None)
+            _notify(updated, True, "")
+            return updated
+        if platform == "tiktok":
+            from . import tiktok_publish as tiktok_publish_mod
+
+            publish_id = str(job.get("platform_video_id") or "")
+            token = tiktok_publish_mod._access_token_for_user(user)
+            final = tiktok_publish_mod.fetch_status(publish_id, token)
+            raw = str(final.get("status") or "")
+            if raw == "FAILED":
+                reason = str(final.get("fail_reason") or "TikTok gave no reason.")
+                return _fail_or_retry(job_id, job, f"TikTok could not publish the video — {reason}")
+            if raw != "PUBLISH_COMPLETE":
+                return None
+            post_id = str(final.get("post_id") or "")
+            updated = _update_job(job_id, status="published",
+                                  platform_video_id=post_id or publish_id,
+                                  platform_url=f"https://www.tiktok.com/video/{post_id}" if post_id else None,
+                                  actual_privacy=str(job.get("actual_privacy") or "SELF_ONLY"),
+                                  error_code=None, error_message=None, last_error=None)
+            _notify(updated, True, "")
+            return updated
+    except Exception as e:  # noqa: BLE001 - a re-check failure retries like any attempt
+        return _fail_or_retry(job_id, job, str(e)[:500])
+    return None
+
+
+# --- worker thread ---------------------------------------------------------
+
+_WORKER_STARTED = False
+_WORKER_LOCK = threading.Lock()
+
+
+def _worker_loop() -> None:
+    while True:
+        try:
+            with _LOCK:
+                jobs = _load_jobs()
+                due = [j for j in jobs.values()
+                       if j.get("status") in ("queued", "scheduled")
+                       and _is_due(j)]
+                processing = [j for j in jobs.values()
+                              if j.get("status") == "processing"]
+            due.sort(key=lambda j: j.get("scheduled_for") or j.get("created_at") or "")
+            for job in due:
+                process_one_job(job["id"])
+            for job in processing:
+                recheck_processing_job(job["id"])
+        except Exception:  # noqa: BLE001 — the worker thread must never die
+            pass
+        time.sleep(5)
+
+
+def _ensure_worker() -> None:
+    global _WORKER_STARTED
+    with _WORKER_LOCK:
+        if _WORKER_STARTED:
+            return
+        _WORKER_STARTED = True
+        thread = threading.Thread(target=_worker_loop, daemon=True, name="publish-jobs-worker")
+        thread.start()

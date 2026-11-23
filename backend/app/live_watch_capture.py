@@ -912,7 +912,8 @@ def process_live_cut_job(job_id: str) -> None:
     ass_path = str(out_dir / f"{clip_id}.ass")
     try:
         facts = render_mod.render_clip(source_path, clip, ratio, plan_slug,
-                                       caption_code, segments, out_path, ass_path)
+                                       caption_code, segments, out_path, ass_path,
+                                       user_email=user_email)
     except Exception as e:  # noqa: BLE001 - a failed cut settles 0 clips
         for p in (out_path, ass_path):
             try:

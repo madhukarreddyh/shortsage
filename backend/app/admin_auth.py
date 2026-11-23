@@ -13,11 +13,20 @@ proper separate admin login page, so:
   compare; unknown email and wrong password give the same 401, so
   the endpoint never reveals whether an email is the admin email)
   and returns a signed session token (HMAC-SHA256 over
-  ``email.expiry`` with a secret derived from ADMIN_TOKEN, valid
-  24 hours). The frontend keeps it in sessionStorage
-  (``shortsage-admin``) and sends it as X-Admin-Token.
-- ``require_admin`` (main.py) accepts the session token OR the raw
-  ADMIN_TOKEN — the old token field keeps working.
+  ``email.expiry.nonce`` with a secret derived from ADMIN_TOKEN,
+  valid 24 hours; the random per-session nonce means two logins
+  are never the same token, so revoking one session never revokes
+  another). The session is set as an HttpOnly cookie
+  (``shortsage-admin``) — the browser sends it automatically, and
+  the token is NEVER returned in a response body. ``require_admin``
+  (main.py) accepts ONLY that cookie session: there is no
+  X-Admin-Token header path anywhere.
+- ``POST /api/admin/logout`` revokes the session server-side: the
+  token's id is recorded in a denylist (``admin_revoked_sessions.json``,
+  same JSON-store pattern as the credential, pruned of expired
+  entries) and ``verify_admin_session`` refuses revoked tokens, so
+  a copied token stops working at logout instead of staying valid
+  for the rest of its 24 hours.
 - 5 wrong attempts per email lock logins for 10 minutes (429), the
   same shape as the recovery-PIN lockout.
 
@@ -42,18 +51,30 @@ import hmac as hmac_mod
 import json
 import os
 import re
+import secrets
+import threading
 import time
 from pathlib import Path
 
-DATA_DIR = Path(os.getenv("SHORTSAGE_ADMIN_DATA_DIR", Path(__file__).resolve().parent.parent / "data"))
+# None-aware env form (never `Path(os.environ.get("X", "")) or fallback`
+# — Path("") is truthy, so that form silently resolves DATA_DIR to CWD
+# and the server reads/writes ./admin_credentials.json instead of
+# data/). Same pattern as devices.py.
+_ADMIN_DATA_DIR_ENV = os.environ.get("SHORTSAGE_ADMIN_DATA_DIR")
+DATA_DIR = Path(_ADMIN_DATA_DIR_ENV) if _ADMIN_DATA_DIR_ENV else Path(__file__).resolve().parent.parent / "data"
 CREDENTIALS_PATH = DATA_DIR / "admin_credentials.json"
 CREDENTIALS_ENV_VAR = "SHORTSAGE_ADMIN_CREDENTIALS_JSON"
+# Server-side session denylist (logout revocation): revoked token ids
+# (SHA-256 of the token — the token itself is never stored) mapped to
+# the token's expiry, so a logged-out session stops working at once.
+REVOKED_PATH = DATA_DIR / "admin_revoked_sessions.json"
 
 SESSION_TTL_SEC = 24 * 3600
 MAX_ATTEMPTS = 5
 LOCK_SECONDS = 600
 
 _attempts: dict[str, dict] = {}
+_revoked_lock = threading.Lock()
 
 
 def _secret() -> bytes | None:
@@ -197,22 +218,123 @@ def login_attempt(email: str, password: str) -> tuple[bool, int, str]:
 
 def create_admin_session(email: str) -> dict | None:
     """Signed session token for the admin email. None when the server
-    cannot sign (ADMIN_TOKEN unset)."""
+    cannot sign (ADMIN_TOKEN unset). Every session carries a random
+    nonce, so two logins mint different tokens even in the same
+    second — revoking one never revokes the other."""
     secret = _secret()
     if secret is None:
         return None
     email = (email or "").strip().lower()
     expiry = int(time.time()) + SESSION_TTL_SEC
-    payload = f"{email}.{expiry}".encode()
+    nonce = secrets.token_hex(8)
+    payload = f"{email}.{expiry}.{nonce}".encode()
     sig = hmac_mod.new(secret, payload, hashlib.sha256).hexdigest()
     token = base64.urlsafe_b64encode(payload).decode().rstrip("=") + "." + sig
     return {"token": token, "email": email, "expires_in": SESSION_TTL_SEC}
 
 
+def _revoked_token_id(token: str) -> str:
+    """Id of a session token for the denylist: SHA-256 of the token.
+    The token itself is never written to disk."""
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _load_revoked() -> dict:
+    """{token_id: expiry} of revoked sessions, expired entries
+    dropped. A missing/corrupt file is an empty denylist, never a
+    crash — revocation must never break admin sign-in."""
+    if not REVOKED_PATH.exists():
+        return {}
+    try:
+        with open(REVOKED_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        revoked = data.get("revoked") if isinstance(data, dict) else None
+        if not isinstance(revoked, dict):
+            return {}
+        now = int(time.time())
+        return {k: int(v) for k, v in revoked.items() if int(v) > now}
+    except (json.JSONDecodeError, OSError, ValueError, TypeError):
+        return {}
+
+
+def _save_revoked(revoked: dict) -> None:
+    now = int(time.time())
+    revoked = {k: int(v) for k, v in revoked.items() if int(v) > now}
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = REVOKED_PATH.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"revoked": revoked}, f, indent=2)
+    os.replace(tmp, REVOKED_PATH)
+    try:
+        os.chmod(REVOKED_PATH, 0o600)
+    except OSError:
+        pass
+
+
+def _parse_session_payload(payload: bytes) -> tuple[str, int] | None:
+    """(email, expiry) from a decoded session payload. New tokens
+    are ``email.expiry.nonce`` (16 hex chars); tokens minted before
+    the nonce was added are ``email.expiry`` and still verify.
+    The email itself may contain dots, so the split is anchored on
+    the shape of the trailing segments, never on a fixed dot count."""
+    try:
+        text = payload.decode()
+    except UnicodeDecodeError:
+        return None
+    parts = text.rsplit(".", 2)
+    if len(parts) == 3 and len(parts[2]) == 16 and parts[1].isdigit():
+        try:
+            return parts[0], int(parts[1])
+        except ValueError:
+            return None
+    try:
+        email, expiry = text.rsplit(".", 1)
+        return email, int(expiry)
+    except ValueError:
+        return None
+
+
+def revoke_admin_session(token: str | None) -> bool:
+    """Revoke one admin session (logout): its id is recorded until
+    the token would have expired anyway. True when a token was
+    recorded, False when there was nothing to revoke."""
+    if not token:
+        return False
+    expiry = None
+    try:
+        b64, _sig = token.rsplit(".", 1)
+        payload = base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4))
+        parsed = _parse_session_payload(payload)
+        if parsed is None:
+            return False
+        _email, expiry = parsed
+    except (ValueError, TypeError, UnicodeDecodeError):
+        return False
+    if expiry <= int(time.time()):
+        return False
+    with _revoked_lock:
+        revoked = _load_revoked()
+        revoked[_revoked_token_id(token)] = expiry
+        try:
+            _save_revoked(revoked)
+        except OSError:
+            return False
+    return True
+
+
+def is_admin_session_revoked(token: str | None) -> bool:
+    """True when the token's id is on the denylist (logged out)."""
+    if not token:
+        return False
+    with _revoked_lock:
+        return _revoked_token_id(token) in _load_revoked()
+
+
 def verify_admin_session(token: str | None) -> str | None:
-    """Return the admin email for a valid, unexpired session token, or
-    None. The token is HMAC-signed, so it cannot be forged without
-    ADMIN_TOKEN, and it expires after 24 hours."""
+    """Return the admin email for a valid, unexpired, not-revoked
+    session token, or None. The token is HMAC-signed, so it cannot
+    be forged without ADMIN_TOKEN, and it expires after 24 hours.
+    A token revoked by logout is refused even before expiry."""
     secret = _secret()
     if not token or secret is None:
         return None
@@ -222,8 +344,13 @@ def verify_admin_session(token: str | None) -> str | None:
         expected = hmac_mod.new(secret, payload, hashlib.sha256).hexdigest()
         if not hmac_mod.compare_digest(sig, expected):
             return None
-        email, expiry = payload.decode().rsplit(".", 1)
-        if int(expiry) < int(time.time()):
+        parsed = _parse_session_payload(payload)
+        if parsed is None:
+            return None
+        email, expiry = parsed
+        if expiry < int(time.time()):
+            return None
+        if is_admin_session_revoked(token):
             return None
         return email
     except (ValueError, TypeError, UnicodeDecodeError):

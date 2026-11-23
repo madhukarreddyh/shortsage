@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import LanguageSwitcher from './LanguageSwitcher';
 import NotificationBell from './NotificationBell';
 import SignOutButton from './SignOutButton';
+import ThemeToggle from './ThemeToggle';
 import { getLang, t, type Lang } from '@/lib/i18n';
 import { getSessionUser, isSignedIn } from '@/lib/auth';
 
@@ -34,34 +35,35 @@ export default function Nav() {
     { href: '/contact', label: t(lang, 'nav_contact') },
   ];
   return (
-    <header className="sticky top-0 z-40 border-b border-[#23233a] bg-[#0b0b12]/90 backdrop-blur">
+    <header className="sticky top-0 z-40 border-b border-[var(--ss-line)] bg-[var(--ss-canvas)]/90 backdrop-blur">
       <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-3">
-        <Link href="/" className="flex items-center gap-2 text-xl font-bold">
+        <Link href="/" className="flex items-center gap-2 section-title">
           <img src="/logo.png" alt="ShortSage logo" width={36} height={36} className="h-9 w-9 rounded-xl" />
-          ShortSage
+          <span className="hidden sm:inline">ShortSage</span>
         </Link>
-        <nav className="hidden items-center gap-6 text-sm text-gray-300 md:flex" aria-label="Main">
-          {links.map((l) => (<Link key={l.href} href={l.href} className="hover:text-white">{l.label}</Link>))}
+        <nav className="hidden items-center gap-6 text-sm text-[var(--ss-muted)] md:flex" aria-label="Main">
+          {links.map((l) => (<Link key={l.href} href={l.href} className="hover:text-[var(--ss-text)]">{l.label}</Link>))}
         </nav>
         <div className="flex items-center gap-2">
+          <ThemeToggle />
           <LanguageSwitcher onChange={setLang} />
           {signedIn ? (
             <>
               <NotificationBell />
-              <Link href="/dashboard" className="hidden rounded-full px-3 py-2 text-sm font-semibold sm:block">Dashboard</Link>
-              <span className="hidden max-w-44 truncate text-xs text-gray-400 lg:block" title={userEmail}>{userEmail}</span>
-              <SignOutButton className="btn-primary !px-4 !py-2 text-sm" />
+              <span className="hidden sm:block"><Link href="/dashboard" className="btn-quiet">Dashboard</Link></span>
+              <span className="hidden max-w-44 truncate text-xs text-[var(--ss-faint)] lg:block" title={userEmail}>{userEmail}</span>
+              <SignOutButton className="btn-brand text-sm" />
             </>
           ) : (
             <>
-              <Link href="/login" className="hidden rounded-full px-3 py-2 text-sm font-semibold sm:block">{t(lang, 'login')}</Link>
-              <Link href="/register" className="btn-primary !px-4 !py-2 text-sm">{t(lang, 'start')}</Link>
+              <span className="hidden sm:block"><Link href="/login" className="btn-quiet">{t(lang, 'login')}</Link></span>
+              <Link href="/register" className="btn-brand text-sm">{t(lang, 'start')}</Link>
             </>
           )}
         </div>
       </div>
-      <nav className="flex gap-4 overflow-x-auto px-4 pb-2 text-sm text-gray-300 md:hidden" aria-label="Main mobile">
-        {links.map((l) => (<Link key={l.href} href={l.href} className="whitespace-nowrap hover:text-white">{l.label}</Link>))}
+      <nav className="flex gap-4 overflow-x-auto px-4 pb-2 text-sm text-[var(--ss-muted)] md:hidden" aria-label="Main mobile">
+        {links.map((l) => (<Link key={l.href} href={l.href} className="whitespace-nowrap hover:text-[var(--ss-text)]">{l.label}</Link>))}
       </nav>
     </header>
   );

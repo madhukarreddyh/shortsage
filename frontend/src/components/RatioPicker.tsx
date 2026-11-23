@@ -50,7 +50,7 @@ export default function RatioPicker({
 
   return (
     <div>
-      <p className="label">{label}</p>
+      <p className="field-label">{label}</p>
       <div className="mt-2 flex flex-wrap items-end gap-3" role="radiogroup" aria-label={label}>
         {ratios.map((r) => {
           const locked = !r.plans_allowed.includes(planSlug);
@@ -69,20 +69,20 @@ export default function RatioPicker({
               title={locked ? `${r.id} needs the ${r.min_plan_name} plan or above` : `${r.label} — ${r.width}x${r.height}`}
               className={`flex flex-col items-center gap-1.5 rounded-xl border px-3 py-2 text-center transition ${
                 active
-                  ? 'border-violet-400 bg-violet-500/15'
+                  ? 'border-brand bg-brand-soft'
                   : locked
-                    ? 'cursor-not-allowed border-[#33334a] bg-[#14141f] opacity-60'
-                    : 'border-[#33334a] bg-[#14141f] hover:border-violet-400/60'
+                    ? 'cursor-not-allowed border-[var(--ss-line)] bg-[var(--ss-surface)] opacity-60'
+                    : 'border-[var(--ss-line)] bg-[var(--ss-surface)] hover:border-[var(--ss-ember)]'
               }`}
             >
               <span
                 aria-hidden="true"
-                className={`rounded-sm border-2 ${active ? 'border-violet-300 bg-violet-400/40' : 'border-gray-400 bg-gray-500/30'}`}
+                className={`rounded-sm border-2 ${active ? 'border-[var(--ss-ember)] bg-[var(--ss-ember-soft)]' : 'border-[var(--ss-faint)] bg-[var(--ss-raised)]'}`}
                 style={{ width: boxW, height: boxH }}
               />
               <span className="text-sm font-semibold">{r.id}{r.is_default ? ' · default' : ''}</span>
-              <span className="text-xs text-gray-400">{r.label}</span>
-              <span className="text-xs text-gray-500">{r.width}×{r.height}</span>
+              <span className="text-xs text-[var(--ss-muted)]">{r.label}</span>
+              <span className="text-xs text-[var(--ss-faint)]">{r.width}×{r.height}</span>
               {locked && (
                 <span className="flex items-center gap-1 text-xs font-semibold text-amber-300">
                   <LockIcon /> {r.min_plan_name}+
@@ -93,13 +93,13 @@ export default function RatioPicker({
         })}
       </div>
       {selected && (
-        <p className="mt-2 text-sm text-gray-300">
+        <p className="mt-2 text-sm text-[var(--ss-muted)]">
           Selected: <strong>{selected.id} {selected.label}</strong> ({selected.width}×{selected.height})
           {selected.is_default ? ' — the default Shorts / Reels ratio.' : ''}
         </p>
       )}
       {error && <p role="alert" className="mt-2 text-sm text-red-300">{error}</p>}
-      <p className="mt-1 text-xs text-gray-500">Clips render at the ratio you pick, never upscaled beyond your source video. Wider ratios need a higher plan — upgrade to unlock them.</p>
+      <p className="mt-1 text-xs text-[var(--ss-faint)]">Clips render at the ratio you pick, never upscaled beyond your source video. Wider ratios need a higher plan — upgrade to unlock them.</p>
     </div>
   );
 }

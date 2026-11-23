@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import AdminShell from '@/components/AdminShell';
 import {
-  adminListVersions, adminRollback, getAdminSession,
+  adminListVersions, adminRollback,
   type VersionEntry, type RollbackResult,
 } from '@/lib/api';
 
@@ -21,9 +21,7 @@ export default function AdminVersions() {
 
   async function load() {
     try {
-      const session = getAdminSession();
-      if (!session) throw new Error('Sign in as admin first — go to /handrika/login.');
-      setEntries(await adminListVersions(session.token));
+      setEntries(await adminListVersions());
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not load versions.');
     }
@@ -34,9 +32,7 @@ export default function AdminVersions() {
   async function rollback(snapshotId: string) {
     setBusy(true); setError(''); setMessage(''); setResult(null);
     try {
-      const session = getAdminSession();
-      if (!session) throw new Error('Sign in as admin first — go to /handrika/login.');
-      const res = await adminRollback(session.token, snapshotId);
+      const res = await adminRollback(snapshotId);
       setResult(res);
       setMessage(res.detail);
       setConfirmId('');
@@ -49,8 +45,8 @@ export default function AdminVersions() {
 
   return (
     <AdminShell active="versions" title="Versions & rollback" description="Build history and settings snapshots — roll back plans and flags.">
-      <p className="mt-2 text-gray-400">
-        A snapshot stores the admin settings (plans + feature flags) at that moment. Rolling back restores <strong className="text-gray-200">only those settings</strong>.
+      <p className="mt-2 text-[var(--ss-muted)]">
+        A snapshot stores the admin settings (plans + feature flags) at that moment. Rolling back restores <strong className="text-[var(--ss-text)]">only those settings</strong>.
         It never touches user data — no credits, subscriptions, payments, projects, clips or accounts are changed. Build entries are a record of what was deployed and cannot be rolled back.
       </p>
 
@@ -58,20 +54,20 @@ export default function AdminVersions() {
       {message && <p role="status" className="mt-6 rounded-lg border border-green-500/40 bg-green-500/10 p-3 text-sm text-green-300">{message}</p>}
       {result && (
         <div className="card mt-6 p-5" role="status">
-          <h2 className="text-xl font-bold">Rollback done</h2>
-          <p className="mt-2 text-sm text-gray-300">{result.detail}</p>
-          <p className="mt-2 text-sm text-gray-400">Restored: {result.restored.length > 0 ? result.restored.join(', ') : 'nothing'}.</p>
-          <p className="mt-1 text-sm text-gray-400">Not touched: {result.not_touched.join(', ')}.</p>
+          <h2 className="section-title">Rollback done</h2>
+          <p className="mt-2 text-sm text-[var(--ss-text)]">{result.detail}</p>
+          <p className="mt-2 text-sm text-[var(--ss-muted)]">Restored: {result.restored.length > 0 ? result.restored.join(', ') : 'nothing'}.</p>
+          <p className="mt-1 text-sm text-[var(--ss-muted)]">Not touched: {result.not_touched.join(', ')}.</p>
         </div>
       )}
 
       <section className="card mt-6 p-5">
-        <h2 className="text-xl font-bold">History ({entries.length})</h2>
-        {entries.length === 0 && <p className="mt-4 text-sm text-gray-400">No builds or snapshots yet.</p>}
+        <h2 className="section-title">History ({entries.length})</h2>
+        {entries.length === 0 && <p className="mt-4 text-sm text-[var(--ss-muted)]">No builds or snapshots yet.</p>}
         {entries.length > 0 && (
           <div className="mt-4 space-y-3">
             {entries.map((e) => (
-              <div key={e.id} className="rounded-lg border border-[#262B3D] p-4">
+              <div key={e.id} className="rounded-lg border border-[var(--ss-line)] p-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <p className="font-semibold">
@@ -79,11 +75,11 @@ export default function AdminVersions() {
                       {e.version ? ` — v${e.version}` : ''}
                       {e.phase ? ` (Phase ${e.phase})` : ''}
                     </p>
-                    <p className="mt-1 text-sm text-gray-400">
+                    <p className="mt-1 text-sm text-[var(--ss-muted)]">
                       {new Date(e.created_at).toLocaleString()}
                       {e.note ? ` · ${e.note}` : ''}
                     </p>
-                    {e.covers && <p className="mt-1 text-xs text-gray-500">Covers: {e.covers.join(', ')}</p>}
+                    {e.covers && <p className="mt-1 text-xs text-[var(--ss-faint)]">Covers: {e.covers.join(', ')}</p>}
                   </div>
                   {e.kind === 'snapshot' && confirmId !== e.id && (
                     <button type="button" className="btn-ghost px-3 py-1.5 text-sm" onClick={() => setConfirmId(e.id)} disabled={busy}>Roll back to this</button>

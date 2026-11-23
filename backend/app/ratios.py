@@ -29,7 +29,11 @@ from pydantic import BaseModel, Field, computed_field
 
 from .plans import get_plan
 
-DATA_DIR = Path(os.environ.get("SHORTSAGE_RATIOS_DATA_DIR", "")) or Path(__file__).resolve().parent.parent / "data"
+_DATA_DIR_ENV = os.environ.get("SHORTSAGE_RATIOS_DATA_DIR")
+# None-aware form: never build a Path from a possibly-empty env
+# value with an `or` fallback — an empty-string Path is truthy, so
+# it would win over the fallback and resolve CWD-relative.
+DATA_DIR = Path(_DATA_DIR_ENV) if _DATA_DIR_ENV else Path(__file__).resolve().parent.parent / "data"
 RATIOS_PATH = DATA_DIR / "ratios.json"
 CLIP_RATIOS_PATH = DATA_DIR / "clip_ratios.json"
 

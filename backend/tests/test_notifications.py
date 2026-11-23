@@ -55,7 +55,40 @@ PORT = 8155
 FAKE_GW_PORT = 8156
 BASE = f"http://127.0.0.1:{PORT}"
 FAKE_GW = f"http://127.0.0.1:{FAKE_GW_PORT}"
-ADMIN = {"X-Admin-Token": "test123"}
+ADMIN_TOKEN = "test123"
+# Admin auth is cookie-only (D1): ADMIN gains the session cookie
+# from admin_login() once the server is up — never an X-Admin-Token
+# header (that path is gone).
+ADMIN = {}
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password. The server
+    writes it to SHORTSAGE_ADMIN_DATA_DIR on first start."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
 
 passed = 0
 failed = 0
@@ -192,7 +225,7 @@ class FakeGateway(BaseHTTPRequestHandler):
             except Exception:
                 body = {}
             receipt = str(body.get("receipt") or "x")
-            return self._json(200, {"id": f"rzp_{receipt}", "amount": body.get("amount", 29900),
+            return self._json(200, {"id": f"rzp_{receipt}", "amount": body.get("amount", 79900),
                                     "currency": body.get("currency", "INR"), "status": "created"})
         return self._json(404, {"error": "unknown fake endpoint"})
 
@@ -353,7 +386,7 @@ def main():
     kill_stale_server(PORT)
     shutil.copy(BACKEND / "data" / "plans.json", tmp_api / "plans.json")
     env = dict(os.environ)
-    env["ADMIN_TOKEN"] = "test123"
+    env["ADMIN_TOKEN"] = ADMIN_TOKEN
     env["SUPABASE_URL"] = ""
     env["SUPABASE_ANON_KEY"] = ""
     env["SUPABASE_SERVICE_KEY"] = ""
@@ -361,6 +394,8 @@ def main():
     env["SMTP_USER"] = ""
     env["SMTP_PASSWORD"] = ""
     env["SHORTSAGE_NOTIFICATIONS_DATA_DIR"] = str(tmp_api)
+    env["SHORTSAGE_ADMIN_DATA_DIR"] = str(tmp_api)
+    env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
     env["SHORTSAGE_BETA_DATA_DIR"] = str(tmp_api)
     env["SHORTSAGE_CREDITS_DATA_DIR"] = str(tmp_api)
     env["SHORTSAGE_SUBSCRIPTIONS_DATA_DIR"] = str(tmp_api)
@@ -407,6 +442,22 @@ def main():
                 os.replace(tmp_p, tok_path)
         except Exception as e:  # noqa: BLE001
             print(f"  (token cleanup skipped: {e})")
+        try:
+            # The referee must also leave the verified list: since the
+            # referral fix, an already-verified referee is paid at
+            # apply time, so a leftover verified entry would make the
+            # verify-email step find nothing left to pay.
+            dev_path = BACKEND / "data" / "devices.json"
+            if dev_path.exists():
+                store = json.loads(dev_path.read_text())
+                verified = store.get("verified_emails", [])
+                if u_referee in verified:
+                    store["verified_emails"] = [e for e in verified if e != u_referee]
+                    tmp_p = dev_path.with_suffix(".tmp")
+                    tmp_p.write_text(json.dumps(store, indent=2))
+                    os.replace(tmp_p, dev_path)
+        except Exception as e:  # noqa: BLE001
+            print(f"  (devices cleanup skipped: {e})")
 
     try:
         deadline = time.time() + 60
@@ -416,6 +467,7 @@ def main():
                 break
             time.sleep(1)
         check("api-health-200", code == 200, f"code={code}")
+        check("admin-login-cookie", admin_login())
 
         # ---- auth gates ----------------------------------------------------
         code, body = req("GET", "/api/notifications")
@@ -545,7 +597,7 @@ def main():
               has_title(u_plan, "Studio Pro", "plan"), json.dumps(inbox(u_plan))[:300])
         code, body = req("POST", f"/api/admin/users/{u_plan}/cancel", headers=ADMIN)
         check("api-hook-plan-cancel-notify",
-              code == 200 and has_title(u_plan, "Starter", "plan"), f"{code} {body}")
+              code == 200 and has_title(u_plan, "Free", "plan"), f"{code} {body}")
 
         # ---- job-done hook: upload + analysis -------------------------------
         u_job = "notify-job@shortsage.test"
@@ -559,6 +611,18 @@ def main():
                   for n in inbox(u_job)), json.dumps(inbox(u_job))[:300])
         code, an = req("POST", f"/api/projects/{pid}/analyze", email=u_job)
         job = wait_job((an.get("job") or {}).get("id", ""), u_job, timeout=300)
+        if job.get("status") == "failed" and "Transcription timed out" in (job.get("error") or ""):
+            # Contended-VM flake, not an app bug: faster-whisper decode
+            # exceeded the server's 120 s transcription budget while
+            # other suites were running (the decode timeout itself
+            # fired honestly — see the job error). The app says
+            # "please retry", and the failed job's weekly reserve was
+            # released, so retry once on exactly this error. (The
+            # failed attempt also leaves an "Analysis complete failed"
+            # notification; the check below still looks for the exact
+            # "Analysis complete" title from the retry.)
+            code, an = req("POST", f"/api/projects/{pid}/analyze", email=u_job)
+            job = wait_job((an.get("job") or {}).get("id", ""), u_job, timeout=300)
         check("api-hook-job-analyze-done", job.get("status") == "done", json.dumps(job)[:300])
         task_notes = [n for n in inbox(u_job) if n["type"] == "task"]
         task_titles = [n["title"] for n in task_notes]
@@ -580,7 +644,7 @@ def main():
                        {"gateway": "razorpay", "plan_slug": "creator", "billing": "monthly"},
                        email=email)
 
-        def rzp_webhook(order, payment_id, amount=29900):
+        def rzp_webhook(order, payment_id, amount=79900):
             payload = {"event": "payment.captured",
                        "payload": {"payment": {"entity": {
                            "id": payment_id, "order_id": order["gateway_order_id"],

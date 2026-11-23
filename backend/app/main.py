@@ -2,18 +2,25 @@
 
 Auth is REAL: register/login/Google go to Supabase Auth (see
 backend/app/supabase_auth.py). No login is ever faked. Plans/health/version
-are real and read from backend/data/plans.json. Admin edits require
-X-Admin-Token matching ADMIN_TOKEN; if no ADMIN_TOKEN is set, admin
-endpoints return 501 honestly instead of allowing silent edits.
+are real and read from backend/data/plans.json. Admin edits require the
+HttpOnly session cookie set by POST /api/admin/login — there is no
+X-Admin-Token header path anywhere; if no ADMIN_TOKEN is set (the
+session-signing secret), admin endpoints return 501 honestly instead
+of allowing silent edits.
 """
+import json
 import logging
 import os
+import threading
 import uuid
+from pathlib import Path
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
+from pydantic import BaseModel, Field
 
 from . import admin_audit as admin_audit_mod
 from . import admin_auth as admin_auth_mod
@@ -22,6 +29,8 @@ from . import admin_users as admin_users_mod
 from . import alerts as alerts_mod
 from . import anticheat as anticheat_mod
 from . import ai_providers as ai_providers_mod
+from . import billing_settings as billing_settings_mod
+from . import razorpay_billing as razorpay_mod
 from . import custom_ai as custom_ai_mod
 from . import analysis as analysis_mod
 from . import auth_methods as auth_methods_mod
@@ -29,10 +38,12 @@ from . import terms_agreement as terms_agreement_mod
 from . import auth_password as auth_password_mod
 from . import beta as beta_mod
 from . import captions as captions_mod
+from . import caption_style as caption_style_mod
+from . import virality as virality_mod
 from . import clip_duration as clip_duration_mod
 from . import credits as credits_mod
-from . import emergency as emergency_mod
 from . import flags as flags_mod
+from . import job_timings as job_timings_mod
 from . import password_reset as password_reset_mod
 from . import pages as pages_mod
 from . import payments as payments_mod
@@ -42,21 +53,29 @@ from . import devices as devices_mod
 from . import email as email_mod
 from . import maintenance as maintenance_mod
 from . import notifications as notifications_mod
+from . import offers as offers_mod
 from . import progress as progress_mod
 from . import projects as projects_mod
 from . import queue as queue_mod
 from . import rate_limits as rate_limits_mod
 from . import ratios as ratios_mod
 from . import render as render_mod
+from . import clip_clean as clip_clean_mod
 from . import clips_editor as clips_editor_mod
 from . import combine as combine_mod
 from . import connections as connections_mod
+from . import filler_words as filler_words_mod
+from . import publish_jobs as publish_jobs_mod
+from . import publish_settings as publish_settings_mod
+from . import contact as contact_mod
 from . import referrals as referrals_mod
 from . import security as security_mod
 from . import storage as storage_mod
 from . import storage_sweep as storage_sweep_mod
 from . import storage_usage as storage_usage_mod
 from . import subscriptions as subscriptions_mod
+from . import topups as topups_mod
+from . import usage_limits as usage_limits_mod
 from . import supabase_auth as supabase_auth_mod
 from . import uploads as uploads_mod
 from . import versions as versions_mod
@@ -65,11 +84,16 @@ from . import youtube_publish as youtube_publish_mod
 from . import instagram_publish as instagram_publish_mod
 from . import facebook_publish as facebook_publish_mod
 from . import tiktok_publish as tiktok_publish_mod
+from . import meta_graph as meta_graph_mod
+from . import meta_oauth as meta_oauth_mod
+from . import signed_urls as signed_urls_mod
+from . import instagram_graph as instagram_graph_mod
+from . import facebook_graph as facebook_graph_mod
 from . import live_watch as live_watch_mod
 from . import turnstile as turnstile_mod
 from . import social_links as social_links_mod
 from . import user_bans as user_bans_mod
-from .emergency import EmergencyMiddleware, EmergencySettings, EmergencyUpdate, LockdownRequest
+from . import user_watermark as user_watermark_mod
 from .maintenance import MaintenanceMiddleware, MaintenanceSettings, MaintenanceUpdate
 from .rate_limits import RateLimitMiddleware, RateLimitsUpdate
 from .ratios import RatioUpdate, VideoRatio
@@ -143,11 +167,19 @@ from .schemas import (
     YoutubeClientRequest,
     YoutubeExchangeRequest,
     YoutubePublishRequest,
+    CleanClipRequest,
+    FillerWordsUpdate,
+    PublishSettingsUpdate,
     InstagramPublishRequest,
     FacebookPublishRequest,
     TiktokClientRequest,
     TiktokExchangeRequest,
     TiktokPublishRequest,
+    MetaClientRequest,
+    MetaExchangeRequest,
+    MetaSelectPageRequest,
+    PublishRequest,
+    RescheduleRequest,
     SocialLinksUpdate,
 )
 
@@ -167,6 +199,13 @@ app = FastAPI(title=f"{APP_NAME} API", version=VERSION)
 # (test suites run with it off).
 storage_sweep_mod.ensure_started()
 
+# Razorpay Subscriptions (razorpay_billing.py) needs no daemon: the
+# gateway charges on its own schedule and the backend only reacts to
+# verified webhooks. The downgrade job (users whose period ended
+# with no renewal) runs from POST /api/admin/razorpay/run-downgrades
+# and from the nightly sweeper — on the free Render tier a real
+# scheduler (or the paid host) is needed for guaranteed runs.
+
 # Phase 8A — Live Watch (watch-only): router + boot sweep. The sweep
 # marks sessions left `watching` by a restart as `interrupted` and
 # settles their credits; watches never auto-resume.
@@ -178,15 +217,13 @@ versions_mod.record_build(VERSION, PHASE)
 
 # Middleware order (last added runs FIRST, so execution order is the
 # reverse of the adds below): CORS (outermost) -> SecurityHeaders
-# (headers on every response, incl. 429/503) -> Emergency (intrusion
-# detection + lockdown 503 on mutating calls) -> Maintenance (503
+# (headers on every response, incl. 429/503) -> Maintenance (503
 # short-circuit while updating) -> RateLimit -> route. CORS stays
 # outermost so a browser fetch still sees its headers on an error
 # response instead of a CORS error. See rate_limits.py / security.py /
-# maintenance.py / emergency.py.
+# maintenance.py.
 app.add_middleware(RateLimitMiddleware)
 app.add_middleware(MaintenanceMiddleware)
-app.add_middleware(EmergencyMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
 
 app.add_middleware(
@@ -203,6 +240,60 @@ app.add_middleware(
 )
 
 
+ADMIN_SESSION_COOKIE = "shortsage-admin"
+
+
+def _allowed_admin_origins() -> set[str]:
+    """Origins allowed to make cookie-authenticated admin requests:
+    exactly CORS_ORIGINS (same env, same default as the CORS
+    middleware) as scheme://netloc, lowercased. "*" allows any."""
+    origins = {
+        o.strip().lower()
+        for o in os.getenv("CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(",")
+        if o.strip()
+    }
+    if "*" in origins:
+        return {"*"}
+    parsed = set()
+    for origin in origins:
+        p = urlparse(origin)
+        if p.scheme and p.netloc:
+            parsed.add(f"{p.scheme}://{p.netloc}")
+    return parsed
+
+
+def _admin_origin_allowed(request: Request) -> bool:
+    """CSRF guard for the admin session cookie (M2). The cookie is
+    Secure + SameSite=None + allow_credentials, so a cross-site page
+    could otherwise ride the admin's browser session. A request is
+    allowed when it carries no Origin/Referer at all (a non-browser
+    client such as curl or a test — CSRF needs a browser sending the
+    cookie automatically) or when every Origin/Referer it carries
+    matches CORS_ORIGINS. A foreign Origin/Referer is refused."""
+    allowed = _allowed_admin_origins()
+    if "*" in allowed:
+        return True
+    for header in (request.headers.get("origin"), request.headers.get("referer")):
+        if not header:
+            continue
+        p = urlparse(header)
+        if not p.scheme or not p.netloc:
+            return False
+        if f"{p.scheme}://{p.netloc}".lower() not in allowed:
+            return False
+    return True
+
+
+def _enforce_admin_csrf(request: Request) -> None:
+    """Refuse a state-changing admin request from a foreign origin
+    (403). Safe methods (GET/HEAD/OPTIONS) never change state, so
+    they are not checked."""
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return
+    if not _admin_origin_allowed(request):
+        raise HTTPException(status_code=403, detail="Cross-origin admin request refused.")
+
+
 def auth_configured() -> bool:
     return bool(
         os.getenv("SUPABASE_URL")
@@ -215,31 +306,39 @@ def _not_configured() -> HTTPException:
     return HTTPException(status_code=501, detail="Auth not configured — set Supabase keys (SUPABASE_URL and SUPABASE_SERVICE_KEY) in the backend environment.")
 
 
-def require_admin(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> None:
-    """Admin gate: the header must match ADMIN_TOKEN, OR be a valid
-    admin session token from POST /api/admin/login (the separate admin
-    login page). No token configured -> 501 (honest, never an open
-    admin). Wrong token -> 401."""
-    expected = os.getenv("ADMIN_TOKEN")
-    if not expected:
+def require_admin(request: Request) -> str:
+    """Admin gate, cookie-only (D1): the request must carry a valid
+    admin session in the HttpOnly cookie set by POST /api/admin/login.
+    There is NO header path — no X-Admin-Token, no raw ADMIN_TOKEN.
+    Returns the signed-in admin's email (for the audit log). No
+    ADMIN_TOKEN configured -> 501 (honest, never an open admin).
+    Missing/invalid/expired/revoked session -> 401. A state-changing
+    request from a foreign Origin/Referer -> 403 (CSRF guard)."""
+    if not os.getenv("ADMIN_TOKEN"):
         raise HTTPException(status_code=501, detail="Admin access is not configured — set ADMIN_TOKEN in the backend environment.")
-    if x_admin_token and x_admin_token == expected:
-        return
-    if x_admin_token and admin_auth_mod.verify_admin_session(x_admin_token):
-        return
-    raise HTTPException(status_code=401, detail="Admin token missing or invalid.")
+    if request is None:
+        raise HTTPException(status_code=401, detail="Admin sign-in required.")
+    _enforce_admin_csrf(request)
+    email = _admin_session_email(request)
+    if not email:
+        raise HTTPException(status_code=401, detail="Admin sign-in required.")
+    return email
 
 
-def _admin_email(x_admin_token: str | None) -> str:
-    """Who an admin action is attributed to in the audit log: the
-    signed-in admin's email when the request carries a session token
-    from POST /api/admin/login, else "admin" (the raw ADMIN_TOKEN
-    carries no identity)."""
-    if x_admin_token:
-        email = admin_auth_mod.verify_admin_session(x_admin_token)
-        if email:
-            return email
-    return "admin"
+def _admin_session_email(request: Request) -> str | None:
+    """Best-effort admin email from the session cookie: the signed-in
+    admin's email when the cookie holds a valid, unexpired,
+    not-revoked session, else None. Never raises — callers that only
+    need to know 'is this an admin request' use this."""
+    if request is None:
+        return None
+    token = request.cookies.get(ADMIN_SESSION_COOKIE)
+    if not token:
+        return None
+    try:
+        return admin_auth_mod.verify_admin_session(token)
+    except Exception:  # noqa: BLE001 - an unreadable session is "not admin"
+        return None
 
 
 def _identity_email(
@@ -302,14 +401,27 @@ def _signed_in_email(authorization: str | None, x_user_email: str | None = None)
     return None
 
 
-def _admin_token_valid(x_admin_token: str | None) -> bool:
-    """True when the header is the raw ADMIN_TOKEN or a valid admin
-    session token. No error is raised — callers decide what to do
-    when the token is absent or wrong."""
-    expected = os.getenv("ADMIN_TOKEN")
-    if x_admin_token and expected and x_admin_token == expected:
-        return True
-    return bool(x_admin_token and admin_auth_mod.verify_admin_session(x_admin_token))
+def _check_clip_owner(project: dict | None, user_email: str | None) -> None:
+    """A signed-in user may only clean or publish clips from their
+    own projects. A project with no recorded owner (old projects)
+    and a pure admin call (no signed-in user) are not blocked —
+    the admin's own fallback is the owner connection."""
+    if not user_email or project is None:
+        return
+    owner = (project.get("user_email") or "").strip().lower()
+    if owner and owner != user_email.strip().lower():
+        raise HTTPException(status_code=403, detail="This clip belongs to another account.")
+
+
+def _admin_token_valid(request: Request) -> bool:
+    """True when the request carries a valid admin session cookie.
+    No error is raised — callers decide what to do when the caller
+    is not an admin. A cross-site request never counts as admin
+    (CSRF: a foreign Origin must not ride the admin's cookie into
+    the owner's-connection fallback on publish endpoints)."""
+    if not _admin_origin_allowed(request):
+        return False
+    return _admin_session_email(request) is not None
 
 
 def _enforce_not_banned(email: str | None) -> None:
@@ -425,7 +537,12 @@ def _validate_requested_plan(plan_slug: str | None) -> None:
 
 
 def _enforce_credits(email: str, minutes_needed: float, clips_needed: int) -> None:
-    """422 with a plain message when the user cannot afford the work."""
+    """422 with a plain message when the user cannot afford the work.
+    WEEKLY-ONLY: the monthly credits check is disabled — the weekly
+    limit in usage_limits.py is the only minute gate, so this is a
+    no-op."""
+    if credits_mod.weekly_only_limits():
+        return
     ok, message = credits_mod.check_available(email, minutes_needed, clips_needed)
     if not ok:
         raise HTTPException(status_code=422, detail=message)
@@ -441,13 +558,84 @@ def _enforce_flag(name: str) -> None:
 
 # --- Plans (public reads the same store admins edit) -----------------------
 
-@app.get("/api/plans", response_model=list[Plan])
-def list_plans() -> list[Plan]:
-    return load_plans()
+def _public_plan_dict(plan: Plan) -> dict:
+    """A plan as the PUBLIC API shows it: the stored plan minus the
+    hidden clip cap and every safety limit (2026-11-23 — those
+    values are admin-only and must never appear in a public
+    response, including GET /api/plans and GET /api/plans/{slug}),
+    and minus the retired weekly-only columns (daily_minutes and
+    the monthly/clips columns — kept in storage but unused and
+    never shown). Returned as a plain dict (no response_model) so
+    FastAPI cannot re-add the stripped fields from model defaults."""
+    data = plan.model_dump(mode="json")
+    for field in usage_limits_mod.HIDDEN_FIELDS:
+        data.pop(field, None)
+    for field in usage_limits_mod.DEPRECATED_PUBLIC_FIELDS:
+        data.pop(field, None)
+    return data
 
 
-@app.get("/api/plans/{slug}", response_model=Plan)
-def get_plan_by_slug(slug: str) -> Plan:
+def _reserve_credits_or_none(email: str, minutes: float, clips: int,
+                             reason: str, ref: str | None,
+                             multiplier: float = 1.0) -> dict | None:
+    """Weekly-only: the monthly credits reserve is disabled, so
+    this returns None (no hold is made — the minutes were already
+    charged once, at analyze, against the weekly limit). Legacy
+    (flag off): the real credits reserve. Callers must pass
+    reservation["id"] if reservation else None."""
+    if credits_mod.weekly_only_limits():
+        return None
+    return credits_mod.reserve(email, minutes, clips, reason=reason, ref=ref,
+                               multiplier=multiplier)
+
+
+@app.get("/api/plans")
+def list_plans(
+    request: Request,
+    country: str | None = None,
+    cf_ipcountry: str | None = Header(default=None, alias="CF-IPCountry"),
+    x_country: str | None = Header(default=None, alias="X-Country"),
+    x_user_email: str | None = Header(default=None, alias="X-User-Email"),
+    authorization: str | None = Header(default=None),
+) -> list[dict]:
+    # A "contact" plan has no list price: public_view() nulls its
+    # prices out so the pricing pages never advertise one. The admin
+    # endpoints return the stored plan with its anchor prices.
+    # STRICT CURRENCY RULE: the public endpoint returns ONLY the
+    # caller's currency — the other currency's price fields are
+    # nulled out, so the browser literally cannot render the wrong
+    # currency (Indian visitors see only INR, foreign only USD).
+    # Currency resolution: locked country (signed-in) > the visitor's
+    # explicit region choice (?country=) > IP geolocation > INR.
+    email = _signed_in_email(authorization, x_user_email)
+    client_ip = request.client.host if request.client else None
+    resolved = country_mod.resolve_currency(email=email, country_param=country,
+                                            cf_ipcountry=cf_ipcountry, x_country=x_country,
+                                            client_ip=client_ip)
+    currency = resolved["currency"]
+    out: list[dict] = []
+    for p in load_plans():
+        view = p.public_view()
+        if currency == "INR":
+            view = view.model_copy(update={
+                "price_monthly_usd_cents": None, "price_yearly_total_usd_cents": None})
+        else:
+            view = view.model_copy(update={
+                "price_monthly_inr_paise": None, "price_yearly_total_inr_paise": None})
+        out.append(_public_plan_dict(view))
+    return out
+
+
+@app.get("/api/plans/{slug}")
+def get_plan_by_slug(
+    slug: str,
+    request: Request,
+    country: str | None = None,
+    cf_ipcountry: str | None = Header(default=None, alias="CF-IPCountry"),
+    x_country: str | None = Header(default=None, alias="X-Country"),
+    x_user_email: str | None = Header(default=None, alias="X-User-Email"),
+    authorization: str | None = Header(default=None),
+) -> dict:
     # Identifier allowlist (security.py): a slug with quotes/SQL in it
     # is invalid input (422), never a lookup — it can never reach a query.
     try:
@@ -457,18 +645,210 @@ def get_plan_by_slug(slug: str) -> Plan:
     plan = get_plan(slug)
     if plan is None:
         raise HTTPException(status_code=404, detail=f"Unknown plan: {slug}.")
-    return plan
+    # Same strict-currency nulling as the list endpoint (see above).
+    email = _signed_in_email(authorization, x_user_email)
+    client_ip = request.client.host if request.client else None
+    resolved = country_mod.resolve_currency(email=email, country_param=country,
+                                            cf_ipcountry=cf_ipcountry, x_country=x_country,
+                                            client_ip=client_ip)
+    view = plan.public_view()
+    if resolved["currency"] == "INR":
+        view = view.model_copy(update={
+            "price_monthly_usd_cents": None, "price_yearly_total_usd_cents": None})
+    else:
+        view = view.model_copy(update={
+            "price_monthly_inr_paise": None, "price_yearly_total_inr_paise": None})
+    return _public_plan_dict(view)
+
+
+# --- Billing display settings (GST line) -----------------------------------
+
+@app.get("/api/billing/settings")
+def billing_settings() -> dict:
+    """Public billing display settings: the GST line the pricing
+    pages and the order summary show ("GST included" / "GST extra").
+    No secrets, no prices — safe to call without signing in."""
+    settings = billing_settings_mod.get_billing_settings()
+    return {"gst_mode": settings["gst_mode"], "gst_text": billing_settings_mod.get_gst_text()}
+
+
+class BillingSettingsUpdate(BaseModel):
+    gst_mode: str | None = None
+
+
+@app.patch("/api/admin/billing/settings")
+def admin_update_billing_settings(body: BillingSettingsUpdate, request: Request) -> dict:
+    """Admin: set the GST display mode ("included" or "extra").
+    Audit-logged; an invalid value is a 422."""
+    admin_email = require_admin(request)
+    try:
+        settings = billing_settings_mod.set_billing_settings({"gst_mode": body.gst_mode})
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    admin_audit_mod.log_admin_event(
+        "billing_settings_updated", f"GST display set to '{settings['gst_mode']}'.", admin_email)
+    return {"gst_mode": settings["gst_mode"], "gst_text": billing_settings_mod.get_gst_text()}
+
+
+# --- Virality score weights (admin config) ---------------------------------
+# The combined virality_score is calculated on the server from the
+# three sub-scores with these weights (default 40/30/30). The public
+# GET is safe (weights are not secret); only an admin can change them.
+
+class ViralityWeightsUpdate(BaseModel):
+    hook: float | None = None
+    context: float | None = None
+    engagement: float | None = None
+
+
+@app.get("/api/virality/weights")
+def virality_weights() -> dict:
+    """Current virality weights (hook / context / engagement)."""
+    return {"weights": virality_mod.get_weights()}
+
+
+@app.get("/api/admin/virality/weights")
+def admin_virality_weights(request: Request) -> dict:
+    require_admin(request)
+    return {"weights": virality_mod.get_weights()}
+
+
+@app.patch("/api/admin/virality/weights")
+def admin_update_virality_weights(body: ViralityWeightsUpdate, request: Request) -> dict:
+    """Admin: set the virality weights. They must be 0-100 each and
+    add up to 100 — anything else is a 422. Audit-logged."""
+    admin_email = require_admin(request)
+    current = virality_mod.get_weights()
+    merged = {**current, **{k: v for k, v in body.model_dump().items() if v is not None}}
+    try:
+        weights = virality_mod.set_weights(merged)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    admin_audit_mod.log_admin_event(
+        "virality_weights_updated",
+        f"Virality weights set to hook={weights['hook']:g} context={weights['context']:g} engagement={weights['engagement']:g}.",
+        admin_email)
+    return {"weights": weights}
+
+
+# --- Caption style (admin defaults) ----------------------------------------
+# The animated word-highlight caption defaults. The public GET is
+# safe (style is not secret); only an admin can change the defaults.
+# A clip can override the style for one re-render (restyle endpoint).
+
+class CaptionStyleUpdate(BaseModel):
+    max_words_per_line: int | None = None
+    font_size: int | None = None
+    text_color: str | None = None
+    highlight_color: str | None = None
+    outline: int | None = None
+    shadow: int | None = None
+    background_box: bool | None = None
+    position: str | None = None
+    animation: str | None = None
+
+
+@app.get("/api/caption-style")
+def caption_style() -> dict:
+    """Current caption style defaults + whether word-highlight
+    captions are enabled (server flag)."""
+    return {**caption_style_mod.get_caption_style(),
+            "word_captions_enabled": flags_mod.is_enabled("word_captions"),
+            "virality_enabled": flags_mod.is_enabled("virality")}
+
+
+@app.get("/api/admin/caption-style")
+def admin_caption_style(request: Request) -> dict:
+    require_admin(request)
+    return caption_style_mod.get_caption_style()
+
+
+@app.patch("/api/admin/caption-style")
+def admin_update_caption_style(body: CaptionStyleUpdate, request: Request) -> dict:
+    """Admin: set the caption style defaults. Invalid values are a
+    422. Audit-logged."""
+    admin_email = require_admin(request)
+    updates = {k: v for k, v in body.model_dump().items() if v is not None}
+    try:
+        style = caption_style_mod.set_caption_style(updates)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    admin_audit_mod.log_admin_event(
+        "caption_style_updated",
+        f"Caption style defaults updated ({', '.join(f'{k}={v}' for k, v in updates.items())}).",
+        admin_email)
+    return style
+
+
+# --- Cost test (benchmark + timing report) ----------------------------------
+# The processing worker records the measured duration of every stage
+# of every job (see job_timings.py). This page is the admin's view of
+# it: average server seconds per video minute (overall and by
+# transcription model), CPU/RAM during jobs, monthly capacity from
+# the server size, and the resulting cost per processing minute
+# against each plan's price per minute. Only an admin can read or
+# change it; the settings change is audit-logged.
+
+class CostTestSettingsUpdate(BaseModel):
+    monthly_server_cost: float | None = None
+    monthly_ai_cost: float | None = None
+    cost_currency: str | None = None
+    server_cores: int | None = None
+    usable_percent: float | None = None
+
+
+@app.get("/api/admin/cost-test")
+def admin_cost_test(request: Request) -> dict:
+    """Admin: the benchmark summary — averages, capacity, cost per
+    processing minute and the per-plan comparison, plus recent jobs."""
+    require_admin(request)
+    return job_timings_mod.cost_summary()
+
+
+@app.patch("/api/admin/cost-test/settings")
+def admin_update_cost_test_settings(body: CostTestSettingsUpdate, request: Request) -> dict:
+    """Admin: set the cost-test inputs (monthly server cost, monthly
+    AI cost, currency, server cores, usable percent). Invalid values
+    are a 422. Audit-logged."""
+    admin_email = require_admin(request)
+    updates = {k: v for k, v in body.model_dump().items() if v is not None}
+    try:
+        settings = job_timings_mod.set_settings(updates)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    admin_audit_mod.log_admin_event(
+        "cost_test_settings_updated",
+        f"Cost test settings updated ({', '.join(f'{k}={v}' for k, v in updates.items())}).",
+        admin_email)
+    return {"settings": settings}
+
+
+@app.get("/api/admin/cost-test/jobs")
+def admin_cost_test_jobs(request: Request, limit: int = 50) -> dict:
+    """Admin: job timing records, newest first."""
+    require_admin(request)
+    return {"jobs": job_timings_mod.list_timings(limit=limit)}
+
+
+@app.get("/api/admin/job-timings/{job_id}")
+def admin_job_timing(job_id: str, request: Request) -> dict:
+    """Admin: one job's timing record (every stage, totals, CPU/RAM)."""
+    require_admin(request)
+    record = job_timings_mod.get_timing(job_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="No timing record for this job.")
+    return record
 
 
 @app.get("/api/admin/plans", response_model=list[Plan])
-def admin_list_plans(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> list[Plan]:
-    require_admin(x_admin_token)
+def admin_list_plans(request: Request) -> list[Plan]:
+    require_admin(request)
     return load_plans()
 
 
 @app.patch("/api/admin/plans/{slug}", response_model=Plan)
-def admin_update_plan(slug: str, body: PlanUpdate, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> Plan:
-    require_admin(x_admin_token)
+def admin_update_plan(slug: str, body: PlanUpdate, request: Request) -> Plan:
+    admin_email = require_admin(request)
     try:
         security_mod.validate_code(slug, "plan slug")
     except ValueError as e:
@@ -476,22 +856,25 @@ def admin_update_plan(slug: str, body: PlanUpdate, x_admin_token: str | None = H
     # Phase 6: snapshot the current settings BEFORE the change, so
     # rollback can restore the previous known-good state.
     versions_mod.snapshot(f"Before plan change: {slug}")
-    updated = update_plan(slug, body)
+    try:
+        updated = update_plan(slug, body)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
     if updated is None:
         raise HTTPException(status_code=404, detail=f"Unknown plan: {slug}.")
     logger.info("Admin updated plan %s", slug)
     changed = ", ".join(sorted(body.model_dump(exclude_unset=True))) or "no fields"
-    admin_audit_mod.log_admin_event("plan_updated", f"Plan {slug} updated ({changed}).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("plan_updated", f"Plan {slug} updated ({changed}).", admin_email)
     return updated
 
 
 @app.post("/api/admin/plans", response_model=Plan, status_code=201)
-def admin_create_plan(body: PlanCreate, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> Plan:
+def admin_create_plan(body: PlanCreate, request: Request) -> Plan:
     """Create a plan. Duplicate slug -> 409, malformed slug -> 422
     (identifier allowlist), missing/negative fields -> 422 (pydantic).
     Writes an audit row; the new plan shows in GET /api/admin/plans
     and on the public pricing page immediately."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     try:
         security_mod.validate_code(body.slug, "plan slug")
     except ValueError as e:
@@ -501,21 +884,24 @@ def admin_create_plan(body: PlanCreate, x_admin_token: str | None = Header(defau
     # Phase 6: snapshot the current settings BEFORE the change, so
     # rollback can restore the previous known-good state.
     versions_mod.snapshot(f"Before plan create: {body.slug}")
-    created = create_plan(body)
+    try:
+        created = create_plan(body)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
     if created is None:  # lost a race with another create of the same slug
         raise HTTPException(status_code=409, detail=f"A plan with slug '{body.slug}' already exists.")
     logger.info("Admin created plan %s", body.slug)
-    admin_audit_mod.log_admin_event("plan_created", f"Plan {body.slug} ({body.name}) created.", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("plan_created", f"Plan {body.slug} ({body.name}) created.", admin_email)
     return created
 
 
 @app.delete("/api/admin/plans/{slug}", response_model=Plan)
-def admin_delete_plan(slug: str, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> Plan:
+def admin_delete_plan(slug: str, request: Request) -> Plan:
     """Delete a plan — only when nobody is subscribed to it. With
     subscribers the delete is REFUSED (409) naming the subscriber
     count and pointing the admin at POST /api/admin/users/{email}/plan
     to move them first. Unknown slug -> 404. Writes an audit row."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     try:
         security_mod.validate_code(slug, "plan slug")
     except ValueError as e:
@@ -540,8 +926,91 @@ def admin_delete_plan(slug: str, x_admin_token: str | None = Header(default=None
     if deleted is None:  # lost a race with another delete of the same slug
         raise HTTPException(status_code=404, detail=f"Unknown plan: {slug}.")
     logger.info("Admin deleted plan %s", slug)
-    admin_audit_mod.log_admin_event("plan_deleted", f"Plan {slug} ({plan.name}) deleted.", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("plan_deleted", f"Plan {slug} ({plan.name}) deleted.", admin_email)
     return deleted
+
+
+# --- Contact form (Business / "contact" plans) ---------------------------
+
+@app.post("/api/contact", response_model=contact_mod.ContactSubmission, status_code=201)
+def submit_contact(body: contact_mod.ContactCreate) -> contact_mod.ContactSubmission:
+    """Public contact form. Server-validated (pydantic + email shape)
+    and rate-limited ("contact" rule: 5/hour per IP). The submission
+    is saved and the success message returned even when the admin
+    notification email fails — email is best-effort only (SMTP is
+    out of scope); the admin also gets an in-app notification."""
+    ok, detail = contact_mod.validate_create(body)
+    if not ok:
+        raise HTTPException(status_code=422, detail=detail)
+    sub = contact_mod.create_submission(body)
+    contact_mod.notify_admin_of_submission(sub)
+    return sub
+
+
+@app.get("/api/admin/contact", response_model=list[contact_mod.ContactSubmission])
+def admin_list_contact(request: Request) -> list[contact_mod.ContactSubmission]:
+    require_admin(request)
+    return contact_mod.list_submissions()
+
+
+@app.patch("/api/admin/contact/{submission_id}", response_model=contact_mod.ContactSubmission)
+def admin_mark_contact_replied(submission_id: str, request: Request) -> contact_mod.ContactSubmission:
+    """Mark a contact submission as replied. Unknown id -> 404."""
+    admin_email = require_admin(request)
+    sub = contact_mod.mark_replied(submission_id)
+    if sub is None:
+        raise HTTPException(status_code=404, detail=f"Unknown contact submission: {submission_id}.")
+    admin_audit_mod.log_admin_event("contact_replied", f"Contact submission {submission_id} marked as replied.", admin_email)
+    return sub
+
+
+# --- Offers (server-side, admin-configurable) ------------------------------
+# The launch offer (buy one year, get the first month free) is defined
+# here in the server store and applied at order creation
+# (payments.py) — the client never sends an amount or an offer id.
+
+@app.get("/api/offers")
+def list_active_offers() -> list[dict]:
+    """Public: the offers live right now. The pricing page shows the
+    "First month free" badge only while an offer is active."""
+    return [offers_mod.public_offer(o) for o in offers_mod.active_offers()]
+
+
+@app.get("/api/admin/offers", response_model=list[offers_mod.Offer])
+def admin_list_offers(request: Request) -> list[offers_mod.Offer]:
+    """Admin: every offer, active or not, with its enable flag and
+    end date."""
+    require_admin(request)
+    return offers_mod.list_offers()
+
+
+@app.post("/api/admin/offers", response_model=offers_mod.Offer, status_code=201)
+def admin_create_offer(body: offers_mod.OfferCreate, request: Request) -> offers_mod.Offer:
+    """Admin: create an offer. A duplicate id -> 422."""
+    admin_email = require_admin(request)
+    try:
+        offer = offers_mod.create_offer(body)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    admin_audit_mod.log_admin_event("offer_created", f"Offer {offer['id']} created.", admin_email)
+    return offer
+
+
+@app.patch("/api/admin/offers/{offer_id}", response_model=offers_mod.Offer)
+def admin_update_offer(offer_id: str, body: offers_mod.OfferUpdate, request: Request) -> offers_mod.Offer:
+    """Admin: change an offer — name, description, enabled, end
+    date, and the discount itself (months_free / percent). Unknown
+    id -> 404; a bad discount value -> 422 (nothing is stored)."""
+    admin_email = require_admin(request)
+    try:
+        offer = offers_mod.update_offer(offer_id, body)
+    except ValueError as e:
+        if str(e).startswith("Unknown offer"):
+            raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    changed = ", ".join(sorted(body.model_dump(exclude_unset=True))) or "no fields"
+    admin_audit_mod.log_admin_event("offer_updated", f"Offer {offer_id} updated ({changed}).", admin_email)
+    return offer
 
 
 # --- Watermark: burned-in at render, text + logo separately toggled ---
@@ -554,44 +1023,120 @@ def watermark_settings(plan_slug: str | None = None) -> WatermarkPublicSettings:
 
 
 @app.get("/api/admin/watermark", response_model=WatermarkSettings)
-def admin_get_watermark(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> WatermarkSettings:
-    require_admin(x_admin_token)
+def admin_get_watermark(request: Request) -> WatermarkSettings:
+    require_admin(request)
     return watermark_mod.load_settings()
 
 
 @app.patch("/api/admin/watermark", response_model=WatermarkSettings)
 def admin_update_watermark(
-    body: WatermarkSettingsUpdate, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")
+    body: WatermarkSettingsUpdate, request: Request
 ) -> WatermarkSettings:
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     result = watermark_mod.update_settings(body)
     changed = ", ".join(sorted(body.model_dump(exclude_unset=True))) or "no fields"
-    admin_audit_mod.log_admin_event("watermark_updated", f"Watermark settings updated ({changed}).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("watermark_updated", f"Watermark settings updated ({changed}).", admin_email)
     return result
 
 
 @app.post("/api/admin/clips/{clip_id}/forensic")
 def admin_create_forensic(
-    clip_id: str, body: ForensicRequest, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")
+    clip_id: str, body: ForensicRequest, request: Request
 ) -> dict:
     """Generate + store the invisible forensic code for a clip.
     The code is only a code until the Phase 4 worker embeds its bits
     into the video (luma LSB) — ``embedded`` stays False until then."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     result = watermark_mod.record_forensic_code(clip_id, body.user_id)
-    admin_audit_mod.log_admin_event("forensic_code_created", f"Forensic code created for clip {clip_id} (user {body.user_id}).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("forensic_code_created", f"Forensic code created for clip {clip_id} (user {body.user_id}).", admin_email)
     return result
 
 
 @app.get("/api/admin/clips/{clip_id}/forensic")
 def admin_get_forensic(
-    clip_id: str, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")
+    clip_id: str, request: Request
 ) -> dict:
-    require_admin(x_admin_token)
+    require_admin(request)
     record = watermark_mod.get_forensic_code(clip_id)
     if record is None:
         raise HTTPException(status_code=404, detail=f"No forensic code stored for clip: {clip_id}.")
     return record
+
+
+# --- Your watermark: a paid user uploads THEIR OWN logo, and it REPLACES
+# the ShortSage mark on their clips (one mark only, same moving-logo
+# treatment). Free users keep the ShortSage watermark forced ON and
+# cannot upload or enable a custom logo. Every gate is server-side:
+# the plan is read from the live subscription, never from the client.
+
+@app.get("/api/me/watermark")
+def my_watermark(user_email: str = Depends(_identity_email)) -> dict:
+    """Current custom-watermark status for the signed-in user."""
+    return user_watermark_mod.get_status(user_email)
+
+
+@app.get("/api/me/watermark/logo")
+def my_watermark_logo(user_email: str = Depends(_identity_email)):
+    """The user's stored logo (transparent PNG), for the settings-page
+    preview. Only the owner can fetch it."""
+    path = user_watermark_mod.logo_path(user_email)
+    if path is None:
+        raise HTTPException(status_code=404, detail="No watermark logo uploaded yet.")
+    return FileResponse(path, media_type="image/png")
+
+
+@app.post("/api/me/watermark/logo")
+async def upload_my_watermark_logo(
+    file: UploadFile = File(...),
+    user_email: str = Depends(_identity_email),
+) -> dict:
+    """Upload (or replace) the user's own watermark logo. Paid plans
+    only — Free gets 403 with an upgrade hint. PNG/JPG only, max
+    2 MB, auto-converted to a transparent PNG; a file whose
+    background cannot be removed is rejected (422), never stored."""
+    status = user_watermark_mod.get_status(user_email)
+    if not status["can_upload"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Custom watermarks are available on paid plans. Upgrade to add your own watermark.",
+        )
+    if (file.content_type or "").lower() not in user_watermark_mod.ALLOWED_CONTENT_TYPES:
+        raise HTTPException(status_code=422, detail="Upload a PNG or JPG image.")
+    data = await file.read()
+    if len(data) > user_watermark_mod.MAX_LOGO_BYTES:
+        raise HTTPException(status_code=422, detail="Logo is too big — max 2 MB.")
+    if len(data) == 0:
+        raise HTTPException(status_code=422, detail="Uploaded file is empty.")
+    try:
+        png_bytes = user_watermark_mod.convert_upload_to_png(data)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    return user_watermark_mod.save_logo(user_email, png_bytes)
+
+
+@app.delete("/api/me/watermark/logo")
+def delete_my_watermark_logo(user_email: str = Depends(_identity_email)) -> dict:
+    """Remove the user's watermark logo (and disable it)."""
+    return user_watermark_mod.delete_logo(user_email)
+
+
+@app.patch("/api/me/watermark")
+def set_my_watermark(
+    body: user_watermark_mod.UserWatermarkUpdate,
+    user_email: str = Depends(_identity_email),
+) -> dict:
+    """Enable/disable the user's own watermark. Enabling is a paid
+    plan feature and needs an uploaded logo first."""
+    status = user_watermark_mod.get_status(user_email)
+    if body.enabled and not status["can_upload"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Custom watermarks are available on paid plans. Upgrade to add your own watermark.",
+        )
+    try:
+        return user_watermark_mod.set_enabled(user_email, body.enabled)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
 
 
 # --- Clip-count validation (max 20 per video, plan-dependent) --------------
@@ -618,16 +1163,16 @@ def list_ratios() -> list[VideoRatio]:
 
 
 @app.get("/api/admin/ratios", response_model=list[VideoRatio])
-def admin_list_ratios(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> list[VideoRatio]:
-    require_admin(x_admin_token)
+def admin_list_ratios(request: Request) -> list[VideoRatio]:
+    require_admin(request)
     return ratios_mod.load_ratios()
 
 
 @app.patch("/api/admin/ratios/{ratio_id}", response_model=VideoRatio)
 def admin_update_ratio(
-    ratio_id: str, body: RatioUpdate, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")
+    ratio_id: str, body: RatioUpdate, request: Request
 ) -> VideoRatio:
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     try:
         updated = ratios_mod.update_ratio(ratio_id, body)
     except ValueError as e:
@@ -635,7 +1180,7 @@ def admin_update_ratio(
     if updated is None:
         raise HTTPException(status_code=404, detail=f"Unknown video ratio: {ratio_id}.")
     changed = ", ".join(sorted(body.model_dump(exclude_unset=True))) or "no fields"
-    admin_audit_mod.log_admin_event("ratio_updated", f"Video ratio {ratio_id} updated ({changed}).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("ratio_updated", f"Video ratio {ratio_id} updated ({changed}).", admin_email)
     return updated
 
 
@@ -761,29 +1306,29 @@ def list_caption_languages() -> list[CaptionLanguage]:
 
 
 @app.get("/api/admin/captions/languages", response_model=list[CaptionLanguage])
-def admin_list_caption_languages(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> list[CaptionLanguage]:
-    require_admin(x_admin_token)
+def admin_list_caption_languages(request: Request) -> list[CaptionLanguage]:
+    require_admin(request)
     return captions_mod.load_languages()
 
 
 @app.post("/api/admin/captions/languages", response_model=CaptionLanguage, status_code=201)
 def admin_add_caption_language(
-    body: CaptionLanguageCreate, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")
+    body: CaptionLanguageCreate, request: Request
 ) -> CaptionLanguage:
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     try:
         added = captions_mod.add_language(body)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
-    admin_audit_mod.log_admin_event("caption_language_added", f"Caption language {body.code} ({body.name}) added.", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("caption_language_added", f"Caption language {body.code} ({body.name}) added.", admin_email)
     return added
 
 
 @app.patch("/api/admin/captions/languages/{code}", response_model=CaptionLanguage)
 def admin_update_caption_language(
-    code: str, body: CaptionLanguageUpdate, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")
+    code: str, body: CaptionLanguageUpdate, request: Request
 ) -> CaptionLanguage:
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     try:
         updated = captions_mod.update_language(code, body)
     except ValueError as e:
@@ -791,22 +1336,22 @@ def admin_update_caption_language(
     if updated is None:
         raise HTTPException(status_code=404, detail=f"Unknown caption language: {code}.")
     changed = ", ".join(sorted(body.model_dump(exclude_unset=True))) or "no fields"
-    admin_audit_mod.log_admin_event("caption_language_updated", f"Caption language {code} updated ({changed}).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("caption_language_updated", f"Caption language {code} updated ({changed}).", admin_email)
     return updated
 
 
 @app.delete("/api/admin/captions/languages/{code}")
 def admin_delete_caption_language(
-    code: str, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")
+    code: str, request: Request
 ) -> dict:
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     error = captions_mod.delete_language(code)
     if error:
         # Core/default/unknown all fail as 422 except unknown -> 404.
         if error.startswith("Unknown"):
             raise HTTPException(status_code=404, detail=error)
         raise HTTPException(status_code=422, detail=error)
-    admin_audit_mod.log_admin_event("caption_language_deleted", f"Caption language {captions_mod.normalise_code(code)} deleted.", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("caption_language_deleted", f"Caption language {captions_mod.normalise_code(code)} deleted.", admin_email)
     return {"detail": f"Caption language {captions_mod.normalise_code(code)} deleted."}
 
 
@@ -830,12 +1375,17 @@ def list_clip_captions(clip_id: str, user_email: str = Depends(_identity_email))
 
 @app.get("/api/geo/country")
 def geo_country(
+    request: Request,
     cf_ipcountry: str | None = Header(default=None, alias="CF-IPCountry"),
     x_country: str | None = Header(default=None, alias="X-Country"),
 ) -> dict:
-    """IP country (Cloudflare CF-IPCountry when present). Used only to
-    pre-fill the signup form — the user still picks the country once."""
-    return country_mod.detect_country(cf_ipcountry, x_country)
+    """Visitor country. Precedence: Cloudflare CF-IPCountry header >
+    X-Country header > server-side IP geolocation (cached 24h) >
+    unknown (the UI falls back to INR + a "Change region" link).
+    Used to pre-fill the signup form and to pick the display
+    currency for signed-out visitors."""
+    client_ip = request.client.host if request.client else None
+    return country_mod.detect_country(cf_ipcountry, x_country, client_ip)
 
 
 @app.get("/api/user/country")
@@ -883,11 +1433,11 @@ def patch_user_country(
 
 @app.post("/api/admin/users/{user_id}/country")
 def admin_set_user_country(
-    user_id: str, body: CountrySetRequest, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")
+    user_id: str, body: CountrySetRequest, request: Request
 ) -> dict:
     """Admin override — the only way to change a saved country.
     Audit-logged (see country_audit.log / audit_logs)."""
-    require_admin(x_admin_token)
+    require_admin(request)
     try:
         record = country_mod.admin_set_country(user_id, body.country)
     except ValueError as e:
@@ -1011,12 +1561,35 @@ def analyze_project(project_id: str, request: Request, x_user_email: str | None 
         raise HTTPException(status_code=404, detail=f"Project not found: {project_id}.")
     # Phase 6: analysis itself is free, but it is pointless (and
     # wasteful) when the user has no minutes or clips left to render
-    # anything with — 422 with a plain message.
+    # anything with — 422 with a plain message. Weekly-only: the
+    # monthly credits check is a no-op; the weekly check below is
+    # the gate.
     _enforce_credits(user_email, minutes_needed=0.01, clips_needed=1)
+    # Weekly usage limit (2026-11-23): video-too-long, storage and
+    # the weekly minute check, then reserve the video minutes under
+    # one lock. A re-analysis of a video that already has a
+    # transcript charges nothing (no new transcription), and a job
+    # already running for this project is reused without a second
+    # reserve.
+    usage_reservation = None
     try:
-        return analysis_mod.trigger_analysis(project_id, user_email=user_email)
+        usage_reservation = usage_limits_mod.check_and_reserve_for_analyze(user_email, project)
+    except usage_limits_mod.LimitError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail) from e
+    try:
+        result = analysis_mod.trigger_analysis(
+            project_id, user_email=user_email,
+            reserve_id=usage_reservation["reserve_id"] if usage_reservation else None)
     except ValueError as e:
+        if usage_reservation is not None:
+            usage_limits_mod.release_reserve(usage_reservation["reserve_id"])
         raise HTTPException(status_code=422, detail=str(e)) from e
+    if usage_reservation is not None and result.get("reused"):
+        # A job started between the reserve and the trigger — the
+        # reused job already carries its own reserve, so this one
+        # was never needed; release it instead of orphaning it.
+        usage_limits_mod.release_reserve(usage_reservation["reserve_id"])
+    return result
 
 
 @app.get("/api/projects/{project_id}/analysis")
@@ -1050,7 +1623,11 @@ def update_highlights(project_id: str, body: HighlightsUpdateRequest, user_email
     if analysis is None:
         raise HTTPException(status_code=404, detail="This project has not been analysed yet.")
     plan = _effective_plan(user_email)
-    max_clips = plan.clips_per_video if plan else 3
+    # Weekly-only: the plan's per-video clip cap is retired — the
+    # only clip cap is the hidden fair-use project cap (admin-only
+    # value, enforced again at render by check_render_safety).
+    max_clips = usage_limits_mod.effective_limits(
+        user_email, plan).get("hidden_max_clips_per_project") or 20
     duration = float(project.get("duration_sec") or 0)
     # The project's chosen max clip length (default 60s) — over-long
     # clips are clamped to it here, keeping the title, and marked
@@ -1102,21 +1679,27 @@ def render_project(
     for the real result. Ratio defaults to the saved choice (9:16);
     captions default to the analysis language. Plan gates apply:
     locked ratios, non-English captions on Starter, and the per-video
-    clip cap are all 422s here, never silent downgrades. Phase 6:
-    the cost (one clip + minutes per clip) is reserved BEFORE work
-    starts and only committed for clips that actually render.
-    Quality multiplier on minutes (2026-11-23): 720p/1080p = 1x,
-    2K = 1.5x, 4K = 2x — from the ACTUAL output quality (min(source,
-    plan cap), never upscaled), not the plan alone. Clips are
-    never multiplied. The response reports the MULTIPLIED estimate
-    (estimated_minutes + quality_multiplier + quality block with the
-    real output dims, label, and effective minutes)."""
+    clip cap are all 422s here, never silent downgrades. Weekly-only:
+    minutes are charged once, at analyze, against the weekly limit —
+    a render (or re-render) charges no additional minutes. The
+    response still reports the estimated clip minutes and the quality
+    multiplier as information, not as a charge. Quality multiplier on
+    minutes (2026-11-23): 720p/1080p = 1x, 2K = 1.5x, 4K = 2x — from
+    the ACTUAL output quality (min(source, plan cap), never upscaled),
+    not the plan alone. Clips are never multiplied. The response
+    reports the MULTIPLIED estimate (estimated_minutes +
+    quality_multiplier + quality block with the real output dims,
+    label, and effective minutes)."""
     user_email = _identity_email(x_user_email, authorization)
     _enforce_anticheat(email=user_email, ip=rate_limits_mod.client_ip(request))
     _enforce_flag("rendering")
     project = projects_mod.get_project(project_id)
     if project is None:
         raise HTTPException(status_code=404, detail=f"Project not found: {project_id}.")
+    # A signed-in user renders only their own projects (same rule as
+    # the publish endpoints). A pure admin call carries no identity
+    # and is not blocked.
+    _check_clip_owner(project, user_email)
     # Phase 6: the plan comes from the user's subscription, never
     # from the project's stored plan_slug (which only records the
     # plan at upload time).
@@ -1126,6 +1709,22 @@ def render_project(
     if body and body.clip_titles:
         wanted = set(body.clip_titles)
         selected = [c for c in selected if (c.get("title") or "") in wanted]
+    # Fair-use safety limits (2026-11-23): project clip cap, daily
+    # clip cap, per-clip re-render cap, render-seconds budget, and
+    # the concurrent-jobs queue. A caption-only / crop-only change
+    # never re-runs transcription and never charges transcription
+    # minutes (renders never transcribe; analyze skips the reserve
+    # when a transcript already exists). A queued job is still
+    # accepted (202) with its queue position — only a full queue is
+    # a 429. Every hard block is logged to safety_events.json.
+    safety = {"queued": False, "queue_position": None}
+    try:
+        safety = usage_limits_mod.check_render_safety(
+            user_email, project_id, selected,
+            caption_only=bool(body.caption_only) if body else False,
+            crop_only=bool(body.crop_only) if body else False)
+    except usage_limits_mod.LimitError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail) from e
     # Quality multiplier on ACTUAL output minutes (2026-11-23): the
     # output is min(source, plan cap) — never upscaled — so the
     # multiplier follows the REAL output quality, not the plan: a
@@ -1143,8 +1742,15 @@ def render_project(
     reservation = None
     if selected:
         try:
-            reservation = credits_mod.reserve(user_email, est_minutes, len(selected), reason="render", ref=project_id, multiplier=quality_mult)
+            # Weekly-only: no monthly credits reserve — the minutes
+            # were already charged once, at analyze, against the
+            # weekly limit. A re-render charges nothing.
+            reservation = _reserve_credits_or_none(user_email, est_minutes, len(selected), reason="render", ref=project_id, multiplier=quality_mult)
         except ValueError as e:
+            # No job will be created, so drop the pending-render
+            # claim the safety check recorded (it expires on its
+            # own after 120s, but do not leave it counting).
+            usage_limits_mod.drop_claim(safety.get("claim_id"))
             raise HTTPException(status_code=422, detail=str(e)) from e
     try:
         result = render_mod.trigger_render(
@@ -1161,10 +1767,16 @@ def render_project(
         result["estimated_minutes"] = est_minutes
         result["quality_multiplier"] = quality_mult
         result["quality"] = _q
+        if safety.get("queued"):
+            result["queued"] = True
+            result["queue_position"] = safety.get("queue_position")
+            result["detail"] = safety.get(
+                "message", "Another job is running. Yours will start when it finishes.")
         return result
     except ValueError as e:
         if reservation is not None:
             credits_mod.release(reservation["id"])
+        usage_limits_mod.drop_claim(safety.get("claim_id"))
         raise HTTPException(status_code=422, detail=str(e)) from e
 
 
@@ -1212,6 +1824,30 @@ def download_clip_srt(clip_id: str, user_email: str = Depends(_identity_email)):
     )
 
 
+@app.get("/api/media/signed/{token}")
+def serve_signed_media(token: str, exp: int = 0, sig: str = "") -> FileResponse:
+    """Serve one clip file behind a short-lived signed URL (Phase 3:
+    Instagram's Graph API fetches the Reel video from a URL Meta can
+    reach). The signature IS the auth — no session, no user id. An
+    expired, revoked or forged token answers 404, exactly like a
+    missing file. The token is revoked when its publish job finishes,
+    so the URL dies right after the publish."""
+    path = signed_urls_mod.verify(token, exp, sig)
+    if not path:
+        raise HTTPException(status_code=404, detail="File not found.")
+    file_path = Path(path)
+    # The token may only point inside the clips directory — never
+    # anywhere else on disk.
+    try:
+        file_path.resolve().relative_to(render_mod.CLIPS_DIR.resolve())
+    except (ValueError, OSError):
+        raise HTTPException(status_code=404, detail="File not found.") from None
+    if not file_path.is_file():
+        raise HTTPException(status_code=404, detail="File not found.")
+    return FileResponse(str(file_path), media_type="video/mp4",
+                        filename=file_path.name)
+
+
 # --- Opus-style publishing: YouTube --------------------------------------
 # The OAuth client + refresh token are the channel owner's (the admin's).
 # No real upload happens without a stored refresh token — the endpoint
@@ -1220,28 +1856,28 @@ def download_clip_srt(clip_id: str, user_email: str = Depends(_identity_email)):
 @app.post("/api/admin/publish/youtube/client")
 def admin_set_youtube_client(
     body: YoutubeClientRequest,
-    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    request: Request,
 ) -> dict:
     """Store the Google OAuth client (desktop type) for YouTube
     publishing. The secret is write-only — no GET ever returns it."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     try:
         result = youtube_publish_mod.set_client(body.client_id, body.client_secret)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
     # Values never logged — only that the client was (re)saved.
-    admin_audit_mod.log_admin_event("youtube_client_saved", "YouTube OAuth client saved (client_id + client_secret replaced, stored 0600).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("youtube_client_saved", "YouTube OAuth client saved (client_id + client_secret replaced, stored 0600).", admin_email)
     return result
 
 
 @app.get("/api/publish/youtube/auth-url")
 def youtube_auth_url(
-    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    request: Request,
 ) -> dict:
     """Google consent URL (youtube.upload scope). The admin opens it,
     signs in with the channel's Google account, and copies the code
     from the redirect address bar."""
-    require_admin(x_admin_token)
+    require_admin(request)
     try:
         return {"auth_url": youtube_publish_mod.build_auth_url()}
     except ValueError as e:
@@ -1251,17 +1887,17 @@ def youtube_auth_url(
 @app.post("/api/publish/youtube/exchange")
 def youtube_exchange(
     body: YoutubeExchangeRequest,
-    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    request: Request,
 ) -> dict:
     """Exchange the pasted auth code for tokens. The refresh token is
     stored 0600 — the app can upload from then on without another
     sign-in."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     try:
         result = youtube_publish_mod.exchange_code(body.code)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
-    admin_audit_mod.log_admin_event("youtube_connected", f"YouTube account connected (channel: {result.get('channel_title') or 'unknown'}; refresh token stored 0600).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("youtube_connected", f"YouTube account connected (channel: {result.get('channel_title') or 'unknown'}; refresh token stored 0600).", admin_email)
     return result
 
 
@@ -1274,6 +1910,227 @@ def youtube_status() -> dict:
         "channel_title": str(tokens.get("channel_title") or ""),
         "client_configured": bool(youtube_publish_mod.get_client().get("client_id")),
     }
+
+
+@app.get("/api/publish/youtube/status")
+def youtube_status() -> dict:
+    """Whether YouTube publishing is connected, and to which channel."""
+    tokens = youtube_publish_mod.get_oauth()
+    return {
+        "connected": youtube_publish_mod.is_connected(),
+        "channel_title": str(tokens.get("channel_title") or ""),
+        "client_configured": bool(youtube_publish_mod.get_client().get("client_id")),
+    }
+
+
+# --- Meta app (Instagram + Facebook, Phase 3) -----------------------------
+# The admin saves the Meta developer app credentials once; each user
+# then connects their OWN Instagram account (via a linked Page) and
+# Facebook Page through Facebook Login. The secret is write-only.
+
+@app.post("/api/admin/publish/meta/client")
+def admin_set_meta_client(body: MetaClientRequest, request: Request) -> dict:
+    """Store the Meta app ID + secret (admin only). Write-only — no
+    GET ever returns the secret."""
+    admin_email = require_admin(request)
+    try:
+        result = meta_oauth_mod.set_client(body.app_id, body.app_secret)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    admin_audit_mod.log_admin_event("meta_client_saved", "Meta app credentials saved (app ID + secret replaced, stored 0600).", admin_email)
+    return result
+
+
+@app.get("/api/admin/publish/meta/status")
+def admin_meta_status(request: Request) -> dict:
+    """Whether the Meta app is configured (admin only)."""
+    require_admin(request)
+    return meta_oauth_mod.public_status()
+
+
+@app.get("/api/connections/meta/auth-url")
+def my_meta_auth_url(provider: str = "instagram",
+                     user_email: str = Depends(_identity_email)) -> dict:
+    """Facebook Login consent URL for THIS user (provider instagram or
+    facebook — both use Facebook Login; Instagram resolves its
+    professional account from the Page the user picks). The settings
+    page opens it and Meta redirects back with ?code=...&state=..."""
+    provider = (provider or "instagram").strip().lower()
+    if provider not in ("instagram", "facebook"):
+        raise HTTPException(status_code=422, detail="provider must be 'instagram' or 'facebook'.")
+    client = meta_oauth_mod.get_client()
+    if not client.get("configured"):
+        raise HTTPException(status_code=501, detail="Instagram and Facebook connections are not set up yet — the admin needs to add the Meta app ID + secret first.")
+    scopes = meta_graph_mod.FB_LOGIN_SCOPES
+    # The redirect URI needs the request to build it; use the app URL.
+    # It must match EXACTLY the URI registered in the Meta app
+    # (Valid OAuth Redirect URIs) — the settings page reads the
+    # ?code=...&state=... Meta sends back and finishes the exchange.
+    base = (os.environ.get("APP_URL") or os.environ.get("NEXT_PUBLIC_APP_URL") or "http://localhost:3000").rstrip("/")
+    redirect_uri = f"{base}/dashboard/settings"
+    state = meta_oauth_mod.issue_state(user_email)
+    return {
+        "auth_url": meta_graph_mod.build_auth_url(
+            client["app_id"], redirect_uri, scopes, state),
+        "redirect_uri": redirect_uri,
+        "state": state,
+        "provider": provider,
+    }
+
+
+@app.post("/api/connections/meta/exchange")
+def my_meta_exchange(body: MetaExchangeRequest,
+                     user_email: str = Depends(_identity_email)) -> dict:
+    """Exchange the Meta auth code for a long-lived user token, then
+    list the Pages this user manages. The user picks a Page next
+    (POST /api/connections/meta/select-page). Page tokens never
+    leave the server — the response carries only id, name and
+    whether the Page has a linked Instagram account."""
+    provider = (body.provider or "instagram").strip().lower()
+    if provider not in ("instagram", "facebook"):
+        raise HTTPException(status_code=422, detail="provider must be 'instagram' or 'facebook'.")
+    client = meta_oauth_mod.get_client()
+    if not client.get("configured"):
+        raise HTTPException(status_code=501, detail="Instagram and Facebook connections are not set up yet — the admin needs to add the Meta app ID + secret first.")
+    if not meta_oauth_mod.consume_state(user_email, body.state):
+        raise HTTPException(status_code=422, detail="That Meta sign-in has expired or was already used — start the connect flow again from Settings.")
+    redirect_uri = (body.redirect_uri or "").strip()
+    if not redirect_uri:
+        base = (os.environ.get("APP_URL") or os.environ.get("NEXT_PUBLIC_APP_URL") or "http://localhost:3000").rstrip("/")
+        redirect_uri = f"{base}/dashboard/settings"
+    exchanged = meta_graph_mod.exchange_code(
+        client["app_id"], client["app_secret"], redirect_uri, body.code)
+    if not exchanged.get("ok"):
+        raise HTTPException(status_code=422, detail=str(exchanged.get("error") or "Meta would not exchange the login code."))
+    long_lived = meta_graph_mod.exchange_long_lived_token(
+        client["app_id"], client["app_secret"], str(exchanged["access_token"]))
+    if not long_lived.get("ok"):
+        raise HTTPException(status_code=422, detail=str(long_lived.get("error") or "Meta would not give a long-lived token."))
+    import time as _time
+
+    user_token = str(long_lived["access_token"])
+    expires_at = int(_time.time()) + int(long_lived.get("expires_in") or 0)
+    pages_result = meta_graph_mod.list_pages(user_token)
+    if not pages_result.get("ok"):
+        raise HTTPException(status_code=502, detail=str(pages_result.get("error") or "Meta would not list your Pages."))
+    # Save the user token now (no Page picked yet); the page tokens
+    # stay server-side — select-page resolves them from this token.
+    if provider == "instagram":
+        connections_mod.save_instagram(user_email, {"access_token": user_token,
+                                                    "expires_at": expires_at,
+                                                    "scope": ",".join(meta_graph_mod.FB_LOGIN_SCOPES)},
+                                       account_id="", account_name="")
+    else:
+        connections_mod.save_facebook(user_email, {"access_token": user_token,
+                                                   "expires_at": expires_at,
+                                                   "scope": ",".join(meta_graph_mod.FB_LOGIN_SCOPES)},
+                                      page_id="", page_name="")
+    pages = []
+    for page in pages_result["pages"]:
+        ig = meta_graph_mod.get_instagram_account(str(page["id"]), str(page["access_token"]))
+        pages.append({"id": str(page["id"]), "name": str(page.get("name") or ""),
+                      "has_instagram": bool(ig.get("ok") and ig.get("instagram_user_id"))})
+    return {"provider": provider, "pages": pages,
+            "message": "Pick the Page to publish from." if pages else
+                       "No Facebook Pages found — create a Page in Facebook first, then connect again."}
+
+
+@app.post("/api/connections/meta/select-page")
+def my_meta_select_page(body: MetaSelectPageRequest,
+                        user_email: str = Depends(_identity_email)) -> dict:
+    """Pick the Page to publish from (after the Meta code exchange).
+    The Page token is resolved server-side and stored encrypted; for
+    Instagram the linked professional account is resolved from the
+    Page (a Page with no linked Instagram account is a 422 with
+    plain words)."""
+    page_id = (body.page_id or "").strip()
+    if not page_id:
+        raise HTTPException(status_code=422, detail="Pick a Page first.")
+    # Which provider is being connected? The one with a pending user
+    # token and no Page yet; Instagram wins when both are pending.
+    ig_record = connections_mod.get_instagram_tokens(user_email)
+    fb_record = connections_mod.get_facebook_tokens(user_email)
+    provider = None
+    if ig_record and not (ig_record.get("page_id") or ""):
+        provider = "instagram"
+    elif fb_record and not (fb_record.get("page_id") or ""):
+        provider = "facebook"
+    if provider is None:
+        raise HTTPException(status_code=422, detail="Connect with Meta first (exchange the login code), then pick a Page.")
+    record = ig_record if provider == "instagram" else fb_record
+    user_token = str(record.get("access_token") or "")
+    pages_result = meta_graph_mod.list_pages(user_token)
+    if not pages_result.get("ok"):
+        raise HTTPException(status_code=502, detail=str(pages_result.get("error") or "Meta would not list your Pages."))
+    page = next((p for p in pages_result["pages"] if str(p["id"]) == page_id), None)
+    if page is None:
+        raise HTTPException(status_code=422, detail="That Page is not one you manage.")
+    page_token = str(page.get("access_token") or "")
+    page_name = str(page.get("name") or "")
+    if provider == "instagram":
+        ig = meta_graph_mod.get_instagram_account(page_id, page_token)
+        if not ig.get("ok"):
+            raise HTTPException(status_code=502, detail=str(ig.get("error") or "Meta would not read that Page."))
+        ig_user_id = str(ig.get("instagram_user_id") or "")
+        if not ig_user_id:
+            raise HTTPException(status_code=422, detail="That Page has no Instagram account linked — link your Instagram professional account to the Page in Meta Accounts Center first (Instagram app → Settings → Accounts Centre → Pages).")
+        profile = meta_graph_mod.get_instagram_profile(ig_user_id, user_token)
+        account_name = str(profile.get("username") or "") if profile.get("ok") else ""
+        if profile.get("ok") and (profile.get("account_type") or "").upper() not in ("BUSINESS", "CREATOR"):
+            raise HTTPException(status_code=422, detail="That Instagram account is personal — switch it to a Business or Creator account in the Instagram app first (Settings → Account type → Switch to professional account).")
+        connections_mod.save_instagram(user_email, {"access_token": user_token,
+                                                    "expires_at": int(record.get("expires_at") or 0),
+                                                    "scope": str(record.get("scope") or "")},
+                                       account_id=ig_user_id,
+                                       account_name=account_name or ig_user_id,
+                                       page_id=page_id)
+        return {"connected": True, "provider": "instagram",
+                "account_name": account_name or ig_user_id, "page_name": page_name}
+    connections_mod.save_facebook(user_email, {"access_token": user_token,
+                                               "page_token": page_token,
+                                               "expires_at": int(record.get("expires_at") or 0),
+                                               "scope": str(record.get("scope") or "")},
+                                  page_id=page_id, page_name=page_name)
+    return {"connected": True, "provider": "facebook", "page_name": page_name}
+
+
+@app.get("/api/connections/{provider}/pages")
+def my_meta_pages(provider: str, user_email: str = Depends(_identity_email)) -> dict:
+    """The Pages this user manages (for the picker + setup help).
+    Page tokens never leave the server."""
+    provider = (provider or "").strip().lower()
+    if provider not in ("instagram", "facebook"):
+        raise HTTPException(status_code=422, detail="provider must be 'instagram' or 'facebook'.")
+    record = (connections_mod.get_instagram_tokens(user_email) if provider == "instagram"
+              else connections_mod.get_facebook_tokens(user_email))
+    if not record:
+        raise HTTPException(status_code=501, detail=f"{provider.title()} is not connected yet — connect it in Settings first.")
+    pages_result = meta_graph_mod.list_pages(str(record.get("access_token") or ""))
+    if not pages_result.get("ok"):
+        raise HTTPException(status_code=502, detail=str(pages_result.get("error") or "Meta would not list your Pages."))
+    pages = []
+    for page in pages_result["pages"]:
+        ig = meta_graph_mod.get_instagram_account(str(page["id"]), str(page["access_token"]))
+        pages.append({"id": str(page["id"]), "name": str(page.get("name") or ""),
+                      "has_instagram": bool(ig.get("ok") and ig.get("instagram_user_id"))})
+    return {"provider": provider, "pages": pages}
+
+
+@app.get("/api/publish/tiktok/creator-info")
+def my_tiktok_creator_info(user_email: str = Depends(_identity_email)) -> dict:
+    """The creator's TikTok posting settings (audit UX): nickname,
+    the privacy levels this creator may pick, max video length.
+    The publish dialog shows these before the user presses Post."""
+    _enforce_flag("publishing")
+    _enforce_flag("tiktok_autopost")
+    try:
+        info = tiktok_publish_mod.get_creator_info_for_user(user_email)
+    except ValueError as e:
+        message = str(e)
+        status = 501 if ("not connected" in message or "not set up" in message) else 422
+        raise HTTPException(status_code=status, detail=message) from e
+    return {"creator_info": info,
+            "audit_status": publish_settings_mod.get("tiktok_audit_status") or "pending"}
 
 
 # --- Per-user connected accounts: each user connects their OWN accounts ---
@@ -1313,7 +2170,13 @@ def my_youtube_exchange(body: YoutubeExchangeRequest, user_email: str = Depends(
 @app.delete("/api/connections/{provider}")
 def disconnect_my_account(provider: str, user_email: str = Depends(_identity_email)) -> dict:
     """Disconnect one of my accounts — its stored tokens are deleted
-    immediately, and ShortSage can no longer upload to it."""
+    immediately, and ShortSage can no longer upload to it. For
+    YouTube the refresh token is also revoked at Google first (best
+    effort: a Google outage never blocks the local delete)."""
+    if provider == "youtube":
+        tokens = connections_mod.get_youtube_tokens(user_email)
+        if tokens and tokens.get("refresh_token"):
+            youtube_publish_mod.revoke_token(str(tokens.get("refresh_token") or ""))
     try:
         removed = connections_mod.disconnect(user_email, provider)
     except ValueError as e:
@@ -1323,18 +2186,35 @@ def disconnect_my_account(provider: str, user_email: str = Depends(_identity_ema
     return {"disconnected": True, "provider": provider}
 
 
-@app.post("/api/clips/{clip_id}/publish/youtube")
+@app.post("/api/clips/{clip_id}/publish/youtube", status_code=202)
 def publish_clip_youtube(
     clip_id: str,
     body: YoutubePublishRequest,
-    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    request: Request,
     authorization: str | None = Header(default=None, alias="Authorization"),
     x_user_email: str | None = Header(default=None, alias="X-User-Email"),
 ) -> dict:
+    """Queue one rendered clip for YouTube as a Short. 202 means the
+    publish JOB was created — poll it (GET /api/publish/jobs/{id})
+    for queued / uploading / published (with the video link) /
+    failed (with a readable reason and Retry). Nothing is marked
+    published unless the YouTube API confirms it. Default privacy
+    is private — the app never publishes publicly without being told,
+    and only when the user presses Publish for this clip.
+    Fast-fails (same codes as the old synchronous endpoint, so the
+    connection tests still hold): unknown clip 404, unfinished clip
+    422, no connection 501 naming Settings, no OAuth client 422
+    'not set up'. A signed-in user publishes only their own clips,
+    only through their own connection, and only when their plan
+    allows auto-post (Creator and above; Free is refused 403). The
+    owner's connection is the fallback for a pure admin call (no
+    signed-in user). The daily per-user cap is a 429; an exhausted
+    YouTube quota still creates the job, deferred to the next quota
+    reset — never a silent failure."""
     _enforce_flag("publishing")
-    """Upload one rendered clip to YouTube as a Short. Default privacy
-    is private — the app never publishes publicly without being told.
-    501 when YouTube is not connected yet."""
+    _enforce_flag("youtube_autopost")
+    if not publish_settings_mod.get("youtube_auto_post_enabled"):
+        raise HTTPException(status_code=503, detail="YouTube auto-post is turned off by the admin.")
     project_id, clip = render_mod.find_clip(clip_id)
     if clip is None:
         raise HTTPException(status_code=404, detail=f"Clip not found: {clip_id}.")
@@ -1343,32 +2223,669 @@ def publish_clip_youtube(
     path = render_mod.CLIPS_DIR / project_id / f"{clip_id}.mp4"
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Rendered clip file not found on this server.")
-    title = body.title or str(clip.get("title") or "ShortSage clip")
-    # Per-user first: the signed-in user's OWN YouTube connection uploads
-    # to their own channel. The owner's (admin) connection is the fallback
-    # for the channel the admin connected. Neither connected -> 501 that
-    # names both ways to connect.
+    project = projects_mod.get_project(project_id)
     user_email = _signed_in_email(authorization, x_user_email)
+    _check_clip_owner(project, user_email)
+    # Per-user first: the signed-in user's OWN YouTube connection
+    # uploads to their own channel. The owner's (admin) connection is
+    # the fallback for a pure admin call (no signed-in user). Neither
+    # connected -> 501 that names both ways to connect.
+    connection = None
+    job_user = user_email
     if user_email and connections_mod.get_youtube_tokens(user_email):
-        try:
-            return youtube_publish_mod.upload_video_as_user(
-                user_email, str(path), title, body.description or "", body.privacy,
+        connection = "user"
+    elif not user_email and _admin_token_valid(request) and youtube_publish_mod.is_connected():
+        connection = "owner"
+        job_user = _admin_session_email(request) or "owner"
+    if connection is None:
+        raise HTTPException(
+            status_code=501,
+            detail="YouTube is not connected yet — connect your own YouTube account in Settings, or connect the channel in the admin panel.",
+        )
+    # Plan gate (user branch only): Free cannot publish.
+    if connection == "user":
+        plan = subscriptions_mod.effective_plan(user_email)
+        if not plan.auto_post_enabled:
+            raise HTTPException(
+                status_code=403,
+                detail=f"YouTube publishing is not included in the {plan.name} plan — upgrade to Creator or Studio Pro to publish clips to YouTube.",
             )
-        except ValueError as e:
-            raise HTTPException(status_code=422, detail=str(e)) from e
-    if _admin_token_valid(x_admin_token) and youtube_publish_mod.is_connected():
-        try:
-            return youtube_publish_mod.upload_video(
-                str(path), title, body.description or "", body.privacy,
-            )
-        except ValueError as e:
-            message = str(e)
-            status = 501 if ("not connected" in message or "not set up" in message) else 422
-            raise HTTPException(status_code=status, detail=message) from e
-    raise HTTPException(
-        status_code=501,
-        detail="YouTube is not connected yet — connect your own YouTube account in Settings, or connect the channel in the admin panel.",
+    # The OAuth client must exist before a job is queued (a stored
+    # token with no client can never upload — fail now, 422).
+    client = youtube_publish_mod.get_client()
+    if not client.get("client_id"):
+        raise HTTPException(status_code=422, detail="YouTube publishing is not set up yet — the admin needs to add the OAuth client first.")
+    settings = publish_settings_mod.get_settings()
+    max_per_day = int(settings.get("youtube_max_uploads_per_user_per_day") or 5)
+    if publish_jobs_mod.uploads_today(job_user or "") >= max_per_day:
+        raise HTTPException(
+            status_code=429,
+            detail=f"You have reached your daily limit of {max_per_day} YouTube uploads. Try again tomorrow.",
+        )
+    # Quota: an exhausted budget still queues the job, deferred to
+    # the next quota reset (midnight Pacific) — never a silent fail.
+    deferred_reason = None
+    next_attempt_at = None
+    budget = int(settings.get("youtube_daily_quota_units") or 10000)
+    if publish_jobs_mod.quota_used_today("youtube") + publish_jobs_mod.UPLOAD_COST > budget:
+        deferred_reason = "quota"
+        next_attempt_at = publish_jobs_mod.next_quota_reset_iso()
+    title = body.title or str(clip.get("title") or "ShortSage clip")
+    job = publish_jobs_mod.create_job(
+        job_user or "owner", project_id, clip_id, title,
+        description=body.description or "", tags=body.tags or [],
+        privacy=body.privacy, connection=connection,
+        deferred_reason=deferred_reason, next_attempt_at=next_attempt_at,
     )
+    out: dict = {
+        "job": job,
+        "deferred": deferred_reason is not None,
+        "youtube_audit_status": settings.get("youtube_audit_status") or "pending",
+    }
+    if deferred_reason == "quota":
+        out["message"] = (
+            "YouTube's daily quota is used up — your clip is queued and will upload "
+            f"after the quota resets at {next_attempt_at}."
+        )
+    return out
+
+
+# --- Unified publishing: Instagram / Facebook / TikTok (+ YouTube) ---------
+# One endpoint for every platform, now or scheduled. The per-platform
+# publish endpoints above (admin/owner, synchronous) stay as the
+# admin fallback; this is the per-user job-based path.
+
+_PLATFORM_FLAGS = {"youtube": "youtube_autopost", "instagram": "instagram_autopost",
+                   "facebook": "facebook_autopost", "tiktok": "tiktok_autopost"}
+_PLATFORM_KILL_SWITCHES = {"youtube": "youtube_auto_post_enabled",
+                           "instagram": "instagram_auto_post_enabled",
+                           "facebook": "facebook_auto_post_enabled",
+                           "tiktok": "tiktok_auto_post_enabled"}
+_PLATFORM_BUDGET_KEYS = {"instagram": "instagram_daily_budget_posts",
+                         "facebook": "facebook_daily_budget_posts",
+                         "tiktok": "tiktok_daily_budget_posts"}
+_PLATFORM_USER_CAP_KEYS = {"youtube": "youtube_max_uploads_per_user_per_day",
+                           "instagram": "instagram_max_uploads_per_user_per_day",
+                           "facebook": "facebook_max_uploads_per_user_per_day",
+                           "tiktok": "tiktok_max_uploads_per_user_per_day"}
+_PLATFORM_LABELS = {"youtube": "YouTube", "instagram": "Instagram",
+                    "facebook": "Facebook", "tiktok": "TikTok"}
+_TIKTOK_PRIVACY_OPTIONS = ("SELF_ONLY", "PUBLIC_TO_EVERYONE",
+                           "MUTUAL_FOLLOW_FRIENDS", "FOLLOWER_OF_CREATOR")
+
+
+def _queue_publish_job(clip_id: str, body: PublishRequest,
+                       user_email: str | None, request: Request) -> dict:
+    """Shared creation path for the unified publish + schedule
+    endpoints: validates the clip, ownership, connection, plan,
+    platform client, caps and budgets, then creates the job (queued
+    now, or scheduled for later). Raises HTTPException with plain
+    words on any failure."""
+    from datetime import datetime as _dt, timezone as _tz
+
+    platform = (body.platform or "youtube").strip().lower()
+    if platform not in publish_jobs_mod.PLATFORMS:
+        raise HTTPException(status_code=422, detail=f"Unknown platform: {platform}.")
+    _enforce_flag("publishing")
+    _enforce_flag(_PLATFORM_FLAGS[platform])
+    settings = publish_settings_mod.get_settings()
+    if not settings.get(_PLATFORM_KILL_SWITCHES[platform]):
+        raise HTTPException(status_code=503, detail=f"{_PLATFORM_LABELS[platform]} auto-post is turned off by the admin.")
+    project_id, clip = render_mod.find_clip(clip_id)
+    if clip is None:
+        raise HTTPException(status_code=404, detail=f"Clip not found: {clip_id}.")
+    if clip.get("status") != "done":
+        raise HTTPException(status_code=422, detail="Only a finished clip can be published.")
+    path = render_mod.CLIPS_DIR / project_id / f"{clip_id}.mp4"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Rendered clip file not found on this server.")
+    project = projects_mod.get_project(project_id)
+    _check_clip_owner(project, user_email)
+    # Connection: the signed-in user's OWN account. YouTube keeps the
+    # admin owner fallback for a pure admin call (no signed-in user).
+    connection = None
+    job_user = user_email
+    if platform == "youtube":
+        if user_email and connections_mod.get_youtube_tokens(user_email):
+            connection = "user"
+        elif not user_email and _admin_token_valid(request) and youtube_publish_mod.is_connected():
+            connection = "owner"
+            job_user = _admin_session_email(request) or "owner"
+    elif platform == "instagram":
+        if user_email and connections_mod.get_instagram_tokens(user_email):
+            connection = "user"
+    elif platform == "facebook":
+        if user_email and connections_mod.get_facebook_tokens(user_email):
+            connection = "user"
+    elif platform == "tiktok":
+        if user_email and connections_mod.get_tiktok_tokens(user_email):
+            connection = "user"
+    if connection is None:
+        raise HTTPException(
+            status_code=501,
+            detail=f"{_PLATFORM_LABELS[platform]} is not connected yet — connect your {_PLATFORM_LABELS[platform]} account in Settings first.",
+        )
+    # Plan gate (user branch only): Free cannot publish.
+    if connection == "user":
+        plan = subscriptions_mod.effective_plan(user_email)
+        if not plan.auto_post_enabled:
+            raise HTTPException(
+                status_code=403,
+                detail=f"{_PLATFORM_LABELS[platform]} publishing is not included in the {plan.name} plan — upgrade to Creator or Studio Pro to publish clips.",
+            )
+    # The platform client must exist before a job is queued.
+    if platform == "youtube" and not youtube_publish_mod.get_client().get("client_id"):
+        raise HTTPException(status_code=422, detail="YouTube publishing is not set up yet — the admin needs to add the OAuth client first.")
+    if platform in ("instagram", "facebook") and not meta_oauth_mod.get_client().get("configured"):
+        raise HTTPException(status_code=422, detail="Instagram and Facebook publishing is not set up yet — the admin needs to add the Meta app ID + secret first.")
+    if platform == "tiktok" and not (tiktok_publish_mod.get_client().get("client_key") and tiktok_publish_mod.get_client().get("client_secret")):
+        raise HTTPException(status_code=422, detail="TikTok publishing is not set up yet — the admin needs to add the TikTok client key + secret first.")
+    # Per-user daily cap (429 when hit).
+    max_per_day = int(settings.get(_PLATFORM_USER_CAP_KEYS[platform]) or 5)
+    if publish_jobs_mod.uploads_today(job_user or "", platform) >= max_per_day:
+        raise HTTPException(
+            status_code=429,
+            detail=f"You have reached your daily limit of {max_per_day} {_PLATFORM_LABELS[platform]} uploads. Try again tomorrow.",
+        )
+    # Central daily budget: YouTube counts quota units, the others
+    # count posts. An exhausted budget still creates the job,
+    # deferred to the next reset — never a silent failure.
+    deferred_reason = None
+    next_attempt_at = None
+    if platform == "youtube":
+        budget = int(settings.get("youtube_daily_quota_units") or 10000)
+        if publish_jobs_mod.quota_used_today("youtube") + publish_jobs_mod.UPLOAD_COST > budget:
+            deferred_reason = "quota"
+            next_attempt_at = publish_jobs_mod.next_quota_reset_iso()
+    else:
+        budget = int(settings.get(_PLATFORM_BUDGET_KEYS[platform]) or 0)
+        if publish_jobs_mod.posts_today(platform) >= budget:
+            deferred_reason = "quota"
+            next_attempt_at = publish_jobs_mod.next_utc_day_reset_iso()
+    # Scheduling: the time must be in the future, the plan must allow
+    # it, the user must be under their scheduled-post cap, and the
+    # clip must still exist then (retention).
+    scheduled_for = None
+    timezone_name = "UTC"
+    if (body.scheduled_for or "").strip():
+        if not settings.get("scheduler_enabled"):
+            raise HTTPException(status_code=503, detail="Scheduling is turned off by the admin.")
+        _enforce_flag("scheduler")
+        plan = subscriptions_mod.effective_plan(user_email) if user_email else None
+        if plan is not None and not plan.scheduler_enabled:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Scheduling is not included in the {plan.name} plan — upgrade to Creator or Studio Pro to schedule posts.",
+            )
+        try:
+            target = _dt.fromisoformat((body.scheduled_for or "").strip())
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Give a valid date and time to schedule the post for.") from None
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=_tz.utc)
+        if target <= _dt.now(_tz.utc):
+            raise HTTPException(status_code=422, detail="The scheduled time must be in the future.")
+        cap = plan.max_scheduled_posts if plan is not None else None
+        # None means unlimited (Business) — only a missing plan falls
+        # back to the admin default. Treating None as "use default"
+        # would cap Business at 10.
+        if cap is None and plan is None:
+            cap = int(settings.get("max_scheduled_posts_default") or 10)
+        if cap is not None and publish_jobs_mod.scheduled_count_for_user(job_user or "") >= cap:
+            raise HTTPException(
+                status_code=422,
+                detail=f"You already have {cap} scheduled posts — cancel or wait for one to post before scheduling another.",
+            )
+        expires_at = (project or {}).get("expires_at") if isinstance(project, dict) else None
+        if expires_at:
+            try:
+                expiry = _dt.fromisoformat(str(expires_at))
+                if expiry.tzinfo is None:
+                    expiry = expiry.replace(tzinfo=_tz.utc)
+                if target > expiry:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"This clip is kept only until {expiry.strftime('%Y-%m-%d %H:%M UTC')} — it would be deleted before the scheduled time. Pick an earlier time or extend the project's retention.",
+                    )
+            except ValueError:
+                pass
+        scheduled_for = target.isoformat()
+        timezone_name = (body.timezone or "UTC").strip() or "UTC"
+    # TikTok privacy: accept the API levels or the plain words.
+    privacy = (body.privacy or "private").strip()
+    if platform == "tiktok" and privacy not in _TIKTOK_PRIVACY_OPTIONS:
+        privacy = {"private": "SELF_ONLY", "unlisted": "MUTUAL_FOLLOW_FRIENDS",
+                   "public": "PUBLIC_TO_EVERYONE"}.get(privacy, "SELF_ONLY")
+    title = body.title or str(clip.get("title") or "ShortSage clip")
+    job = publish_jobs_mod.create_job(
+        job_user or "owner", project_id, clip_id, title,
+        description=body.description or "", tags=body.tags or [],
+        privacy=privacy, connection=connection,
+        deferred_reason=deferred_reason, next_attempt_at=next_attempt_at,
+        platform=platform, scheduled_for=scheduled_for,
+        timezone_name=timezone_name,
+        idempotency_key=body.idempotency_key,
+        page_id=body.page_id,
+        commercial_content=bool(body.commercial_content),
+        music_consent=bool(body.music_consent),
+        is_aigc=bool(body.is_aigc),
+    )
+    out: dict = {"job": job, "deferred": deferred_reason is not None,
+                 "platform": platform}
+    if platform == "youtube":
+        out["youtube_audit_status"] = settings.get("youtube_audit_status") or "pending"
+    if platform == "instagram":
+        out["instagram_review_status"] = settings.get("instagram_review_status") or "pending"
+    if platform == "facebook":
+        out["facebook_review_status"] = settings.get("facebook_review_status") or "pending"
+    if platform == "tiktok":
+        out["tiktok_audit_status"] = settings.get("tiktok_audit_status") or "pending"
+    if deferred_reason == "quota":
+        out["message"] = (
+            f"{_PLATFORM_LABELS[platform]}'s daily limit is used up — your clip is queued and will upload "
+            f"after the limit resets at {next_attempt_at}."
+        )
+    if scheduled_for:
+        out["message"] = f"Scheduled for {scheduled_for}."
+    return out
+
+
+@app.post("/api/clips/{clip_id}/publish", status_code=202)
+def publish_clip_unified(
+    clip_id: str,
+    body: PublishRequest,
+    request: Request,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    x_user_email: str | None = Header(default=None, alias="X-User-Email"),
+) -> dict:
+    """Publish one rendered clip to any platform, now or scheduled
+    (scheduled_for + timezone). 202 means the publish JOB was created
+    — poll it for queued / uploading / processing / published (with
+    the link) / failed (readable reason + Retry). Nothing is marked
+    published unless the platform confirms it. A signed-in user
+    publishes only their own clips, only through their own
+    connection, and only when their plan allows it (Free is refused
+    403). The same idempotency key twice returns the first job —
+    a double-tap can never post twice."""
+    user_email = _signed_in_email(authorization, x_user_email)
+    return _queue_publish_job(clip_id, body, user_email, request)
+
+
+@app.post("/api/clips/{clip_id}/schedule", status_code=202)
+def schedule_clip(
+    clip_id: str,
+    body: PublishRequest,
+    request: Request,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    x_user_email: str | None = Header(default=None, alias="X-User-Email"),
+) -> dict:
+    """Schedule one rendered clip for a later post. scheduled_for is
+    required here (use /publish for posting now). The time is in the
+    timezone the user picked; the job runs when its time comes."""
+    if not (body.scheduled_for or "").strip():
+        raise HTTPException(status_code=422, detail="Give a date and time to schedule the post for.")
+    user_email = _signed_in_email(authorization, x_user_email)
+    return _queue_publish_job(clip_id, body, user_email, request)
+
+
+@app.get("/api/schedule")
+def list_my_schedule(
+    request: Request,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    x_user_email: str | None = Header(default=None, alias="X-User-Email"),
+) -> dict:
+    """My scheduled posts (soonest first) plus my recent publish jobs.
+    A pure admin call lists every scheduled job."""
+    user_email = _signed_in_email(authorization, x_user_email)
+    if user_email:
+        scheduled = publish_jobs_mod.list_scheduled_for_user(user_email)
+        recent = publish_jobs_mod.list_jobs_for_user(user_email, limit=20)
+        plan = subscriptions_mod.effective_plan(user_email)
+        return {"scheduled": scheduled, "recent": recent,
+                "scheduler_enabled": bool(plan.scheduler_enabled),
+                "max_scheduled_posts": plan.max_scheduled_posts,
+                "scheduled_count": len(scheduled)}
+    if _admin_token_valid(request):
+        jobs = publish_jobs_mod.list_all_jobs(limit=200)
+        scheduled = [j for j in jobs if j.get("status") == "scheduled"]
+        scheduled.sort(key=lambda j: j.get("scheduled_for") or "")
+        return {"scheduled": scheduled, "recent": jobs[:20],
+                "scheduler_enabled": True, "max_scheduled_posts": None,
+                "scheduled_count": len(scheduled)}
+    raise HTTPException(status_code=401, detail="Sign in required.")
+
+
+@app.get("/api/schedule/week")
+def schedule_week(
+    start: str | None = None,
+    timezone: str | None = "UTC",
+    request: Request = None,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    x_user_email: str | None = Header(default=None, alias="X-User-Email"),
+) -> dict:
+    """Week view: 7 days from `start` (a date, default today in the
+    user's timezone), each day with its scheduled jobs. Times are
+    stored in UTC; the frontend shows them in the user's timezone."""
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    from zoneinfo import ZoneInfo as _ZoneInfo
+
+    user_email = _signed_in_email(authorization, x_user_email)
+    if not user_email and not _admin_token_valid(request):
+        raise HTTPException(status_code=401, detail="Sign in required.")
+    tz_name = (timezone or "UTC").strip() or "UTC"
+    try:
+        tz = _ZoneInfo(tz_name)
+    except Exception:
+        tz = _tz.utc
+        tz_name = "UTC"
+    if start:
+        try:
+            day0 = _dt.fromisoformat(start).date()
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Give a valid start date (YYYY-MM-DD).") from None
+    else:
+        day0 = _dt.now(tz).date()
+    days = []
+    for offset in range(7):
+        day = day0 + _td(days=offset)
+        days.append({"date": day.isoformat(), "jobs": []})
+    if user_email:
+        scheduled = publish_jobs_mod.list_scheduled_for_user(user_email, limit=200)
+    else:
+        scheduled = [j for j in publish_jobs_mod.list_all_jobs(limit=200)
+                     if j.get("status") == "scheduled"]
+    for job in scheduled:
+        when = publish_jobs_mod._parse_when(job.get("scheduled_for"))
+        if when is None:
+            continue
+        local_day = when.astimezone(tz).date().isoformat()
+        for day in days:
+            if day["date"] == local_day:
+                day["jobs"].append(job)
+                break
+    return {"timezone": tz_name, "start": day0.isoformat(), "days": days}
+
+
+@app.post("/api/publish/jobs/{job_id}/cancel")
+def cancel_publish_job(
+    job_id: str,
+    x_user_email: str | None = Header(default=None, alias="X-User-Email"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
+) -> dict:
+    """Cancel a scheduled or queued publish job (owner only). A job
+    already uploading cannot be cancelled."""
+    job = publish_jobs_mod.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Publish job not found: {job_id}.")
+    user_email = _identity_email(x_user_email, authorization)
+    if job.get("user_id") != user_email:
+        raise HTTPException(status_code=403, detail="This publish job belongs to another account.")
+    try:
+        return {"job": publish_jobs_mod.cancel_job(job_id, user_email)}
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+@app.post("/api/publish/jobs/{job_id}/reschedule")
+def reschedule_publish_job(
+    job_id: str,
+    body: RescheduleRequest,
+    x_user_email: str | None = Header(default=None, alias="X-User-Email"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
+) -> dict:
+    """Move a scheduled job to a new time (owner only)."""
+    job = publish_jobs_mod.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Publish job not found: {job_id}.")
+    user_email = _identity_email(x_user_email, authorization)
+    if job.get("user_id") != user_email:
+        raise HTTPException(status_code=403, detail="This publish job belongs to another account.")
+    try:
+        return {"job": publish_jobs_mod.reschedule_job(job_id, user_email,
+                                                       body.scheduled_for, body.timezone)}
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+# --- Publish jobs (YouTube auto-post) ---------------------------------------
+
+
+@app.get("/api/publish/jobs/{job_id}")
+def get_publish_job(
+    job_id: str,
+    request: Request,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    x_user_email: str | None = Header(default=None, alias="X-User-Email"),
+) -> dict:
+    """One publish job: status, the video link when published, a
+    readable error + Retry when failed. The job's owner, or an admin."""
+    job = publish_jobs_mod.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Publish job not found: {job_id}.")
+    user_email = _signed_in_email(authorization, x_user_email)
+    if user_email:
+        if job.get("user_id") != user_email:
+            raise HTTPException(status_code=403, detail="This publish job belongs to another account.")
+    elif not _admin_token_valid(request):
+        raise HTTPException(status_code=401, detail="Sign in required.")
+    return {"job": job}
+
+
+@app.get("/api/publish/jobs")
+def list_publish_jobs(
+    request: Request,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    x_user_email: str | None = Header(default=None, alias="X-User-Email"),
+) -> dict:
+    """My publish jobs, newest first. A pure admin call lists all jobs."""
+    user_email = _signed_in_email(authorization, x_user_email)
+    if user_email:
+        jobs = publish_jobs_mod.list_jobs_for_user(user_email)
+    elif _admin_token_valid(request):
+        jobs = publish_jobs_mod.list_all_jobs()
+    else:
+        raise HTTPException(status_code=401, detail="Sign in required.")
+    return {"jobs": jobs}
+
+
+@app.get("/api/clips/{clip_id}/publish-jobs")
+def list_clip_publish_jobs(
+    clip_id: str,
+    request: Request,
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    x_user_email: str | None = Header(default=None, alias="X-User-Email"),
+) -> dict:
+    """Publish jobs for one clip, plus what the publish dialog needs:
+    the YouTube audit status (pending -> the dialog warns uploads may
+    be forced private), whether auto-post is on, whether the caller's
+    plan allows it, and today's quota use."""
+    project_id, clip = render_mod.find_clip(clip_id)
+    if clip is None:
+        raise HTTPException(status_code=404, detail=f"Clip not found: {clip_id}.")
+    project = projects_mod.get_project(project_id)
+    user_email = _signed_in_email(authorization, x_user_email)
+    _check_clip_owner(project, user_email)
+    settings = publish_settings_mod.get_settings()
+    plan_ok = None
+    scheduler_ok = None
+    max_scheduled = None
+    scheduled_count = 0
+    if user_email:
+        plan = subscriptions_mod.effective_plan(user_email)
+        plan_ok = bool(plan.auto_post_enabled)
+        scheduler_ok = bool(plan.scheduler_enabled)
+        max_scheduled = plan.max_scheduled_posts
+        scheduled_count = publish_jobs_mod.scheduled_count_for_user(user_email)
+    return {
+        "clip_id": clip_id,
+        "jobs": publish_jobs_mod.list_jobs_for_clip(clip_id),
+        "youtube_audit_status": settings.get("youtube_audit_status") or "pending",
+        "youtube_auto_post_enabled": bool(settings.get("youtube_auto_post_enabled")),
+        "plan_auto_post_enabled": plan_ok,
+        "quota_used_today": publish_jobs_mod.quota_used_today("youtube"),
+        "quota_budget": int(settings.get("youtube_daily_quota_units") or 10000),
+        "quota_reset_at": publish_jobs_mod.next_quota_reset_iso(),
+        # Phase 3 — per-platform review/audit status, kill switches,
+        # daily post budgets, and the scheduler gate for this user.
+        "instagram_review_status": settings.get("instagram_review_status") or "pending",
+        "facebook_review_status": settings.get("facebook_review_status") or "pending",
+        "tiktok_audit_status": settings.get("tiktok_audit_status") or "pending",
+        "instagram_auto_post_enabled": bool(settings.get("instagram_auto_post_enabled")),
+        "facebook_auto_post_enabled": bool(settings.get("facebook_auto_post_enabled")),
+        "tiktok_auto_post_enabled": bool(settings.get("tiktok_auto_post_enabled")),
+        "scheduler_enabled": bool(settings.get("scheduler_enabled")),
+        "plan_scheduler_enabled": scheduler_ok,
+        "max_scheduled_posts": max_scheduled,
+        "scheduled_count": scheduled_count,
+        "budgets": {
+            "instagram": {"posts_today": publish_jobs_mod.posts_today("instagram"),
+                          "budget": int(settings.get("instagram_daily_budget_posts") or 50)},
+            "facebook": {"posts_today": publish_jobs_mod.posts_today("facebook"),
+                         "budget": int(settings.get("facebook_daily_budget_posts") or 30)},
+            "tiktok": {"posts_today": publish_jobs_mod.posts_today("tiktok"),
+                       "budget": int(settings.get("tiktok_daily_budget_posts") or 15)},
+        },
+    }
+
+
+@app.post("/api/publish/jobs/{job_id}/retry")
+def retry_publish_job(
+    job_id: str,
+    x_user_email: str | None = Header(default=None, alias="X-User-Email"),
+    authorization: str | None = Header(default=None),
+) -> dict:
+    """Re-queue a failed publish job (owner only)."""
+    job = publish_jobs_mod.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Publish job not found: {job_id}.")
+    user_email = _identity_email(x_user_email, authorization)
+    if job.get("user_id") != user_email:
+        raise HTTPException(status_code=403, detail="This publish job belongs to another account.")
+    try:
+        return {"job": publish_jobs_mod.retry_job(job_id, user_email)}
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+@app.get("/api/admin/connections")
+def admin_connections(request: Request) -> dict:
+    """Connected accounts overview (admin only): how many users have
+    each platform connected, publish jobs by status and by platform,
+    failures with error text (no tokens), today's quota/budget use
+    per platform, review/audit statuses, and the kill switches."""
+    require_admin(request)
+    jobs = publish_jobs_mod.list_all_jobs(limit=200)
+    by_status: dict[str, int] = {}
+    by_platform: dict[str, dict[str, int]] = {}
+    for job in jobs:
+        status = job.get("status") or "unknown"
+        by_status[status] = by_status.get(status, 0) + 1
+        platform = job.get("platform") or "youtube"
+        per_platform = by_platform.setdefault(platform, {})
+        per_platform[status] = per_platform.get(status, 0) + 1
+    failures = [
+        {"id": j.get("id"), "user_id": j.get("user_id"), "clip_id": j.get("clip_id"),
+         "platform": j.get("platform"), "title": j.get("title"),
+         "error_code": j.get("error_code"),
+         "error_message": j.get("error_message"), "attempts": j.get("attempts"),
+         "created_at": j.get("created_at"), "updated_at": j.get("updated_at")}
+        for j in jobs if j.get("status") == "failed"
+    ][:20]
+    settings = publish_settings_mod.get_settings()
+    quotas = {
+        "youtube": {
+            "platform": "youtube",
+            "date": publish_jobs_mod.quota_day(),
+            "units_used": publish_jobs_mod.quota_used_today("youtube"),
+            "budget": int(settings.get("youtube_daily_quota_units") or 10000),
+            "unit_cost": publish_jobs_mod.UPLOAD_COST,
+            "reset_at": publish_jobs_mod.next_quota_reset_iso(),
+        },
+        "instagram": {
+            "platform": "instagram",
+            "date": publish_jobs_mod.quota_day(),
+            "posts_today": publish_jobs_mod.posts_today("instagram"),
+            "budget": int(settings.get("instagram_daily_budget_posts") or 50),
+            "reset_at": publish_jobs_mod.next_utc_day_reset_iso(),
+        },
+        "facebook": {
+            "platform": "facebook",
+            "date": publish_jobs_mod.quota_day(),
+            "posts_today": publish_jobs_mod.posts_today("facebook"),
+            "budget": int(settings.get("facebook_daily_budget_posts") or 30),
+            "reset_at": publish_jobs_mod.next_utc_day_reset_iso(),
+        },
+        "tiktok": {
+            "platform": "tiktok",
+            "date": publish_jobs_mod.quota_day(),
+            "posts_today": publish_jobs_mod.posts_today("tiktok"),
+            "budget": int(settings.get("tiktok_daily_budget_posts") or 15),
+            "reset_at": publish_jobs_mod.next_utc_day_reset_iso(),
+        },
+    }
+    return {
+        "connections": connections_mod.count_connections(),
+        "jobs_by_status": by_status,
+        "jobs_by_platform": by_platform,
+        "failures": failures,
+        "quota": quotas["youtube"],
+        "quotas": quotas,
+        "settings": settings,
+        "meta_configured": bool(meta_oauth_mod.get_client().get("configured")),
+        "tiktok_configured": bool(tiktok_publish_mod.get_client().get("client_key")
+                                  and tiktok_publish_mod.get_client().get("client_secret")),
+    }
+
+
+@app.get("/api/admin/filler-words")
+def admin_list_filler_words(request: Request) -> dict:
+    """Filler-word lists per language (admin only). Hindi and Telugu
+    start empty — the UI shows 'Beta' for them until words are added."""
+    require_admin(request)
+    words = filler_words_mod.all_words()
+    langs = sorted(set(list(words) + ["en", "hi", "te"]))
+    return {
+        "words": {lang: filler_words_mod.list_words(lang) for lang in langs},
+        "beta": {lang: filler_words_mod.is_beta(lang) for lang in langs},
+    }
+
+
+@app.patch("/api/admin/filler-words/{language}")
+def admin_set_filler_words(language: str, body: FillerWordsUpdate, request: Request) -> dict:
+    """Replace one language's filler list (admin only, audited)."""
+    admin_email = require_admin(request)
+    try:
+        updated = filler_words_mod.set_words(language, body.words)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    admin_audit_mod.log_admin_event(
+        "filler_words_updated", f"Filler words for '{language.lower()}' set ({len(updated)} words).", admin_email)
+    return {"language": language.lower(), "words": updated}
+
+
+@app.get("/api/admin/publish-settings")
+def admin_get_publish_settings(request: Request) -> dict:
+    """Publish + cleaning settings (admin only)."""
+    require_admin(request)
+    return {"settings": publish_settings_mod.get_settings()}
+
+
+@app.patch("/api/admin/publish-settings")
+def admin_set_publish_settings(body: PublishSettingsUpdate, request: Request) -> dict:
+    """Change publish + cleaning settings (admin only, audited).
+    The kill switch lives here: youtube_auto_post_enabled off
+    rejects new publish jobs."""
+    admin_email = require_admin(request)
+    patch = body.model_dump(exclude_none=True)
+    if not patch:
+        raise HTTPException(status_code=422, detail="Provide at least one setting to change.")
+    try:
+        settings = publish_settings_mod.update_settings(patch)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    admin_audit_mod.log_admin_event(
+        "publish_settings_updated", f"Publish settings updated ({', '.join(sorted(patch))}).", admin_email)
+    return {"settings": settings}
 
 
 @app.get("/api/publish/instagram/accounts")
@@ -1382,14 +2899,14 @@ def instagram_accounts() -> dict:
 def publish_clip_instagram(
     clip_id: str,
     body: InstagramPublishRequest,
-    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    request: Request,
 ) -> dict:
     _enforce_flag("publishing")
     """Post one rendered clip as an Instagram Reel to the chosen linked
     account. 501 when no Instagram account is linked. The user pressed
     Publish for this clip with the account and caption shown — that
     press is the request to post."""
-    require_admin(x_admin_token)
+    require_admin(request)
     project_id, clip = render_mod.find_clip(clip_id)
     if clip is None:
         raise HTTPException(status_code=404, detail=f"Clip not found: {clip_id}.")
@@ -1422,14 +2939,14 @@ def facebook_status() -> dict:
 def publish_clip_facebook(
     clip_id: str,
     body: FacebookPublishRequest,
-    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    request: Request,
 ) -> dict:
     _enforce_flag("publishing")
     """Post one rendered clip as a Facebook Reel — to the personal
     profile or to a managed Page. 501 when no Facebook account is
     linked. The user pressed Publish for this clip with the destination
     and caption shown — that press is the request to post."""
-    require_admin(x_admin_token)
+    require_admin(request)
     project_id, clip = render_mod.find_clip(clip_id)
     if clip is None:
         raise HTTPException(status_code=404, detail=f"Clip not found: {clip_id}.")
@@ -1460,29 +2977,29 @@ def publish_clip_facebook(
 @app.post("/api/admin/publish/tiktok/client")
 def admin_set_tiktok_client(
     body: TiktokClientRequest,
-    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    request: Request,
 ) -> dict:
     """Store the TikTok OAuth client (client key + client secret from
     the ShortSage app at developers.tiktok.com) for TikTok publishing.
     The secret is write-only — no GET ever returns it."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     try:
         result = tiktok_publish_mod.set_client(body.client_key, body.client_secret)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
     # Values never logged — only that the client was (re)saved.
-    admin_audit_mod.log_admin_event("tiktok_client_saved", "TikTok OAuth client saved (client key + client secret replaced, stored 0600).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("tiktok_client_saved", "TikTok OAuth client saved (client key + client secret replaced, stored 0600).", admin_email)
     return result
 
 
 @app.get("/api/publish/tiktok/auth-url")
 def tiktok_auth_url(
-    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    request: Request,
 ) -> dict:
     """TikTok consent URL (video.publish scope). The admin opens it,
     signs in with the TikTok account, and copies the code from the
     redirect address bar."""
-    require_admin(x_admin_token)
+    require_admin(request)
     try:
         return {"auth_url": tiktok_publish_mod.build_auth_url()}
     except ValueError as e:
@@ -1492,17 +3009,17 @@ def tiktok_auth_url(
 @app.post("/api/publish/tiktok/exchange")
 def tiktok_exchange(
     body: TiktokExchangeRequest,
-    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    request: Request,
 ) -> dict:
     """Exchange the pasted auth code for tokens. The refresh token is
     stored 0600 — the app can upload from then on without another
     sign-in."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     try:
         result = tiktok_publish_mod.exchange_code(body.code)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
-    admin_audit_mod.log_admin_event("tiktok_connected", f"TikTok account connected (account: {result.get('account_name') or 'unknown'}; tokens stored 0600).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("tiktok_connected", f"TikTok account connected (account: {result.get('account_name') or 'unknown'}; tokens stored 0600).", admin_email)
     return {"connected": True, "account_name": result.get("account_name") or ""}
 
 
@@ -1539,7 +3056,7 @@ def my_tiktok_exchange(body: TiktokExchangeRequest, user_email: str = Depends(_i
 def publish_clip_tiktok(
     clip_id: str,
     body: TiktokPublishRequest,
-    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    request: Request,
 ) -> dict:
     _enforce_flag("publishing")
     """Publish one rendered clip to TikTok as a Direct Post. Default
@@ -1549,7 +3066,7 @@ def publish_clip_tiktok(
     The returned status is "published" only when TikTok says
     PUBLISH_COMPLETE; "processing" means the upload is still on
     TikTok's servers."""
-    require_admin(x_admin_token)
+    require_admin(request)
     project_id, clip = render_mod.find_clip(clip_id)
     if clip is None:
         raise HTTPException(status_code=404, detail=f"Clip not found: {clip_id}.")
@@ -1577,17 +3094,17 @@ def get_social_links() -> dict:
 @app.patch("/api/admin/social-links")
 def update_social_links(
     body: SocialLinksUpdate,
-    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
+    request: Request,
 ) -> dict:
     """Admin sets the footer social links (YouTube / Instagram /
     Twitter / Facebook). Any field left empty hides that icon."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     changed = body.model_dump(exclude_none=True)
     try:
         links = social_links_mod.save_links(changed)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
-    admin_audit_mod.log_admin_event("social_links_updated", f"Footer social links updated ({', '.join(sorted(changed)) or 'cleared'}).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("social_links_updated", f"Footer social links updated ({', '.join(sorted(changed)) or 'cleared'}).", admin_email)
     return {"links": links}
 
 
@@ -1621,15 +3138,26 @@ def trim_clip(
     _project = projects_mod.get_project(_pid)
     if _project is None:
         raise HTTPException(status_code=404, detail="Project not found.")
+    # Fair-use safety limits (2026-11-23): a trim is a re-render of
+    # the same clip — the per-clip re-render cap, daily clip cap and
+    # render-seconds budget all apply. A trim never re-runs
+    # transcription and never charges transcription minutes.
+    try:
+        _trim_safety = usage_limits_mod.check_render_safety(
+            user_email, _pid, [{"title": _clip.get("title") or clip_id}])
+    except usage_limits_mod.LimitError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail) from e
     _q = _project_quality(_project, user_email, ratio_id=_clip.get("ratio") or None)
     quality_mult = float(_q["quality_multiplier"])
     est_minutes = round(max(0.0, float(body.end) - float(body.start)) / 60 * quality_mult, 2)
     reservation = None
     try:
-        reservation = credits_mod.reserve(
+        # Weekly-only: no monthly credits reserve (see render).
+        reservation = _reserve_credits_or_none(
             user_email, est_minutes,
             0, reason="trim", ref=clip_id, multiplier=quality_mult)
     except ValueError as e:
+        usage_limits_mod.drop_claim(_trim_safety.get("claim_id"))
         raise HTTPException(status_code=422, detail=str(e)) from e
     try:
         result = clips_editor_mod.trigger_trim(
@@ -1637,7 +3165,7 @@ def trim_clip(
             user_email=user_email,
             start=body.start,
             end=body.end,
-            reservation_id=reservation["id"],
+            reservation_id=reservation["id"] if reservation else None,
         )
         # Honest estimate: the MULTIPLIED minutes this trim will cost,
         # the real output quality, and what the balance covers at it.
@@ -1646,9 +3174,235 @@ def trim_clip(
         result["quality"] = _q
         return result
     except ValueError as e:
-        credits_mod.release(reservation["id"])
+        if reservation is not None:
+            credits_mod.release(reservation["id"])
+        usage_limits_mod.drop_claim(_trim_safety.get("claim_id"))
         if str(e).startswith("Clip not found"):
             raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+@app.get("/api/clips/{clip_id}/caption-lines")
+def get_clip_caption_lines(clip_id: str, user_email: str = Depends(_identity_email)) -> dict:
+    """Editable caption lines for a clip: the stored edit when one
+    exists, else lines derived from the transcript (word-grouped
+    when word timestamps are usable, sentence lines otherwise).
+    Times are clip-relative (0 = clip start)."""
+    try:
+        lines = clips_editor_mod.get_caption_lines(clip_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    _pid, _clip = render_mod.find_clip(clip_id)
+    style = caption_style_mod.get_caption_style()
+    if _clip is not None and isinstance(_clip.get("caption_style"), dict):
+        style = {**style, **_clip["caption_style"]}
+    return {
+        "clip_id": clip_id,
+        "lines": lines,
+        "style": style,
+        "caption_mode": (_clip or {}).get("caption_mode", "sentence"),
+        "caption_fallback": (_clip or {}).get("caption_fallback", ""),
+        "word_captions_enabled": flags_mod.is_enabled("word_captions"),
+    }
+
+
+class CaptionLineWord(BaseModel):
+    start: float
+    end: float
+    word: str
+
+
+class CaptionLineUpdate(BaseModel):
+    start: float
+    end: float
+    text: str
+    words: list[CaptionLineWord] = []
+
+
+class CaptionLinesUpdate(BaseModel):
+    lines: list[CaptionLineUpdate]
+
+
+@app.put("/api/clips/{clip_id}/caption-lines")
+def save_clip_caption_lines(clip_id: str, body: CaptionLinesUpdate, user_email: str = Depends(_identity_email)) -> dict:
+    """Save edited caption lines for a clip (edit text and timing,
+    split and merge lines — the client sends the new line list).
+    Lines are validated (inside the clip, ordered, non-empty) — a
+    bad line is a 422. Saving lines does not re-render; call the
+    restyle endpoint to burn them in."""
+    try:
+        lines = clips_editor_mod.save_caption_lines(
+            clip_id, [ln.model_dump() for ln in body.lines])
+    except ValueError as e:
+        msg = str(e)
+        if msg.startswith("Clip not found"):
+            raise HTTPException(status_code=404, detail=msg) from e
+        raise HTTPException(status_code=422, detail=msg) from e
+    return {"clip_id": clip_id, "lines": lines}
+
+
+class RestyleClipRequest(BaseModel):
+    style: dict = {}
+
+
+@app.post("/api/clips/{clip_id}/restyle", status_code=202)
+def restyle_clip(
+    clip_id: str,
+    body: RestyleClipRequest,
+    x_user_email: str | None = Header(default=None, alias="X-User-Email"),
+    authorization: str | None = Header(default=None),
+) -> dict:
+    """Re-render one rendered clip with a new caption style (and the
+    clip's saved caption lines when edited). 202 means "queued" —
+    poll the returned job. This is a re-render ONLY: it never starts
+    a transcription and never charges transcription minutes — the
+    transcript comes from the stored analysis. A failed restyle
+    leaves the original clip untouched. Same safety + minutes
+    handling as a trim (it is a re-render of the same clip)."""
+    _enforce_flag("rendering")
+    user_email = _identity_email(x_user_email, authorization)
+    _pid, _clip = render_mod.find_clip(clip_id)
+    if _clip is None or _pid is None:
+        raise HTTPException(status_code=404, detail=f"Clip not found: {clip_id}.")
+    _project = projects_mod.get_project(_pid)
+    if _project is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    try:
+        _restyle_safety = usage_limits_mod.check_render_safety(
+            user_email, _pid, [{"title": _clip.get("title") or clip_id}])
+    except usage_limits_mod.LimitError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail) from e
+    _q = _project_quality(_project, user_email, ratio_id=_clip.get("ratio") or None)
+    quality_mult = float(_q["quality_multiplier"])
+    est_minutes = round(max(0.0, float(_clip.get("duration_sec") or 0)) / 60 * quality_mult, 2)
+    reservation = None
+    try:
+        # Weekly-only: no monthly credits reserve (see render).
+        reservation = _reserve_credits_or_none(
+            user_email, est_minutes,
+            0, reason="restyle", ref=clip_id, multiplier=quality_mult)
+    except ValueError as e:
+        usage_limits_mod.drop_claim(_restyle_safety.get("claim_id"))
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    try:
+        result = clips_editor_mod.trigger_restyle(
+            clip_id,
+            user_email=user_email,
+            style=body.style or {},
+            reservation_id=reservation["id"] if reservation else None,
+        )
+        result["estimated_minutes"] = est_minutes
+        result["quality_multiplier"] = quality_mult
+        result["quality"] = _q
+        return result
+    except ValueError as e:
+        if reservation is not None:
+            credits_mod.release(reservation["id"])
+        usage_limits_mod.drop_claim(_restyle_safety.get("claim_id"))
+        if str(e).startswith("Clip not found"):
+            raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+@app.post("/api/clips/{clip_id}/clean/preview")
+def preview_clip_clean(
+    clip_id: str,
+    body: CleanClipRequest,
+    x_user_email: str | None = Header(default=None, alias="X-User-Email"),
+    authorization: str | None = Header(default=None),
+) -> dict:
+    """Detection only: how many seconds would be removed, the original
+    versus cleaned length, and any warnings (too short, capped). No
+    render, no new clip, no minutes. The clip's language decides
+    whether filler removal is 'Beta' (Hindi/Telugu lists start empty
+    and remove nothing)."""
+    _enforce_flag("clip_cleaning")
+    user_email = _identity_email(x_user_email, authorization)
+    _pid, _clip = render_mod.find_clip(clip_id)
+    if _clip is None or _pid is None:
+        raise HTTPException(status_code=404, detail=f"Clip not found: {clip_id}.")
+    _project = projects_mod.get_project(_pid)
+    if _project is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    _check_clip_owner(_project, user_email)
+    if (_clip.get("status") or "") != "done":
+        raise HTTPException(status_code=422, detail="Only a rendered clip can be cleaned — this one did not finish rendering.")
+    try:
+        return clip_clean_mod.preview_clean(
+            _pid, clip_id, body.remove_silence, body.remove_fillers, body.strength)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+@app.post("/api/clips/{clip_id}/clean", status_code=202)
+def clean_clip(
+    clip_id: str,
+    body: CleanClipRequest,
+    x_user_email: str | None = Header(default=None, alias="X-User-Email"),
+    authorization: str | None = Header(default=None),
+) -> dict:
+    """Clean one rendered clip (remove silences and/or filler words)
+    and render a NEW clip from it; the original stays untouched so
+    the user can switch back. 202 means "queued" — poll the returned
+    job. A clean is a re-render only: it never re-transcribes and
+    never charges processing minutes (same handling as a restyle).
+    A failed clean leaves the original clip untouched."""
+    _enforce_flag("clip_cleaning")
+    user_email = _identity_email(x_user_email, authorization)
+    _pid, _clip = render_mod.find_clip(clip_id)
+    if _clip is None or _pid is None:
+        raise HTTPException(status_code=404, detail=f"Clip not found: {clip_id}.")
+    _project = projects_mod.get_project(_pid)
+    if _project is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    _check_clip_owner(_project, user_email)
+    if (_clip.get("status") or "") != "done":
+        raise HTTPException(status_code=422, detail="Only a rendered clip can be cleaned — this one did not finish rendering.")
+    try:
+        _clean_safety = usage_limits_mod.check_render_safety(
+            user_email, _pid, [{"title": _clip.get("title") or clip_id}])
+    except usage_limits_mod.LimitError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail) from e
+    try:
+        # No minutes are reserved or charged for a clean: the clip's
+        # minutes were charged once, at analyze — a clean only
+        # re-renders from the stored transcript (same as a restyle
+        # under the weekly-only limits). The safety claim above is
+        # the only guard (re-render caps), dropped on failure.
+        return clip_clean_mod.trigger_clean(
+            clip_id,
+            user_email=user_email,
+            remove_silence=body.remove_silence,
+            remove_fillers=body.remove_fillers,
+            strength=body.strength,
+        )
+    except ValueError as e:
+        usage_limits_mod.drop_claim(_clean_safety.get("claim_id"))
+        if str(e).startswith("Clip not found"):
+            raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+@app.post("/api/clips/{clip_id}/clean/undo")
+def undo_clip_clean(
+    clip_id: str,
+    x_user_email: str | None = Header(default=None, alias="X-User-Email"),
+    authorization: str | None = Header(default=None),
+) -> dict:
+    """Undo a clean: delete the cleaned clip and return the original.
+    The original was never touched, so this always restores it."""
+    _enforce_flag("clip_cleaning")
+    user_email = _identity_email(x_user_email, authorization)
+    _pid, _clip = render_mod.find_clip(clip_id)
+    if _clip is None or _pid is None:
+        raise HTTPException(status_code=404, detail=f"Clip not found: {clip_id}.")
+    _project = projects_mod.get_project(_pid)
+    if _project is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    _check_clip_owner(_project, user_email)
+    try:
+        return clip_clean_mod.undo_clean(clip_id, user_email=user_email)
+    except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
 
 
@@ -1723,7 +3477,8 @@ def combine_project_clips(
     est_minutes = round(sum(max(0.0, float((by_id.get(cid) or {}).get("duration_sec") or 0)) for cid in body.clip_ids) / 60 * quality_mult, 2)
     reservation = None
     try:
-        reservation = credits_mod.reserve(user_email, est_minutes, 0, reason="combine", ref=project_id, multiplier=quality_mult)
+        # Weekly-only: no monthly credits reserve (see render).
+        reservation = _reserve_credits_or_none(user_email, est_minutes, 0, reason="combine", ref=project_id, multiplier=quality_mult)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
     try:
@@ -1732,7 +3487,7 @@ def combine_project_clips(
             user_email=user_email,
             clip_ids=body.clip_ids,
             title=body.title,
-            reservation_id=reservation["id"],
+            reservation_id=reservation["id"] if reservation else None,
         )
         # Honest estimate: the MULTIPLIED minutes this combine will cost,
         # the real output quality, and what the balance covers at it.
@@ -1741,7 +3496,8 @@ def combine_project_clips(
         result["quality"] = _q
         return result
     except ValueError as e:
-        credits_mod.release(reservation["id"])
+        if reservation is not None:
+            credits_mod.release(reservation["id"])
         if str(e) == "Project not found.":
             raise HTTPException(status_code=404, detail=str(e)) from e
         raise HTTPException(status_code=422, detail=str(e)) from e
@@ -1790,12 +3546,19 @@ def download_combined_srt(combined_id: str, user_email: str = Depends(_identity_
 # --- Admin login (separate page, email + password) ------------------------
 
 @app.post("/api/admin/login")
-def admin_login(body: AdminLoginRequest) -> dict:
+def admin_login(body: AdminLoginRequest, request: Request, response: Response) -> dict:
     """Separate admin login for /handrika/login. Checks the single
     admin email + password (PBKDF2 hash, never stored in plaintext)
-    and returns a signed 24-hour session token. Wrong email/password
-    gives the same 401 either way; 5 wrong attempts lock logins for
-    10 minutes (429). No admin credential set up yet -> 501."""
+    and starts a 24-hour admin session: the session is set as an
+    HttpOnly cookie, so the browser sends it automatically on every
+    admin request — in every tab — until it expires or the admin
+    logs out. The token is NEVER returned in the response body
+    (M7): the body carries only the email + expiry. Wrong
+    email/password gives the same 401 either way; 5 wrong attempts
+    lock logins for 10 minutes (429). No admin credential set up
+    yet -> 501. A state-changing login from a foreign origin is
+    refused (CSRF guard)."""
+    _enforce_admin_csrf(request)
     if not admin_auth_mod.admin_configured():
         raise HTTPException(status_code=501, detail="Admin login is not set up yet — the admin credential has not been created.")
     ok, retry_after, message = admin_auth_mod.login_attempt(body.email, body.password)
@@ -1810,25 +3573,42 @@ def admin_login(body: AdminLoginRequest) -> dict:
     session = admin_auth_mod.create_admin_session(body.email)
     if session is None:
         raise HTTPException(status_code=501, detail="Admin access is not configured — set ADMIN_TOKEN in the backend environment.")
+    response.set_cookie(
+        ADMIN_SESSION_COOKIE, session["token"], max_age=session["expires_in"],
+        httponly=True, secure=True, samesite="none", path="/")
     admin_audit_mod.log_admin_event("admin_login_success", f"Admin signed in ({body.email}).", body.email)
-    return {"token": session["token"], "email": session["email"], "expires_in": session["expires_in"]}
+    return {"email": session["email"], "expires_in": session["expires_in"]}
+
+
+@app.post("/api/admin/logout")
+def admin_logout(request: Request, response: Response) -> dict:
+    """End the admin session: the session token is revoked
+    server-side (a copied token stops working at once — M3) and the
+    session cookie is cleared. The frontend calls this on Log out;
+    it never needs a token. A state-changing logout from a foreign
+    origin is refused (CSRF guard)."""
+    _enforce_admin_csrf(request)
+    token = request.cookies.get(ADMIN_SESSION_COOKIE)
+    if token:
+        admin_auth_mod.revoke_admin_session(token)
+    response.delete_cookie(ADMIN_SESSION_COOKIE, path="/", samesite="none", secure=True)
+    return {"ok": True}
 
 
 @app.get("/api/admin/me")
-def admin_me(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_me(request: Request) -> dict:
     """Who the current admin session belongs to (for the /handrika
     pages to show "Signed in as ..."). 401 without a valid session
-    or ADMIN_TOKEN."""
-    require_admin(x_admin_token)
-    email = admin_auth_mod.verify_admin_session(x_admin_token) if x_admin_token else None
-    return {"email": email, "via": "session" if email else "token"}
+    cookie."""
+    email = require_admin(request)
+    return {"email": email, "via": "session"}
 
 
 @app.get("/api/admin/ai")
-def get_ai_settings(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def get_ai_settings(request: Request) -> dict:
     """Admin-only: whether the AI highlight provider is configured.
     The key itself is never returned."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return {
         # Configured means ANY provider source works: a stored key OR
         # the connected credential (gemini_connector). Checking only
@@ -1841,13 +3621,13 @@ def get_ai_settings(x_admin_token: str | None = Header(default=None, alias="X-Ad
 
 
 @app.patch("/api/admin/ai")
-def update_ai_settings(body: AiSettingsUpdate, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def update_ai_settings(body: AiSettingsUpdate, request: Request) -> dict:
     """Admin-only: store an AI provider key (0600 secret file, never
     returned by any GET). `api_key` is the primary provider key;
     `openrouter_api_key` is the free fallback key, used only when the
     primary fails. Without either, analysis still delivers the
     transcript and picks clips with the on-device rule."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     if body.api_key is None and body.openrouter_api_key is None:
         raise HTTPException(status_code=422, detail="Provide api_key or openrouter_api_key.")
     try:
@@ -1863,7 +3643,7 @@ def update_ai_settings(body: AiSettingsUpdate, x_admin_token: str | None = Heade
     if body.openrouter_api_key is not None:
         which.append("OpenRouter")
     # Key values never logged — only which provider key was saved.
-    admin_audit_mod.log_admin_event("ai_keys_saved", f"AI provider key saved ({' + '.join(which)}; values never logged).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("ai_keys_saved", f"AI provider key saved ({' + '.join(which)}; values never logged).", admin_email)
     return {"detail": "AI provider key saved.", "configured": True}
 
 
@@ -1874,35 +3654,35 @@ def update_ai_settings(body: AiSettingsUpdate, x_admin_token: str | None = Heade
 # local rule picker; each is tried once — a failure moves on.
 
 @app.get("/api/admin/ai/custom")
-def list_custom_providers(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def list_custom_providers(request: Request) -> dict:
     """Admin-only: the custom providers in chain order. No keys —
     the list view only says whether a key is stored."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return {"providers": [custom_ai_mod.public_view(p) for p in custom_ai_mod.load_providers()]}
 
 
 @app.post("/api/admin/ai/custom", status_code=201)
-def add_custom_provider(body: CustomProviderCreate, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def add_custom_provider(body: CustomProviderCreate, request: Request) -> dict:
     """Admin-only: add a custom provider. A duplicate name is a 409;
     a bad URL/model/key is a 422. Saving does not test the provider
     — use the test endpoint to check it answers."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     if custom_ai_mod.find_by_name(body.name) is not None:
         raise HTTPException(status_code=409, detail=f"A custom provider named '{body.name.strip()}' already exists.")
     try:
         provider = custom_ai_mod.add_provider(body.name, body.base_url, body.model, body.api_key, body.enabled)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
-    admin_audit_mod.log_admin_event("custom_provider_added", f"Custom AI provider '{body.name}' added (model {body.model}).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("custom_provider_added", f"Custom AI provider '{body.name}' added (model {body.model}).", admin_email)
     return {"provider": custom_ai_mod.public_view(provider)}
 
 
 @app.patch("/api/admin/ai/custom/{provider_id}")
-def update_custom_provider(provider_id: str, body: CustomProviderUpdate, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def update_custom_provider(provider_id: str, body: CustomProviderUpdate, request: Request) -> dict:
     """Admin-only: rename, re-point, change the model, replace the
     key, or enable/disable a custom provider. `api_key: None` keeps
     the stored key."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     existing = custom_ai_mod.get_provider(provider_id)
     if existing is None:
         raise HTTPException(status_code=404, detail="Custom provider not found.")
@@ -1918,43 +3698,43 @@ def update_custom_provider(provider_id: str, body: CustomProviderUpdate, x_admin
         updated = custom_ai_mod.update_provider(provider_id, patch)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
-    admin_audit_mod.log_admin_event("custom_provider_updated", f"Custom AI provider '{existing.get('name')}' updated ({', '.join(sorted(patch))}).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("custom_provider_updated", f"Custom AI provider '{existing.get('name')}' updated ({', '.join(sorted(patch))}).", admin_email)
     return {"provider": custom_ai_mod.public_view(updated)}
 
 
 @app.delete("/api/admin/ai/custom/{provider_id}")
-def delete_custom_provider(provider_id: str, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def delete_custom_provider(provider_id: str, request: Request) -> dict:
     """Admin-only: delete a custom provider and its stored key."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     if not custom_ai_mod.delete_provider(provider_id):
         raise HTTPException(status_code=404, detail="Custom provider not found.")
-    admin_audit_mod.log_admin_event("custom_provider_deleted", f"Custom AI provider {provider_id} deleted (stored key removed).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("custom_provider_deleted", f"Custom AI provider {provider_id} deleted (stored key removed).", admin_email)
     return {"detail": "Custom provider deleted."}
 
 
 @app.post("/api/admin/ai/custom/reorder")
-def reorder_custom_providers(body: CustomProviderReorder, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def reorder_custom_providers(body: CustomProviderReorder, request: Request) -> dict:
     """Admin-only: set the chain order. The body must list every
     provider id exactly once, in the order they should be tried."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     try:
         ordered = custom_ai_mod.reorder_providers(body.ids)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
-    admin_audit_mod.log_admin_event("custom_providers_reordered", f"Custom AI provider chain reordered ({len(body.ids)} providers).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("custom_providers_reordered", f"Custom AI provider chain reordered ({len(body.ids)} providers).", admin_email)
     return {"providers": [custom_ai_mod.public_view(p) for p in ordered]}
 
 
 @app.post("/api/admin/ai/custom/{provider_id}/test")
-def test_custom_provider(provider_id: str, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def test_custom_provider(provider_id: str, request: Request) -> dict:
     """Admin-only: send a tiny live request to one custom provider
     with its stored key and report honestly whether it answered.
     The result is stored on the provider record (last tested)."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     if custom_ai_mod.get_provider(provider_id) is None:
         raise HTTPException(status_code=404, detail="Custom provider not found.")
     result = custom_ai_mod.test_provider(provider_id)
-    admin_audit_mod.log_admin_event("custom_provider_tested", f"Custom AI provider {provider_id} tested (ok={result.get('ok')}).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("custom_provider_tested", f"Custom AI provider {provider_id} tested (ok={result.get('ok')}).", admin_email)
     return result
 
 
@@ -1973,11 +3753,11 @@ def turnstile_site_key() -> dict:
 
 
 @app.get("/api/admin/security/turnstile")
-def get_turnstile_settings(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def get_turnstile_settings(request: Request) -> dict:
     """Admin-only: whether Turnstile is configured, whether each
     key is set, and whether the admin switch is on. Values are
     never returned."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return {
         "configured": turnstile_mod.configured(),
         "enabled": turnstile_mod.is_enabled(),
@@ -1987,12 +3767,12 @@ def get_turnstile_settings(x_admin_token: str | None = Header(default=None, alia
 
 
 @app.patch("/api/admin/security/turnstile")
-def update_turnstile_settings(body: TurnstileSettingsUpdate, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def update_turnstile_settings(body: TurnstileSettingsUpdate, request: Request) -> dict:
     """Admin-only: save the Turnstile site key and/or secret key,
     and/or flip the on/off switch. The secret is stored in a 0600
     file and never returned. The bot check only runs once BOTH keys
     are set AND the switch is on."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     if body.site_key is None and body.secret_key is None and body.enabled is None:
         raise HTTPException(status_code=422, detail="Provide site_key, secret_key, or enabled.")
     try:
@@ -2012,7 +3792,7 @@ def update_turnstile_settings(body: TurnstileSettingsUpdate, x_admin_token: str 
     if body.enabled is not None:
         parts.append(f"switch {'on' if body.enabled else 'off'}")
     # Key values never logged.
-    admin_audit_mod.log_admin_event("turnstile_updated", f"Turnstile settings saved ({'; '.join(parts)}).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("turnstile_updated", f"Turnstile settings saved ({'; '.join(parts)}).", admin_email)
     return {"detail": "Turnstile settings saved.", "configured": turnstile_mod.configured(), "enabled": turnstile_mod.is_enabled()}
 
 
@@ -2074,36 +3854,33 @@ def list_jobs(status: str | None = None, limit: int = 50, user_email: str = Depe
 
 
 @app.get("/api/admin/storage")
-def admin_storage_status(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_storage_status(request: Request) -> dict:
     """Which storage backend is active. R2 reports "not configured"
     until real R2 credentials exist — nothing is faked here."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return storage_mod.storage_status()
 
 
 @app.post("/api/admin/storage/sweep")
-def admin_storage_sweep(
-    dry_run: bool = False,
-    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")
-) -> dict:
+def admin_storage_sweep(request: Request, dry_run: bool = False) -> dict:
     """Run the expired-retention sweeper now (admin only). With
     ?dry_run=true it reports what WOULD be deleted and deletes
     nothing. Real runs audit one row per deleted project (actor
     "system") in the admin audit log."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     result = storage_sweep_mod.sweep(dry_run=dry_run)
     admin_audit_mod.log_admin_event(
         "storage_sweep_run",
         f"Admin ran the storage sweep (dry_run={dry_run}): "
         f"{len(result['deleted'])} deleted, {len(result['would_delete'])} would delete, "
         f"{result['bytes_freed']} bytes freed, {len(result['errors'])} errors.",
-        _admin_email(x_admin_token),
+        admin_email,
     )
     return result
 
 
 @app.get("/api/admin/storage/overview")
-def admin_storage_overview(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_storage_overview(request: Request) -> dict:
     """Live system-wide storage overview (admin only, read-only).
 
     Totals + per-user rows are computed live from disk on every call
@@ -2112,25 +3889,25 @@ def admin_storage_overview(x_admin_token: str | None = Header(default=None, alia
     and audit log. No audit row is written: reading is not a
     mutation.
     """
-    require_admin(x_admin_token)
+    require_admin(request)
     return admin_storage_mod.storage_overview()
 
 
 @app.get("/api/admin/storage/settings")
-def admin_storage_settings_get(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_storage_settings_get(request: Request) -> dict:
     """Sweeper settings: enabled + sweep interval in hours."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return storage_sweep_mod.get_settings()
 
 
 @app.patch("/api/admin/storage/settings")
 def admin_storage_settings_update(
     body: dict,
-    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")
+    request: Request
 ) -> dict:
     """Update sweeper settings (interval_hours 1–168, enabled bool).
     Takes effect on the next sweep cycle — no server restart."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     try:
         updated = storage_sweep_mod.update_settings(body or {})
     except ValueError as e:
@@ -2139,15 +3916,15 @@ def admin_storage_settings_update(
         "storage_sweep_settings",
         f"Sweeper settings updated: enabled={updated['enabled']}, "
         f"interval_hours={updated['interval_hours']}.",
-        _admin_email(x_admin_token),
+        admin_email,
     )
     return updated
 
 
 @app.get("/api/admin/queue")
-def admin_queue_status(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_queue_status(request: Request) -> dict:
     """Live in-memory queue state: pending + active jobs, capacity."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return queue_mod.queue_status()
 
 
@@ -2196,6 +3973,10 @@ def register(
     _enforce_flag("signups")
     _enforce_anticheat(email=body.email, device_id=x_device_id,
                        ip=rate_limits_mod.client_ip(request))
+    # The device's owner BEFORE this registration binds it to the new
+    # account — the referral same-device check needs it (by the time a
+    # referral is applied below, the device is already re-bound).
+    previous_device_owner = devices_mod.device_owner(x_device_id) if x_device_id else None
     _enforce_device(body.email, x_device_id, user_agent)
     # Terms agreement: registration is refused without the tick.
     if not body.agreed_to_terms:
@@ -2238,6 +4019,49 @@ def register(
         f"New account {body.email}")
     anticheat_mod.record_event(
         "rapid_register", anticheat_mod.email_key(body.email), "New account registered")
+    if not auth_methods_mod.email_enabled():
+        # No verification step exists when email verification is off:
+        # the email is confirmed at signup, so mark it verified here.
+        # Without this the account stayed "unverified" forever — its
+        # device binding could be stolen by re-binding, and referral
+        # rewards waited on a verification that never comes.
+        devices_mod.mark_verified(body.email)
+    if body.referral_code:
+        # Referral codes are applied server-side at signup, with the
+        # registering email — never from a later unauthenticated call.
+        # A bad code never blocks registration; the note says so.
+        try:
+            rec = referrals_mod.apply_referral(
+                body.referral_code, body.email, x_device_id,
+                previous_device_owner=previous_device_owner)
+            settings = referrals_mod.get_settings()
+            if rec.get("status") == "rewarded":
+                session["detail"] = (
+                    session.get("detail", "")
+                    + " Referral reward credited: you earned "
+                    f"{int(settings['referee_reward_credits'])} credits and "
+                    f"{int(settings['referee_reward_minutes'])} minutes; your referrer earned "
+                    f"{int(settings['referrer_reward_credits'])} credits and "
+                    f"{int(settings['referrer_reward_minutes'])} minutes.")
+                # Paid right here (email already confirmed) — bell both
+                # sides, same wording as the verification path.
+                notifications_mod.notify_user(
+                    body.email, "referral", "Referral reward credited",
+                    f"You earned {int(settings['referee_reward_credits'])} credits and "
+                    f"{int(settings['referee_reward_minutes'])} minutes for signing up with a referral.",
+                    "/dashboard/referrals")
+                notifications_mod.notify_user(
+                    rec["referrer_email"], "referral", "Referral reward credited",
+                    f"Your referral signed up and verified: you earned "
+                    f"{int(settings['referrer_reward_credits'])} credits and "
+                    f"{int(settings['referrer_reward_minutes'])} minutes.",
+                    "/dashboard/referrals")
+            else:
+                session["detail"] = (
+                    session.get("detail", "")
+                    + " Referral code applied — the reward is credited once your email is verified.")
+        except ValueError as e:
+            session["detail"] = session.get("detail", "") + f" Referral code could not be applied: {e}."
     return session
 
 
@@ -2259,7 +4083,7 @@ def login(
     if not auth_configured():
         raise _not_configured()
     try:
-        return supabase_auth_mod.sign_in(body.email, body.password)
+        session = supabase_auth_mod.sign_in(body.email, body.password)
     except supabase_auth_mod.SupabaseAuthError as e:
         anticheat_mod.record_event(
             "failed_login", anticheat_mod.email_key(body.email), "Failed login attempt")
@@ -2267,6 +4091,15 @@ def login(
             "failed_login", anticheat_mod.ip_key(rate_limits_mod.client_ip(request)),
             f"Failed login for {body.email}")
         raise HTTPException(status_code=e.status, detail=e.detail) from e
+    # A successful Supabase sign-in proves the email is confirmed
+    # (unconfirmed users cannot sign in when confirmation is on, and
+    # are auto-confirmed when it is off) — so the account counts as
+    # verified from here on. Without this, accounts confirmed through
+    # Supabase's own link never entered the local verified list, which
+    # left referral rewards pending forever and device bindings
+    # stealable by re-binding.
+    devices_mod.mark_verified(body.email)
+    return session
 
 
 @app.post("/api/auth/refresh")
@@ -2310,6 +4143,10 @@ def google_auth(body: GoogleAuthRequest) -> dict:
     # Part 6: the email is only known after the Google exchange, so
     # the ban check runs here — a banned account gets the same 403.
     _enforce_not_banned((session.get("user") or {}).get("email"))
+    # A Google ID token proves the email belongs to the signer.
+    _google_email = (session.get("user") or {}).get("email")
+    if _google_email:
+        devices_mod.mark_verified(_google_email)
     return session
 
 
@@ -2356,21 +4193,47 @@ def auth_methods() -> AuthMethodsResponse:
 
 
 @app.get("/api/admin/auth-methods", response_model=AuthMethodsResponse)
-def admin_get_auth_methods(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> AuthMethodsResponse:
-    require_admin(x_admin_token)
+def admin_get_auth_methods(request: Request) -> AuthMethodsResponse:
+    require_admin(request)
     return AuthMethodsResponse(**auth_methods_mod.load_methods())
 
 
 @app.patch("/api/admin/auth-methods", response_model=AuthMethodsResponse)
-def admin_update_auth_methods(body: AuthMethodsUpdate, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> AuthMethodsResponse:
-    require_admin(x_admin_token)
+def admin_update_auth_methods(body: AuthMethodsUpdate, request: Request) -> AuthMethodsResponse:
+    admin_email = require_admin(request)
     result = AuthMethodsResponse(**auth_methods_mod.update_methods(body.email_verification_enabled, body.pin_enabled, body.google_login_enabled))
     changed = {k: v for k, v in {"email_verification": body.email_verification_enabled, "pin": body.pin_enabled, "google_login": body.google_login_enabled}.items() if v is not None}
-    admin_audit_mod.log_admin_event("auth_methods_updated", f"Auth methods updated ({', '.join(f'{k}={v}' for k, v in changed.items())}).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("auth_methods_updated", f"Auth methods updated ({', '.join(f'{k}={v}' for k, v in changed.items())}).", admin_email)
     return result
 
 
 # --- Forgot password: 6-digit email code and/or 4-digit PIN --------------
+
+def _request_reset_code(email: str, timeout: float = 5.0) -> str:
+    """Run password_reset.request_code() with a hard wall-clock cap.
+
+    The send is synchronous SMTP (30s socket timeout); a slow or
+    blocked mail host must never stall the endpoint — PIN recovery
+    needs no SMTP at all. Runs on a daemon thread and raises
+    TimeoutError when the cap is hit. The code is saved before the
+    send, so a late delivery still works; the caller falls back to
+    the PIN path.
+    """
+    outcome: dict = {}
+    def _run() -> None:
+        try:
+            outcome["message"] = password_reset_mod.request_code(email)
+        except Exception as e:  # noqa: BLE001 — re-raised by the caller
+            outcome["error"] = e
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+    thread.join(timeout=timeout)
+    if thread.is_alive():
+        raise TimeoutError(f"Reset-code send timed out after {timeout:g}s")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["message"]
+
 
 @app.post("/api/auth/forgot-password", response_model=ForgotPasswordResponse)
 def forgot_password(body: ForgotPasswordRequest, request: Request) -> ForgotPasswordResponse:
@@ -2392,7 +4255,16 @@ def forgot_password(body: ForgotPasswordRequest, request: Request) -> ForgotPass
         if email_mod.smtp_configured():
             methods.append("email_code")
             try:
-                message = password_reset_mod.request_code(body.email)
+                message = _request_reset_code(body.email)
+            except TimeoutError:
+                # Slow/blocked SMTP must never stall PIN recovery.
+                logger.warning("Reset-code send timed out (slow SMTP) — falling back to PIN")
+                if pin_on:
+                    return ForgotPasswordResponse(
+                        detail="If an account exists for this email, you can reset your password with your 4-digit PIN. (The email code could not be sent right now.)",
+                        methods=["pin"],
+                    )
+                raise HTTPException(status_code=502, detail="Could not send reset code: sending timed out.") from None
             except password_reset_mod.RateLimitedError as e:
                 # The middleware's forgot-password rule (3/hour) normally
                 # fires first; this is the backstop, and it carries
@@ -2494,12 +4366,12 @@ def set_user_pin(body: SetPinRequest, x_user_email: str | None = Header(default=
 
 
 @app.post("/api/admin/pin-clear", response_model=MessageResponse)
-def admin_clear_pin(body: PinClearRequest, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> MessageResponse:
+def admin_clear_pin(body: PinClearRequest, request: Request) -> MessageResponse:
     """Admin: clear a user's PIN (e.g. they forgot it and email
     verification is off). The user then sets a new PIN in settings."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     cleared = recovery_pin_mod.clear_pin(body.email)
-    admin_audit_mod.log_admin_event("pin_cleared", f"Recovery PIN cleared for {body.email}." if cleared else f"PIN clear requested for {body.email} (no PIN was set).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("pin_cleared", f"Recovery PIN cleared for {body.email}." if cleared else f"PIN clear requested for {body.email} (no PIN was set).", admin_email)
     return MessageResponse(detail=f"PIN cleared for {body.email}." if cleared else f"No PIN was set for {body.email}.")
 
 
@@ -2563,12 +4435,63 @@ def verify_email(token: str | None = None) -> MessageResponse:
 
 
 
+@app.get("/api/referrals/public")
+def referrals_public() -> dict:
+    """Public referral rewards (no sign-in): the register page shows
+    the live numbers next to a ?ref=CODE link instead of hardcoding
+    them. No user data, no codes — just the current admin settings."""
+    s = referrals_mod.get_settings()
+    return {
+        "referrer_reward_credits": int(s["referrer_reward_credits"]),
+        "referrer_reward_minutes": int(s["referrer_reward_minutes"]),
+        "referee_reward_credits": int(s["referee_reward_credits"]),
+        "referee_reward_minutes": int(s["referee_reward_minutes"]),
+        "upgrade_bonus_credits": int(s["upgrade_bonus_credits"]),
+        "max_referrals_per_user": int(s["max_referrals_per_user"]),
+        "reward_on": s["reward_on"],
+    }
+
+
 @app.get("/api/referrals/me")
 def referrals_me(
     x_user_email: str | None = Header(default=None, alias="X-User-Email"),
     authorization: str | None = Header(default=None),
 ) -> dict:
     return referrals_mod.my_referrals(_identity_email(x_user_email, authorization))
+
+
+def _released_device_owner(device_id: str) -> str | None:
+    """Email of the account a device was most recently re-bound FROM
+    (M5). devices.py releases a device bound to an *unverified*
+    account to the next account that claims it, and keeps only the
+    audit trail of that release ('rebind-unverified', detail
+    'Previous unverified claim by <email> released.'). The current
+    binding alone would never show the previous owner, so the
+    referral same-device check reads it here. A later fresh bind or
+    admin unbind supersedes the release (returns None); 'blocked'
+    and 'unbind-requested' entries change no ownership and are
+    skipped. Returns None when the device was never re-bound."""
+    try:
+        audit = devices_mod._load().get("audit") or []
+    except Exception:  # noqa: BLE001 - an unreadable audit means "no previous owner"
+        return None
+    want = (device_id or "")[:16] + "…"
+    prefix = "Previous unverified claim by "
+    suffix = " released."
+    for entry in reversed(audit):
+        if (entry.get("device_id") or "") != want:
+            continue
+        event = entry.get("event")
+        if event in ("blocked", "unbind-requested"):
+            continue
+        if event != "rebind-unverified":
+            return None
+        detail = entry.get("detail") or ""
+        if detail.startswith(prefix) and detail.endswith(suffix):
+            owner = detail[len(prefix):-len(suffix)].strip().lower()
+            return owner or None
+        return None
+    return None
 
 
 @app.post("/api/referrals/apply")
@@ -2578,69 +4501,109 @@ def referrals_apply(
     x_device_id: str | None = Header(default=None, alias="X-Device-Id"),
     authorization: str | None = Header(default=None),
 ) -> dict:
-    referee = (body.referee_email or _identity_email(x_user_email, authorization)).strip().lower()
+    # The referee is always the signed-in caller — never an email from
+    # the request body. The old body field let anyone attach their
+    # code to somebody else's account.
+    referee = _identity_email(x_user_email, authorization)
     device_id = body.device_id or x_device_id
+    # Same-device check, same as register(): the device owner BEFORE
+    # this referee claimed the device. The current binding alone
+    # proves nothing here — by apply time the device is already
+    # bound to the referee (a re-bind from an unverified referrer
+    # released it to them), so the released claim from the device
+    # audit is passed as previous_device_owner; without a release
+    # the current owner is the previous owner.
+    previous_device_owner = devices_mod.device_owner(device_id) if device_id else None
+    released_owner = _released_device_owner(device_id) if device_id else None
+    if released_owner:
+        previous_device_owner = released_owner
     try:
-        record = referrals_mod.apply_referral(body.code, referee, device_id)
+        record = referrals_mod.apply_referral(body.code, referee, device_id,
+                                              previous_device_owner=previous_device_owner)
     except ValueError as e:
         msg = str(e)
         if "cannot refer yourself" in msg or "same device" in msg:
             anticheat_mod.record_event(
                 "referral_abuse", anticheat_mod.email_key(referee), msg[:200])
         raise HTTPException(status_code=422, detail=str(e)) from e
+    if record.get("status") == "rewarded":
+        settings = referrals_mod.get_settings()
+        detail = (
+            "Referral recorded — reward credited: you earned "
+            f"{int(settings['referee_reward_credits'])} credits and "
+            f"{int(settings['referee_reward_minutes'])} minutes; your referrer earned "
+            f"{int(settings['referrer_reward_credits'])} credits and "
+            f"{int(settings['referrer_reward_minutes'])} minutes.")
+        # The reward paid right here (referee already confirmed), not
+        # at a later verification — so the bells fire here too, with
+        # the same wording verify_email uses. Without this, an
+        # immediately-paid reward was silent for both sides.
+        notifications_mod.notify_user(
+            referee, "referral", "Referral reward credited",
+            f"You earned {int(settings['referee_reward_credits'])} credits and "
+            f"{int(settings['referee_reward_minutes'])} minutes for signing up with a referral.",
+            "/dashboard/referrals")
+        notifications_mod.notify_user(
+            record["referrer_email"], "referral", "Referral reward credited",
+            f"Your referral signed up and verified: you earned "
+            f"{int(settings['referrer_reward_credits'])} credits and "
+            f"{int(settings['referrer_reward_minutes'])} minutes.",
+            "/dashboard/referrals")
+    else:
+        detail = "Referral recorded. The reward is credited after this email is verified."
     return {
-        "detail": "Referral recorded. The reward is credited after this email is verified.",
+        "detail": detail,
         "record": {**record, "referee_email": referrals_mod.mask_email(record["referee_email"])},
     }
 
 
 @app.get("/api/admin/referrals")
-def admin_referrals(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
-    require_admin(x_admin_token)
+def admin_referrals(request: Request) -> dict:
+    require_admin(request)
     return referrals_mod.admin_overview()
 
 
 @app.patch("/api/admin/referrals")
 def admin_update_referrals(
-    body: ReferralSettingsUpdate, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")
+    body: ReferralSettingsUpdate, request: Request
 ) -> dict:
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     changed = body.model_dump(exclude_unset=True)
     result = referrals_mod.update_settings(changed)
-    admin_audit_mod.log_admin_event("referral_settings_updated", f"Referral settings updated ({', '.join(f'{k}={v}' for k, v in changed.items())}).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("referral_settings_updated", f"Referral settings updated ({', '.join(f'{k}={v}' for k, v in changed.items())}).", admin_email)
     return result
 
 
 @app.post("/api/admin/referrals/disable")
 def admin_disable_referral(
-    body: ReferralCodeAction, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")
+    body: ReferralCodeAction, request: Request
 ) -> dict:
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     if not referrals_mod.set_code_disabled(body.code, True):
         raise HTTPException(status_code=404, detail=f"Unknown referral code: {body.code}.")
-    admin_audit_mod.log_admin_event("referral_code_disabled", f"Referral code {body.code.strip().upper()} disabled.", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("referral_code_disabled", f"Referral code {body.code.strip().upper()} disabled.", admin_email)
     return {"detail": f"Referral code {body.code.strip().upper()} disabled."}
 
 
 @app.post("/api/admin/referrals/enable")
 def admin_enable_referral(
-    body: ReferralCodeAction, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")
+    body: ReferralCodeAction, request: Request
 ) -> dict:
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     if not referrals_mod.set_code_disabled(body.code, False):
         raise HTTPException(status_code=404, detail=f"Unknown referral code: {body.code}.")
-    admin_audit_mod.log_admin_event("referral_code_enabled", f"Referral code {body.code.strip().upper()} enabled.", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("referral_code_enabled", f"Referral code {body.code.strip().upper()} enabled.", admin_email)
     return {"detail": f"Referral code {body.code.strip().upper()} enabled."}
 
 
 @app.post("/api/admin/referrals/upgrade-bonus")
 def admin_upgrade_bonus(
-    body: UpgradeBonusRequest, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")
+    body: UpgradeBonusRequest, request: Request
 ) -> dict:
     """Pay the upgrade bonus manually (test hook). In Phase 6 the
     payment webhook calls the same apply_upgrade_bonus() function."""
-    require_admin(x_admin_token)
-    paid = referrals_mod.apply_upgrade_bonus(body.referee_email, actor=_admin_email(x_admin_token))
+    admin_email = require_admin(request)
+    paid = referrals_mod.apply_upgrade_bonus(body.referee_email, actor=admin_email)
     if paid is None:
         raise HTTPException(status_code=422, detail="No upgrade bonus to pay for this user (no rewarded referral, or the bonus is 0 / already paid).")
     notifications_mod.notify_user(
@@ -2687,16 +4650,16 @@ def devices_request_unbind(
 
 
 @app.get("/api/admin/devices")
-def admin_devices(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
-    require_admin(x_admin_token)
+def admin_devices(request: Request) -> dict:
+    require_admin(request)
     return devices_mod.admin_overview()
 
 
 @app.post("/api/admin/devices/{user_id}/unbind")
 def admin_unbind_device(
-    user_id: str, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")
+    user_id: str, request: Request
 ) -> dict:
-    require_admin(x_admin_token)
+    require_admin(request)
     try:
         result = devices_mod.admin_unbind(user_id)
     except ValueError as e:
@@ -2705,58 +4668,58 @@ def admin_unbind_device(
 
 
 @app.get("/api/admin/smtp")
-def admin_get_smtp(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
-    require_admin(x_admin_token)
+def admin_get_smtp(request: Request) -> dict:
+    require_admin(request)
     return email_mod.smtp_settings()  # never includes the password
 
 
 @app.patch("/api/admin/smtp")
-def admin_update_smtp(body: SmtpSettingsUpdate, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
-    require_admin(x_admin_token)
+def admin_update_smtp(body: SmtpSettingsUpdate, request: Request) -> dict:
+    admin_email = require_admin(request)
     result = email_mod.update_smtp_settings(body.smtp_host, body.smtp_port, body.smtp_from, body.smtp_use_tls, body.smtp_user, body.smtp_password)
     changed = [name for name, val in (("host", body.smtp_host), ("port", body.smtp_port), ("from", body.smtp_from), ("use_tls", body.smtp_use_tls), ("user", body.smtp_user)) if val is not None]
     if body.smtp_password:
         changed.append("password replaced")
     # Password value never logged.
-    admin_audit_mod.log_admin_event("smtp_updated", f"SMTP settings updated ({', '.join(changed) or 'nothing'}).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("smtp_updated", f"SMTP settings updated ({', '.join(changed) or 'nothing'}).", admin_email)
     return result
 
 
 # --- Rate limits: admin-configurable, whole API (see rate_limits.py) -----
 
 @app.get("/api/admin/rate-limits")
-def admin_get_rate_limits(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_get_rate_limits(request: Request) -> dict:
     """Every rule with its limit / window / lock / enabled flag and the
     per-plan general limits. Changes take effect on the next request."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return rate_limits_mod.public_config(rate_limits_mod.load_config())
 
 
 @app.patch("/api/admin/rate-limits")
 def admin_update_rate_limits(
-    body: RateLimitsUpdate, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")
+    body: RateLimitsUpdate, request: Request
 ) -> dict:
     """Change limits, windows, locks or enable/disable per rule, e.g.
     {"rules": {"login": {"limit": 3}}} or
     {"rules": {"general": {"per_plan": {"creator": 150}}}}.
     Unknown rule / plan / non-positive limit -> 422."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     try:
         config = rate_limits_mod.update_rules(body)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
     logger.info("Admin updated rate limits")
-    admin_audit_mod.log_admin_event("rate_limits_updated", f"Rate limits updated ({', '.join(sorted((body.rules or {}).keys())) or 'no rules'}).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("rate_limits_updated", f"Rate limits updated ({', '.join(sorted((body.rules or {}).keys())) or 'no rules'}).", admin_email)
     return rate_limits_mod.public_config(config)
 
 
 @app.post("/api/admin/rate-limits/reset")
-def admin_reset_rate_limits(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_reset_rate_limits(request: Request) -> dict:
     """Clear every in-memory counter + lock (ops/test hook). Saved
     limits are untouched — only the live buckets reset."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     result = rate_limits_mod.reset_buckets()
-    admin_audit_mod.log_admin_event("rate_limits_reset", "All rate-limit counters + locks cleared (saved limits untouched).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("rate_limits_reset", "All rate-limit counters + locks cleared (saved limits untouched).", admin_email)
     return result
 
 
@@ -2771,171 +4734,65 @@ def maintenance_status() -> dict:
 
 
 @app.get("/api/admin/maintenance", response_model=MaintenanceSettings)
-def admin_get_maintenance(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> MaintenanceSettings:
+def admin_get_maintenance(request: Request) -> MaintenanceSettings:
     """Full state, including the auto-disable deadline."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return maintenance_mod.load_state()
 
 
 @app.patch("/api/admin/maintenance", response_model=MaintenanceSettings)
 def admin_update_maintenance(
-    body: MaintenanceUpdate, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")
+    body: MaintenanceUpdate, request: Request
 ) -> MaintenanceSettings:
     """Turn maintenance ON/OFF, change the message, allowed IPs or
     retry time. Enabling (re)arms the 30-minute safety timeout, so a
     crashed update can never leave the app stuck in maintenance."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     result = maintenance_mod.update_state(body)
     changed = ", ".join(sorted(body.model_dump(exclude_unset=True))) or "no fields"
-    admin_audit_mod.log_admin_event("maintenance_updated", f"Maintenance updated ({changed}).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("maintenance_updated", f"Maintenance updated ({changed}).", admin_email)
     return result
 
 
 @app.post("/api/admin/maintenance/begin-update", response_model=MaintenanceSettings)
-def admin_begin_update(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> MaintenanceSettings:
+def admin_begin_update(request: Request) -> MaintenanceSettings:
     """Auto-update hook, step 1: maintenance ON (with the update
     message + 30-minute safety timeout) BEFORE any code is touched."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     logger.info("Maintenance ON for automated update")
     result = maintenance_mod.begin_update()
-    admin_audit_mod.log_admin_event("maintenance_update_begun", "Maintenance ON for automated update (30-minute safety timeout armed).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("maintenance_update_begun", "Maintenance ON for automated update (30-minute safety timeout armed).", admin_email)
     return result
 
 
 @app.post("/api/admin/maintenance/end-update", response_model=MaintenanceSettings)
-def admin_end_update(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> MaintenanceSettings:
+def admin_end_update(request: Request) -> MaintenanceSettings:
     """Auto-update hook, step 2: maintenance OFF after a successful
     deploy + health check. The app is back to normal."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     logger.info("Maintenance OFF — update complete")
     result = maintenance_mod.end_update()
-    admin_audit_mod.log_admin_event("maintenance_update_ended", "Maintenance OFF — update complete.", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("maintenance_update_ended", "Maintenance OFF — update complete.", admin_email)
     return result
-
-
-# --- Emergency lockdown + intrusion alarm (see emergency.py) -----------
-
-@app.get("/api/emergency/status")
-def emergency_status() -> dict:
-    """Public: is the app in emergency lockdown, why, and how many jobs
-    are paused. Never blocked by lockdown itself — the frontend polls
-    this to show the red banner."""
-    return emergency_mod.public_status(paused_jobs=progress_mod.paused_job_count())
-
-
-@app.get("/api/admin/emergency", response_model=EmergencySettings)
-def admin_get_emergency(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
-    """Full lockdown state + recent security events (admin only)."""
-    require_admin(x_admin_token)
-    state = emergency_mod.load_state()
-    return {**state.model_dump(), "events": emergency_mod.list_events(20),
-            "paused_jobs": progress_mod.paused_job_count()}
-
-
-@app.patch("/api/admin/emergency", response_model=EmergencySettings)
-def admin_update_emergency(
-    body: EmergencyUpdate, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")
-) -> EmergencySettings:
-    """Change which triggers auto-engage lockdown (per trigger type)."""
-    require_admin(x_admin_token)
-    state = emergency_mod.load_state()
-    if body.auto_lockdown is not None:
-        unknown = sorted(set(body.auto_lockdown) - set(emergency_mod.TRIGGERS))
-        if unknown:
-            raise HTTPException(status_code=422, detail=f"Unknown trigger(s): {', '.join(unknown)}.")
-        state.auto_lockdown.update(body.auto_lockdown)
-    if body.reason is not None:
-        state.reason = body.reason
-    emergency_mod.save_state(state)
-    changed = []
-    if body.auto_lockdown is not None:
-        changed.append("auto_lockdown=" + ",".join(sorted(body.auto_lockdown)))
-    if body.reason is not None:
-        changed.append(f"reason={body.reason}")
-    admin_audit_mod.log_admin_event("emergency_settings_updated", f"Emergency settings updated ({'; '.join(changed) or 'no fields'}).", _admin_email(x_admin_token))
-    return state
-
-
-@app.post("/api/admin/emergency/lockdown", response_model=EmergencySettings)
-def admin_engage_lockdown(
-    body: LockdownRequest | None = None,
-    x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
-) -> EmergencySettings:
-    """Manual lockdown: pause everything NOW. Jobs freeze where they
-    are; unlock resumes them exactly. Nothing is lost."""
-    require_admin(x_admin_token)
-    state = emergency_mod.engage_lockdown(
-        (body.reason if body else None) or "Manual lockdown by admin", "admin")
-    logger.warning("Emergency lockdown ENGAGED by admin")
-    return state
-
-
-@app.post("/api/admin/emergency/unlock", response_model=EmergencySettings)
-def admin_release_lockdown(
-    request: Request, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")
-) -> EmergencySettings:
-    """Release lockdown: every paused job resumes where it stopped.
-
-    Unlocking TRUSTS this device/IP: the unlocking IP is recorded in
-    known_admin_ips (via note_admin_ip — the middleware already does
-    this for every valid /api/admin/* call, and it is re-asserted here
-    so the unlock path itself guarantees it, even for an IP never seen
-    before). The admin page shows the newly trusted IP afterwards."""
-    require_admin(x_admin_token)
-    ip = rate_limits_mod.client_ip(request)
-    emergency_mod.note_admin_ip(ip)
-    state = emergency_mod.disengage_lockdown()
-    trusted = ip in emergency_mod.load_state().known_admin_ips
-    detail = "Lockdown released by admin."
-    if trusted:
-        detail += f" Unlocking IP {ip} is a known admin IP."
-    admin_audit_mod.log_admin_event("emergency_unlocked", detail, _admin_email(x_admin_token))
-    logger.warning("Emergency lockdown released by admin")
-    return state
-
-
-@app.delete("/api/admin/emergency/known-ips/{ip}")
-def admin_delete_known_ip(ip: str, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
-    """Remove one IP from the known-admin-IP list (a lost device, a
-    stale address, or an IP that should no longer be trusted). The
-    next valid admin credential from that IP is treated as new again
-    (and locks down when the new_admin_ip trigger is ON). 404 when
-    the IP is not in the list."""
-    require_admin(x_admin_token)
-    if not emergency_mod.remove_known_admin_ip(ip):
-        raise HTTPException(status_code=404, detail=f"IP {ip} is not a known admin IP.")
-    admin_audit_mod.log_admin_event(
-        "emergency_known_ip_removed", f"Known admin IP removed: {ip}.", _admin_email(x_admin_token))
-    return {"detail": f"Removed known admin IP {ip}.",
-            "known_admin_ips": emergency_mod.load_state().known_admin_ips}
-
-
-@app.get("/api/admin/emergency/events")
-def admin_emergency_events(
-    limit: int = 100, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")
-) -> dict:
-    """Security event log, newest first (admin only)."""
-    require_admin(x_admin_token)
-    return {"events": emergency_mod.list_events(limit)}
 
 
 # --- Out-of-band webhook alerts (see alerts.py) --------------------------
 
 @app.get("/api/admin/alerts")
-def admin_get_alerts(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_get_alerts(request: Request) -> dict:
     """Admin-only: whether a webhook URL is configured, whether
     alerts are switched on, and a host-only hint of the receiver.
     The URL itself is never returned."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return alerts_mod.status()
 
 
 @app.patch("/api/admin/alerts")
-def admin_update_alerts(body: alerts_mod.AlertsUpdate, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_update_alerts(body: alerts_mod.AlertsUpdate, request: Request) -> dict:
     """Admin-only: save the webhook URL and/or flip the on/off
     switch. An empty webhook_url clears the stored URL. The URL is
     stored in a 0600 file and never returned or logged."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     if body.webhook_url is None and body.enabled is None:
         raise HTTPException(status_code=422, detail="Provide webhook_url or enabled.")
     try:
@@ -2954,16 +4811,16 @@ def admin_update_alerts(body: alerts_mod.AlertsUpdate, x_admin_token: str | None
     if body.enabled is not None:
         parts.append(f"switch {'on' if body.enabled else 'off'}")
     # The URL value is never logged.
-    admin_audit_mod.log_admin_event("alerts_updated", f"Webhook alert settings saved ({'; '.join(parts)}).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("alerts_updated", f"Webhook alert settings saved ({'; '.join(parts)}).", admin_email)
     return {"detail": "Webhook alert settings saved.", **alerts_mod.status()}
 
 
 @app.post("/api/admin/alerts/test")
-def admin_test_alerts(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_test_alerts(request: Request) -> dict:
     """Admin-only: send ONE test ping to the configured webhook URL
     and report the honest delivery status (delivered / failed +
     HTTP status). 409 when no URL is configured or alerts are off."""
-    require_admin(x_admin_token)
+    require_admin(request)
     try:
         result = alerts_mod.send_test()
     except alerts_mod.AlertsNotConfigured as e:
@@ -3004,49 +4861,49 @@ def get_public_page(slug: str) -> dict:
 
 
 @app.get("/api/admin/pages")
-def admin_list_pages(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_list_pages(request: Request) -> dict:
     """Every custom page, including hidden ones (admin only)."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return {"pages": pages_mod.list_pages()}
 
 
 @app.post("/api/admin/pages", status_code=201)
-def admin_create_page(body: pages_mod.CustomPageCreate, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_create_page(body: pages_mod.CustomPageCreate, request: Request) -> dict:
     """Create a custom page. Duplicate slug -> 409, bad slug/title/
     content or a reserved slug -> 422."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     try:
         page = pages_mod.create_page(body.slug, body.title, body.content, body.visible)
     except FileExistsError as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
-    admin_audit_mod.log_admin_event("page_created", f"Custom page '{body.slug}' created (visible={body.visible}).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("page_created", f"Custom page '{body.slug}' created (visible={body.visible}).", admin_email)
     return page
 
 
 @app.patch("/api/admin/pages/{slug}")
-def admin_update_page(slug: str, body: pages_mod.CustomPageUpdate, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_update_page(slug: str, body: pages_mod.CustomPageUpdate, request: Request) -> dict:
     """Edit a custom page (title, content and/or visibility)."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     try:
         page = pages_mod.update_page(slug, body.title, body.content, body.visible)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
-    admin_audit_mod.log_admin_event("page_updated", f"Custom page '{slug}' updated.", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("page_updated", f"Custom page '{slug}' updated.", admin_email)
     return page
 
 
 @app.delete("/api/admin/pages/{slug}")
-def admin_delete_page(slug: str, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
-    require_admin(x_admin_token)
+def admin_delete_page(slug: str, request: Request) -> dict:
+    admin_email = require_admin(request)
     try:
         pages_mod.delete_page(slug)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
-    admin_audit_mod.log_admin_event("page_deleted", f"Custom page '{slug}' deleted.", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("page_deleted", f"Custom page '{slug}' deleted.", admin_email)
     return {"detail": f"Page '{slug}' deleted."}
 
 
@@ -3056,51 +4913,51 @@ def admin_delete_page(slug: str, x_admin_token: str | None = Header(default=None
 # and reversible from the admin panel.
 
 @app.get("/api/admin/anticheat")
-def admin_anticheat_summary(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_anticheat_summary(request: Request) -> dict:
     """Totals, flagged identities, active blocks, recent events."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return anticheat_mod.admin_summary()
 
 
 @app.get("/api/admin/anticheat/events")
-def admin_anticheat_events(limit: int = 50, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_anticheat_events(request: Request, limit: int = 50) -> dict:
     """Anti-cheat event log, newest first (default 50, max 200)."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return {"events": anticheat_mod.list_events(limit)}
 
 
 @app.post("/api/admin/anticheat/unblock")
-def admin_anticheat_unblock(body: anticheat_mod.UnblockRequest, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_anticheat_unblock(body: anticheat_mod.UnblockRequest, request: Request) -> dict:
     """Lift a temporary auto-block. The score and flags stay as
     history — only the block itself is cleared."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     if not anticheat_mod.unblock(body.identity):
         raise HTTPException(status_code=404, detail=f"No anti-cheat record for '{body.identity}'.")
-    admin_audit_mod.log_admin_event("anticheat_unblocked", f"Anti-cheat block lifted for {body.identity} (score/flags kept as history).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("anticheat_unblocked", f"Anti-cheat block lifted for {body.identity} (score/flags kept as history).", admin_email)
     return {"detail": f"Unblocked {body.identity}."}
 
 
 @app.get("/api/admin/anticheat/settings")
-def admin_anticheat_settings(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_anticheat_settings(request: Request) -> dict:
     """The auto-ban threshold: how many temporary blocks an email
     identity gets before it auto-bans (default 3)."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return {"auto_ban_after_blocks": anticheat_mod.get_auto_ban_threshold(),
             "min": anticheat_mod.MIN_AUTO_BAN_AFTER_BLOCKS,
             "max": anticheat_mod.MAX_AUTO_BAN_AFTER_BLOCKS}
 
 
 @app.put("/api/admin/anticheat/settings")
-def admin_anticheat_update_settings(body: AutoBanSettingsUpdate, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_anticheat_update_settings(body: AutoBanSettingsUpdate, request: Request) -> dict:
     """Set the auto-ban threshold (1–10; anything else is a 422 from
     the model). Audit-logged. Takes effect immediately for the next
     temporary block — blocks already counted are not re-scored."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     try:
         value = anticheat_mod.set_auto_ban_threshold(body.auto_ban_after_blocks)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
-    admin_audit_mod.log_admin_event("anticheat_auto_ban_threshold", f"Auto-ban threshold set to {value} temporary blocks.", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("anticheat_auto_ban_threshold", f"Auto-ban threshold set to {value} temporary blocks.", admin_email)
     return {"auto_ban_after_blocks": value}
 
 
@@ -3129,7 +4986,308 @@ def my_subscription(user_email: str = Depends(_identity_email)) -> dict:
         "period_start": sub["period_start"],
         "period_end": sub["period_end"],
         "is_active": sub.get("status") == "active",
+        # The gateway of the last purchase — the profile page reads
+        # it to say honestly whether auto-pay is available on it.
+        "gateway": sub.get("gateway"),
     }
+
+
+# --- Razorpay Subscriptions billing (razorpay_billing.py) ----------------
+# The gateway is the source of truth for recurring charges: the
+# subscribe endpoint creates a REAL Razorpay Subscription (TEST
+# mode only) and the plan is granted only by a signature-verified
+# webhook. POST /api/billing/verify only confirms the checkout —
+# it never grants a plan. See RAZORPAY_BILLING.md.
+
+class SubscribeBody(BaseModel):
+    plan_id: str
+    period: str = "monthly"
+
+
+@app.get("/api/billing/topup-packs")
+def list_topup_packs() -> list[dict]:
+    """The top-up packs (price, minutes, validity) from the server
+    store — never hardcoded. Public: the Upgrade page shows the pack
+    price in the user's currency."""
+    from . import topup_packs as topup_packs_mod
+    return [p.model_dump() for p in topup_packs_mod.load_packs() if p.is_active]
+
+
+@app.get("/api/billing/me")
+def billing_me(user_email: str = Depends(_identity_email)) -> dict:
+    """The signed-in user's billing view: current plan, subscription
+    status, next billing date, payment history and warnings."""
+    return razorpay_mod.get_billing_me(user_email)
+
+
+@app.post("/api/billing/subscribe")
+def billing_subscribe(body: SubscribeBody, user_email: str = Depends(_identity_email)) -> dict:
+    """Create a Razorpay Subscription (monthly/yearly) for a plan.
+    The billing currency is resolved server-side from the user's
+    locked country (INR for India, USD otherwise) — the client
+    never chooses it. Returns the subscription id + the public key
+    id for Razorpay Checkout. The plan is NOT granted here — only
+    the webhook grants it. Raises 422 for a bad plan/period or an
+    existing active subscription; 503 when Razorpay is not configured."""
+    currency = str(country_mod.resolve_currency(email=user_email).get("currency") or "INR").upper()
+    if currency not in ("INR", "USD"):
+        currency = "INR"
+    try:
+        return razorpay_mod.create_subscription(user_email, body.plan_id, body.period, currency)
+    except razorpay_mod.NotConfigured as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
+    except razorpay_mod.RazorpayError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+class VerifyCheckoutBody(BaseModel):
+    razorpay_payment_id: str
+    razorpay_subscription_id: str
+    razorpay_signature: str
+
+
+@app.post("/api/billing/verify")
+def billing_verify(body: VerifyCheckoutBody, user_email: str = Depends(_identity_email)) -> dict:
+    """Confirm a Razorpay Checkout payment (HMAC-SHA256 of
+    "payment_id|subscription_id", constant-time). This only
+    confirms the checkout — the plan is granted by the webhook.
+    The subscription must belong to the signed-in user."""
+    sub = razorpay_mod._find_sub_by_rzp_id(
+        razorpay_mod._load_subs()["subscriptions"], body.razorpay_subscription_id)
+    if sub is None or sub.get("user_id") != user_email:
+        raise HTTPException(status_code=403, detail="That subscription does not belong to you.")
+    if not razorpay_mod.verify_checkout_signature(
+            body.razorpay_payment_id, body.razorpay_subscription_id, body.razorpay_signature):
+        raise HTTPException(status_code=401, detail="Bad checkout signature.")
+    return {"ok": True, "detail": "Payment received, activating",
+            "razorpay_subscription_id": body.razorpay_subscription_id}
+
+
+@app.post("/api/billing/cancel")
+def billing_cancel(user_email: str = Depends(_identity_email)) -> dict:
+    """Cancel auto-renew at the end of the current cycle. The plan
+    stays active until the period ends, then moves to Free."""
+    try:
+        return razorpay_mod.cancel(user_email)
+    except razorpay_mod.RazorpayError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+class ChangePlanBody(BaseModel):
+    plan_id: str
+    period: str = "monthly"
+
+
+@app.post("/api/billing/change-plan")
+def billing_change_plan(body: ChangePlanBody, user_email: str = Depends(_identity_email)) -> dict:
+    """Change plan: an upgrade (higher monthly price) applies now;
+    a downgrade applies at the cycle end."""
+    try:
+        return razorpay_mod.change_plan(user_email, body.plan_id, body.period)
+    except razorpay_mod.RazorpayError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+class TopupBody(BaseModel):
+    pack_id: str = "topup-60"
+
+
+@app.post("/api/billing/topup")
+def billing_topup(body: TopupBody, user_email: str = Depends(_identity_email)) -> dict:
+    """Create a Razorpay Order for a top-up pack. Paid plans only.
+    The minutes are added only after the payment.captured webhook."""
+    try:
+        return razorpay_mod.create_topup(user_email, body.pack_id)
+    except razorpay_mod.NotConfigured as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
+    except razorpay_mod.RazorpayError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+class VerifyTopupBody(BaseModel):
+    razorpay_payment_id: str
+    razorpay_order_id: str
+    razorpay_signature: str
+
+
+@app.post("/api/billing/topup/verify")
+def billing_topup_verify(body: VerifyTopupBody, user_email: str = Depends(_identity_email)) -> dict:
+    """Confirm a top-up checkout (HMAC-SHA256 of
+    "payment_id|order_id"). Records the payment as verified — the
+    minutes are added by the payment.captured webhook, never here."""
+    if not razorpay_mod.verify_topup_signature(
+            body.razorpay_payment_id, body.razorpay_order_id, body.razorpay_signature):
+        raise HTTPException(status_code=401, detail="Bad checkout signature.")
+    try:
+        return razorpay_mod.confirm_topup_payment(
+            user_email, body.razorpay_payment_id, body.razorpay_order_id)
+    except razorpay_mod.RazorpayError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+# --- Top-ups (Task 3): extra minutes -------------------------------------
+# The Task 3 surface. The older /api/billing/topup endpoints still
+# work unchanged; these are the fixed paths the frontend builds
+# to. Packs are priced in the user's currency; eligibility is
+# enforced server-side; minutes are granted only by the webhook.
+
+class TopupOrderBody(BaseModel):
+    pack_id: str
+
+
+class TopupVerifyBody(BaseModel):
+    razorpay_payment_id: str
+    razorpay_order_id: str
+    razorpay_signature: str
+
+
+@app.get("/api/topups/packs")
+def list_topup_packs_v3(user_email: str = Depends(_identity_email)) -> dict:
+    """The top-up packs in the user's currency, with the eligible
+    flag the frontend builds the buy button from:
+    {eligible, reason, currency, packs: [{id, name, minutes,
+    price_minor, validity_days, is_active, sort_order}]}. Free
+    users get eligible=false (TOPUP_NOT_ALLOWED); USD users get
+    eligible=false, reason 'coming_soon', packs [] until USD is
+    live. validity_days is always 180 — minutes expire 6 months
+    after purchase, never from first use."""
+    return topups_mod.public_packs(user_email)
+
+
+@app.post("/api/topups/order")
+def create_topup_order(body: TopupOrderBody, user_email: str = Depends(_identity_email)) -> dict:
+    """Create a Razorpay Order for a top-up pack (TEST mode only).
+    Eligibility is re-checked server-side. Returns {order_id,
+    razorpay_order_id, amount_minor, currency, key_id}. The
+    minutes are added only after the payment.captured / order.paid
+    webhook — never here."""
+    try:
+        result = razorpay_mod.create_topup(user_email, body.pack_id)
+    except razorpay_mod.NotConfigured as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
+    except razorpay_mod.RazorpayError as e:
+        message = str(e)
+        if message.startswith("TOPUP_NOT_ALLOWED"):
+            raise HTTPException(status_code=422, detail={
+                "code": "TOPUP_NOT_ALLOWED",
+                "message": topups_mod.TOPUP_NOT_ALLOWED_MSG,
+                "action": "upgrade"}) from e
+        raise HTTPException(status_code=422, detail=message) from e
+    return {"order_id": result["order_id"],
+            "razorpay_order_id": result["razorpay_order_id"],
+            "amount_minor": result["amount_minor"],
+            "currency": result["currency"],
+            "key_id": result["key_id"]}
+
+
+@app.post("/api/topups/verify")
+def verify_topup_order(body: TopupVerifyBody, user_email: str = Depends(_identity_email)) -> dict:
+    """Confirm a top-up checkout (HMAC-SHA256 of
+    "order_id|payment_id" with the key secret, constant-time —
+    Razorpay's real Checkout signature order). This only confirms
+    the checkout — the minutes are added by the payment.captured /
+    order.paid webhook, never here."""
+    if not topups_mod.verify_order_signature(
+            body.razorpay_order_id, body.razorpay_payment_id, body.razorpay_signature):
+        raise HTTPException(status_code=401, detail="Bad checkout signature.")
+    try:
+        result = razorpay_mod.confirm_topup_payment(
+            user_email, body.razorpay_payment_id, body.razorpay_order_id)
+    except razorpay_mod.RazorpayError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    return {**result, "detail": "Payment received, adding minutes"}
+
+
+@app.post("/api/webhooks/razorpay")
+async def razorpay_webhook(request: Request) -> dict:
+    """THE Razorpay webhook URL to paste in the Razorpay dashboard:
+    POST {APP_URL}/api/webhooks/razorpay. Reads the RAW body,
+    verifies X-Razorpay-Signature (HMAC-SHA256 with the webhook
+    secret), rejects on mismatch (401), and processes the event
+    idempotently by X-Razorpay-Event-Id. Subscription events are
+    handled here; one-time order events fall through to the same
+    verification the payments webhook uses (they arrive on this
+    URL too when the dashboard is configured with it). Returns 200
+    quickly; errors are logged without secrets."""
+    raw = await request.body()
+    headers = dict(request.headers)
+    try:
+        return razorpay_mod.handle_webhook(raw, headers)
+    except razorpay_mod.PaymentError as e:
+        raise HTTPException(status_code=401, detail=str(e)) from e
+    except razorpay_mod.RazorpayError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+@app.get("/api/admin/razorpay/status")
+def admin_razorpay_status(request: Request) -> dict:
+    """Razorpay configuration state (configured / not-configured
+    only — never a key value)."""
+    require_admin(request)
+    return razorpay_mod.status()
+
+
+@app.post("/api/admin/razorpay/sync-plans")
+def admin_razorpay_sync_plans(request: Request) -> dict:
+    """Create Razorpay Plans for every fixed-price plan + period
+    that does not have one yet (or whose price changed — a new
+    Razorpay plan is created, never an edit). Audit-logged."""
+    admin_email = require_admin(request)
+    try:
+        result = razorpay_mod.sync_plans()
+    except razorpay_mod.NotConfigured as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
+    except razorpay_mod.RazorpayError as e:
+        raise HTTPException(status_code=502, detail=str(e)) from e
+    admin_audit_mod.log_admin_event(
+        "razorpay_sync", f"Synced {len(result['synced'])} Razorpay plan(s).", admin_email)
+    return result
+
+
+@app.get("/api/admin/razorpay/webhooks")
+def admin_razorpay_webhooks(request: Request) -> list[dict]:
+    """The webhook log (most recent first) — every delivery, its
+    status, and whether it was a duplicate."""
+    require_admin(request)
+    return razorpay_mod.list_webhook_events()
+
+
+@app.post("/api/admin/razorpay/webhooks/{event_id}/replay")
+def admin_razorpay_replay(event_id: str, request: Request) -> dict:
+    """Re-process a recorded webhook event. Safe: the handler is
+    idempotent by event id AND by period/order key, so replaying
+    can never double-grant. Audit-logged."""
+    admin_email = require_admin(request)
+    try:
+        result = razorpay_mod.replay_webhook_event(event_id)
+    except razorpay_mod.RazorpayError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    admin_audit_mod.log_admin_event(
+        "razorpay_webhook_replayed", f"Replayed webhook event {event_id}.", admin_email)
+    return result
+
+
+@app.get("/api/admin/payments")
+def admin_payments_overview(request: Request) -> dict:
+    """Payments, refunds, failed payments, subscriptions and a plan
+    breakdown (admin only)."""
+    require_admin(request)
+    return razorpay_mod.admin_payments_overview()
+
+
+@app.post("/api/admin/razorpay/run-downgrades")
+def admin_run_downgrades(request: Request) -> dict:
+    """Run the downgrade job now (admin only): users whose period
+    ended with no successful renewal move to Free; pending
+    downgrades apply at the cycle end."""
+    admin_email = require_admin(request)
+    result = razorpay_mod.run_downgrade_job()
+    admin_audit_mod.log_admin_event(
+        "razorpay_downgrades_run",
+        f"Downgraded {len(result['downgraded'])} to Free, {len(result['past_due'])} past due, "
+        f"{len(result['applied_pending'])} pending changes applied.",
+        admin_email)
+    return {"ok": True, **result}
 
 
 @app.get("/api/me/storage")
@@ -3140,6 +5298,360 @@ def my_storage(user_email: str = Depends(_identity_email)) -> dict:
     or a limit itself."""
     plan = _effective_plan(user_email)
     return storage_usage_mod.compute_usage(user_email, plan)
+
+
+# --- Daily/weekly usage limits + fair-use safety limits (2026-11-23) -----
+# See usage_limits.py. The hidden clip cap and every safety value
+# are admin-only: they never appear in GET /api/usage, GET
+# /api/plans, or any other public response.
+
+class UserSettingsUpdate(BaseModel):
+    timezone: str | None = None
+
+
+class UserLimitOverridesUpdate(BaseModel):
+    # Minute overrides accept fractions (a 30s video is 0.5 min);
+    # clip/count overrides are whole numbers. Weekly-only: there is
+    # no daily_minutes override (the daily limit was removed).
+    weekly_minutes: float | None = None
+    hidden_max_clips_per_project: int | None = None
+    safety_max_clips_per_project: int | None = None
+    safety_max_clips_per_day: int | None = None
+    safety_max_concurrent_jobs: int | None = None
+    safety_max_rerenders_per_clip_per_day: int | None = None
+    safety_max_render_seconds_per_day: int | None = None
+    reason: str | None = None
+
+
+class TopupGrantRequest(BaseModel):
+    minutes: float = Field(..., gt=0)
+    expires_at: int = Field(..., gt=0)
+    reason: str = ""
+
+
+class AdminTopupPackCreate(BaseModel):
+    id: str | None = None
+    name: str
+    minutes: int = Field(..., gt=0)
+    price_inr_paise: int = Field(..., ge=0)
+    price_usd_cents: int = Field(..., ge=0)
+    validity_days: int = Field(180, ge=1)
+    is_active: bool = True
+    sort_order: int = 0
+
+
+class AdminTopupPackUpdate(BaseModel):
+    name: str | None = None
+    minutes: int | None = Field(default=None, gt=0)
+    price_inr_paise: int | None = Field(default=None, ge=0)
+    price_usd_cents: int | None = Field(default=None, ge=0)
+    validity_days: int | None = Field(default=None, ge=1)
+    is_active: bool | None = None
+    sort_order: int | None = None
+
+
+class AdminGrantMinutesBody(BaseModel):
+    minutes: float = Field(..., gt=0)
+    source: str = "promo"
+    expiry_days: int = Field(90, ge=0)
+    reason: str = ""
+
+
+class AdminRevokeMinutesBody(BaseModel):
+    bucket_id: str
+    reason: str = ""
+
+
+class AdminAllowTopupBody(BaseModel):
+    allow: bool
+    reason: str = ""
+
+
+class AdminTopupRefundBody(BaseModel):
+    order_id: str | None = None
+    bucket_id: str | None = None
+    reason: str = ""
+
+
+class AdminTopupSettingsBody(BaseModel):
+    refund_window_days: int | None = Field(default=None, ge=0)
+    usd_enabled: bool | None = None
+
+
+class AbuseFlagActionRequest(BaseModel):
+    action: str
+    note: str = ""
+
+
+@app.get("/api/usage")
+def my_usage(user_email: str = Depends(_identity_email)) -> dict:
+    """The signed-in user's weekly usage against their plan limit,
+    in their own timezone: {timezone, weekly {used, limit,
+    resets_at}, topup_minutes, extra_minutes, buckets [{id, source,
+    minutes_total, minutes_remaining, expires_at, pack_id}],
+    storage {used_bytes, limit_bytes}}. The weekly window is 7
+    days from the user's billing date (never Monday). The hidden
+    clip cap and safety limits never appear here."""
+    return usage_limits_mod.get_usage(user_email)
+
+
+@app.get("/api/me/settings")
+def my_settings(user_email: str = Depends(_identity_email)) -> dict:
+    """The signed-in user's settings (today: timezone only)."""
+    return {"timezone": usage_limits_mod.get_timezone(user_email)}
+
+
+@app.put("/api/me/settings")
+def update_my_settings(body: UserSettingsUpdate, user_email: str = Depends(_identity_email)) -> dict:
+    """Set the user's timezone (used for the weekly window).
+    An unknown timezone is a 422; omitted fields are left alone."""
+    if body.timezone is None:
+        return {"timezone": usage_limits_mod.get_timezone(user_email)}
+    try:
+        return usage_limits_mod.set_timezone(user_email, body.timezone)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+@app.get("/api/admin/usage/report")
+def admin_usage_report(request: Request, user_id: str | None = None, week: str | None = None, date: str | None = None) -> dict:
+    """Admin usage report: one row per (user, billing-anchored
+    week) — {rows: [{user_id, week_start, minutes_used, jobs,
+    topup_used}]}. Optional ?user_id=, ?week= (YYYY-MM-DD week
+    start) and ?date= (YYYY-MM-DD, the week containing that date)
+    filters."""
+    require_admin(request)
+    return usage_limits_mod.usage_report(user_id=user_id, week=week, date=date)
+
+
+@app.get("/api/admin/users/{user_id}/overrides")
+def admin_get_user_overrides(user_id: str, request: Request) -> dict:
+    """Admin: the per-user limit overrides for a user (weekly,
+    hidden clip cap, all five safety fields) plus the stored reason
+    and who set them. Empty when none are set."""
+    require_admin(request)
+    return {"overrides": usage_limits_mod.get_overrides(user_id)}
+
+
+@app.put("/api/admin/users/{user_id}/overrides")
+def admin_set_user_overrides(user_id: str, body: UserLimitOverridesUpdate, request: Request) -> dict:
+    """Admin: set per-user limit overrides (weekly, hidden clip
+    cap, all five safety fields). reason is REQUIRED — an override
+    without one is a 422. Audit-logged."""
+    admin_email = require_admin(request)
+    reason = (body.reason or "").strip()
+    if not reason:
+        raise HTTPException(status_code=422, detail="An override needs a reason.")
+    fields = body.model_dump(exclude_unset=True)
+    fields.pop("reason", None)
+    if not fields:
+        raise HTTPException(status_code=422, detail="No override fields given.")
+    try:
+        overrides = usage_limits_mod.set_overrides(user_id, fields, reason, admin_email)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    changed = ", ".join(sorted(fields))
+    admin_audit_mod.log_admin_event(
+        "user_limit_overrides_set",
+        f"Limit overrides for {user_id} set ({changed}); reason: {reason}.", admin_email)
+    return {"overrides": overrides}
+
+
+@app.post("/api/admin/users/{user_id}/topup")
+def admin_grant_user_topup(user_id: str, body: TopupGrantRequest, request: Request) -> dict:
+    """Admin: grant top-up minutes to a user (consumable pool,
+    expires at expires_at, epoch seconds). Audit-logged."""
+    admin_email = require_admin(request)
+    try:
+        result = usage_limits_mod.grant_topup(user_id, body.minutes, body.expires_at, body.reason)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    admin_audit_mod.log_admin_event(
+        "user_topup_granted",
+        f"Granted {body.minutes} top-up minutes to {user_id} (expires {body.expires_at}).",
+        admin_email)
+    return result
+
+
+# --- Top-ups (Task 3): admin ---------------------------------------------
+
+@app.get("/api/admin/topups/packs")
+def admin_list_topup_packs(request: Request) -> list[dict]:
+    """Admin: all top-up packs (including inactive)."""
+    require_admin(request)
+    return topups_mod.list_packs_admin()
+
+
+@app.post("/api/admin/topups/packs")
+def admin_create_topup_pack(body: AdminTopupPackCreate, request: Request) -> dict:
+    """Admin: create a top-up pack. Audit-logged."""
+    admin_email = require_admin(request)
+    try:
+        return topups_mod.create_pack(body.model_dump(), admin_email)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+@app.patch("/api/admin/topups/packs/{pack_id}")
+def admin_update_topup_pack(pack_id: str, body: AdminTopupPackUpdate, request: Request) -> dict:
+    """Admin: edit a top-up pack (name, minutes, prices, validity,
+    active, sort order). Audit-logged."""
+    admin_email = require_admin(request)
+    try:
+        return topups_mod.update_pack(pack_id, body.model_dump(exclude_unset=True), admin_email)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+@app.get("/api/admin/users/{user_id}/buckets")
+def admin_user_buckets(user_id: str, request: Request) -> dict:
+    """Admin: one user's minute buckets (all sources, including
+    expired/revoked) — {buckets: [{id, source, minutes_total,
+    minutes_remaining, expires_at, pack_id}]}."""
+    require_admin(request)
+    return {"buckets": topups_mod.list_buckets(user_id, include_expired=True)}
+
+
+@app.post("/api/admin/users/{user_id}/grant-minutes")
+def admin_grant_minutes(user_id: str, body: AdminGrantMinutesBody, request: Request) -> dict:
+    """Admin: grant bonus minutes (promo or compensation) with a
+    reason and expiry. Each grant is audited and shown to the user
+    as 'Bonus minutes'. Bonus minutes are never refundable."""
+    admin_email = require_admin(request)
+    if not (body.reason or "").strip():
+        raise HTTPException(status_code=422, detail="A grant needs a reason.")
+    try:
+        return topups_mod.grant_admin_minutes(
+            user_id, body.minutes, body.source, body.expiry_days, body.reason, admin_email)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+@app.post("/api/admin/users/{user_id}/revoke-minutes")
+def admin_revoke_minutes(user_id: str, body: AdminRevokeMinutesBody, request: Request) -> dict:
+    """Admin: revoke a bucket (remaining minutes go to 0).
+    Audit-logged."""
+    admin_email = require_admin(request)
+    owned = any(b.get("id") == body.bucket_id
+                for b in topups_mod.list_buckets(user_id, include_expired=True))
+    if not owned:
+        raise HTTPException(status_code=422, detail="That bucket does not belong to this user.")
+    try:
+        return topups_mod.revoke_bucket(body.bucket_id, body.reason or "", admin_email)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+@app.post("/api/admin/users/{user_id}/allow-topup")
+def admin_allow_topup(user_id: str, body: AdminAllowTopupBody, request: Request) -> dict:
+    """Admin: allow (or disallow) top-up purchases for a user
+    without a paid plan (the Business path). Audit-logged."""
+    admin_email = require_admin(request)
+    return topups_mod.set_allow_topup(user_id, body.allow, admin_email, body.reason or "")
+
+
+@app.post("/api/admin/topups/refund")
+def admin_topup_refund(body: AdminTopupRefundBody, request: Request) -> dict:
+    """Admin: refund a top-up order (by order_id or bucket_id).
+    Refundable only when none of the pack's minutes were used and
+    the request is within the refund window (default 7 days).
+    Creates the Razorpay refund, zeroes the bucket, audit-logs it.
+    503 when Razorpay is not configured (no refund can be made)."""
+    admin_email = require_admin(request)
+    try:
+        order, bucket, payment_id = topups_mod.prepare_refund(body.order_id, body.bucket_id)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    if not payment_id:
+        raise HTTPException(status_code=422, detail="No Razorpay payment is recorded for this order.")
+    if not razorpay_mod.is_configured():
+        raise HTTPException(status_code=503, detail="Razorpay is not configured — the refund cannot be made.")
+    try:
+        razorpay_mod.refund_payment(payment_id)
+    except razorpay_mod.RazorpayError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    return topups_mod.apply_refund(order, bucket, body.reason or "", admin_email)
+
+
+@app.get("/api/admin/topups/report")
+def admin_topup_report(request: Request) -> dict:
+    """Admin: top-up report — {revenue (minor units by currency),
+    minutes_sold, minutes_used, minutes_expired, per_pack,
+    bonus_granted}."""
+    require_admin(request)
+    return topups_mod.topup_report()
+
+
+@app.post("/api/admin/topups/expire")
+def admin_topup_expire(request: Request) -> dict:
+    """Admin: run the bucket expiry job now (the nightly job):
+    mark past-expiry buckets expired and warn users 7 days and 1
+    day before a bucket with minutes expires."""
+    require_admin(request)
+    return topups_mod.expire_buckets()
+
+
+@app.get("/api/admin/topups/settings")
+def admin_topup_settings(request: Request) -> dict:
+    """Admin: top-up settings (refund window, USD live)."""
+    require_admin(request)
+    return topups_mod.get_settings()
+
+
+@app.post("/api/admin/topups/settings")
+def admin_update_topup_settings(body: AdminTopupSettingsBody, request: Request) -> dict:
+    """Admin: update top-up settings. Audit-logged."""
+    admin_email = require_admin(request)
+    try:
+        return topups_mod.update_settings(body.model_dump(exclude_unset=True), admin_email)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+@app.get("/api/admin/safety/events")
+def admin_safety_events(request: Request, limit_key: str | None = None,
+                        user_id: str | None = None, limit: int = 100) -> dict:
+    """Admin: every safety block, newest first. Optional
+    ?limit_key= / ?user_id= filters. Never exposed to users."""
+    require_admin(request)
+    return {"events": usage_limits_mod.list_safety_events(
+        limit_key=limit_key, user_id=user_id, limit=limit)}
+
+
+@app.get("/api/admin/users/{user_id}/safety-events")
+def admin_user_safety_events(user_id: str, request: Request) -> dict:
+    """Admin: the safety blocks for one user, newest first."""
+    require_admin(request)
+    return {"events": usage_limits_mod.list_safety_events(user_id=user_id)}
+
+
+@app.get("/api/admin/abuse-flags")
+def admin_abuse_flags(request: Request, status: str | None = None) -> dict:
+    """Admin: abuse flags for review (flagged, never auto-banned).
+    Optional ?status= filter."""
+    require_admin(request)
+    return {"flags": usage_limits_mod.list_abuse_flags(status=status)}
+
+
+@app.post("/api/admin/abuse-flags/{flag_id}/action")
+def admin_abuse_flag_action(flag_id: str, body: AbuseFlagActionRequest, request: Request) -> dict:
+    """Admin: act on an abuse flag — review / dismiss / warn /
+    limit / suspend. The action is recorded and audit-logged. No
+    action here bans a user automatically; a suspension is a
+    separate admin decision."""
+    admin_email = require_admin(request)
+    try:
+        flag = usage_limits_mod.act_on_abuse_flag(flag_id, body.action, body.note)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    if flag is None:
+        raise HTTPException(status_code=404, detail=f"Unknown abuse flag: {flag_id}.")
+    admin_audit_mod.log_admin_event(
+        "abuse_flag_action",
+        f"Abuse flag {flag_id} ({flag.get('user_id')}) actioned: {body.action}"
+        + (f" — {body.note}" if body.note else "") + ".",
+        admin_email)
+    return {"flag": flag}
 
 
 @app.get("/api/flags")
@@ -3224,6 +5736,25 @@ async def payment_webhook(gateway: str, request: Request) -> dict:
         raise HTTPException(status_code=404, detail=f"Unknown gateway: {gateway}.")
     raw = await request.body()
     headers = dict(request.headers)
+    # Recurring (Razorpay Subscriptions) events go to the billing
+    # handler first: the gateway charges on its own schedule and
+    # this endpoint only extends the plan from a signature-verified
+    # event. Anything that is not a subscription event falls through
+    # to the one-time payment path below, unchanged.
+    if gateway == "razorpay":
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            parsed = {}
+        event = str(parsed.get("event") or "")
+        if event.startswith("subscription.") or event.startswith("refund.") or event == "payment.refunded":
+            try:
+                result = razorpay_mod.handle_webhook(raw, headers)
+            except razorpay_mod.PaymentError as e:
+                raise HTTPException(status_code=401, detail=str(e)) from e
+            except razorpay_mod.RazorpayError as e:
+                raise HTTPException(status_code=422, detail=str(e)) from e
+            return {"ok": True, "recurring": True, "event": event, **result}
     try:
         order, info = payments_mod.verify_webhook(gateway, raw, headers)
     except payments_mod.PaymentError as e:
@@ -3271,16 +5802,16 @@ async def payment_webhook(gateway: str, request: Request) -> dict:
 
 
 @app.get("/api/admin/credits")
-def admin_list_credits(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_list_credits(request: Request) -> dict:
     """All users' credit balances (admin only)."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return {"balances": credits_mod.list_balances()}
 
 
 @app.get("/api/admin/credits/{email}")
-def admin_get_credits(email: str, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_get_credits(email: str, request: Request) -> dict:
     """One user's balance + ledger (admin only)."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return {
         "balance": credits_mod.get_balance(email),
         "ledger": credits_mod.get_ledger(email),
@@ -3288,10 +5819,15 @@ def admin_get_credits(email: str, x_admin_token: str | None = Header(default=Non
 
 
 @app.post("/api/admin/credits/grant")
-def admin_grant_credits(body: CreditsGrantRequest, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
-    """Admin top-up (audit-logged). The granted minutes/clips never
-    reset at the monthly boundary."""
-    require_admin(x_admin_token)
+def admin_grant_credits(body: CreditsGrantRequest, request: Request) -> dict:
+    """Admin top-up (audit-logged). WEEKLY-ONLY: the monthly credits
+    grant is disabled — grant Extra minutes instead (POST
+    /api/admin/users/{id}/grant-minutes or /topup)."""
+    require_admin(request)
+    if credits_mod.weekly_only_limits():
+        raise HTTPException(
+            status_code=422,
+            detail="The monthly credits system is disabled (weekly-only limits). Grant Extra minutes instead: POST /api/admin/users/{id}/grant-minutes.")
     try:
         return credits_mod.grant(body.email, body.minutes, body.clips, reason=body.reason, admin_email="admin")
     except ValueError as e:
@@ -3299,10 +5835,15 @@ def admin_grant_credits(body: CreditsGrantRequest, x_admin_token: str | None = H
 
 
 @app.post("/api/admin/credits/adjust")
-def admin_adjust_credits(body: CreditsAdjustRequest, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_adjust_credits(body: CreditsAdjustRequest, request: Request) -> dict:
     """Admin adjust of the granted bucket only (audit-logged). Plan
-    quota is never touched; the balance never goes below zero."""
-    require_admin(x_admin_token)
+    quota is never touched; the balance never goes below zero.
+    WEEKLY-ONLY: disabled — the monthly credits system is off."""
+    require_admin(request)
+    if credits_mod.weekly_only_limits():
+        raise HTTPException(
+            status_code=422,
+            detail="The monthly credits system is disabled (weekly-only limits). Adjust Extra minutes from the Top-ups admin page instead.")
     try:
         return credits_mod.adjust_grant(body.email, body.minutes_delta, body.clips_delta, reason=body.reason, admin_email="admin")
     except ValueError as e:
@@ -3310,12 +5851,12 @@ def admin_adjust_credits(body: CreditsAdjustRequest, x_admin_token: str | None =
 
 
 @app.get("/api/admin/users")
-def admin_users_list(limit: int = 50, offset: int = 0, search: str | None = None, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_users_list(request: Request, limit: int = 50, offset: int = 0, search: str | None = None) -> dict:
     """Admin users dashboard (read-only): every real user from the
     Supabase Admin API joined with plan / status / storage / credits.
     Server-side pagination (limit/offset) + email search. Unconfigured
     auth -> 501; bad admin token -> 401 (require_admin)."""
-    require_admin(x_admin_token)
+    require_admin(request)
     try:
         return admin_users_mod.list_users(search=search, limit=limit, offset=offset)
     except supabase_auth_mod.SupabaseAuthError as e:
@@ -3323,17 +5864,17 @@ def admin_users_list(limit: int = 50, offset: int = 0, search: str | None = None
 
 
 @app.get("/api/admin/subscriptions")
-def admin_list_subscriptions(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_list_subscriptions(request: Request) -> dict:
     """All users' plans (admin only)."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return {"subscriptions": subscriptions_mod.list_subscriptions()}
 
 
 @app.post("/api/admin/users/{email}/plan")
-def admin_set_user_plan(email: str, body: SetUserPlanRequest, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_set_user_plan(email: str, body: SetUserPlanRequest, request: Request) -> dict:
     """Admin sets a user's plan (audit-logged). The admin panel also
     uses this after a verified payment outside the webhooks."""
-    require_admin(x_admin_token)
+    require_admin(request)
     try:
         result = subscriptions_mod.set_plan(email, body.plan_slug, billing=body.billing, actor="admin")
     except ValueError as e:
@@ -3347,13 +5888,13 @@ def admin_set_user_plan(email: str, body: SetUserPlanRequest, x_admin_token: str
 
 
 @app.post("/api/admin/users/{email}/cancel")
-def admin_cancel_user_plan(email: str, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
-    """Admin cancels a user's paid plan back to free Starter."""
-    require_admin(x_admin_token)
+def admin_cancel_user_plan(email: str, request: Request) -> dict:
+    """Admin cancels a user's paid plan back to the free plan."""
+    require_admin(request)
     result = subscriptions_mod.cancel_to_free(email)
     notifications_mod.notify_user(
-        email, "plan", "Your plan changed to Starter",
-        "Your paid plan was cancelled — you are back on the free Starter plan.",
+        email, "plan", "Your plan changed to Free",
+        "Your paid plan was cancelled — you are back on the free plan.",
         "/dashboard/upgrade")
     return result
 
@@ -3382,11 +5923,11 @@ def _user_exists(email: str) -> bool:
 
 
 @app.post("/api/admin/users/{email}/ban")
-def admin_ban_user(email: str, body: BanUserRequest, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_ban_user(email: str, body: BanUserRequest, request: Request) -> dict:
     """Ban a user. The reason is REQUIRED (missing/blank -> 422 via
     the model + the strip check). Banning an unknown email -> 404.
     Writes the ban store + an audit row."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     email = (email or "").strip().lower()
     if not email or "@" not in email:
         raise HTTPException(status_code=422, detail="A valid user email is required.")
@@ -3395,58 +5936,58 @@ def admin_ban_user(email: str, body: BanUserRequest, x_admin_token: str | None =
         raise HTTPException(status_code=422, detail="A ban reason is required.")
     if not _user_exists(email):
         raise HTTPException(status_code=404, detail=f"No user with email '{email}'.")
-    entry = user_bans_mod.ban_user(email, reason, banned_by=_admin_email(x_admin_token))
-    admin_audit_mod.log_admin_event("user_banned", f"Banned {email} — reason: {reason}", _admin_email(x_admin_token))
+    entry = user_bans_mod.ban_user(email, reason, banned_by=admin_email)
+    admin_audit_mod.log_admin_event("user_banned", f"Banned {email} — reason: {reason}", admin_email)
     return {"email": email, "banned": True, "reason": entry["reason"],
             "banned_at": entry["banned_at"], "banned_by": entry["banned_by"]}
 
 
 @app.post("/api/admin/users/{email}/unban")
-def admin_unban_user(email: str, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_unban_user(email: str, request: Request) -> dict:
     """Lift a ban. Unbanning a user who is not banned -> 404 (a clear
     'nothing to lift' answer, not a silent no-op). Writes an audit
     row; the account works again immediately (login + API calls)."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     email = (email or "").strip().lower()
     if not user_bans_mod.unban_user(email):
         raise HTTPException(status_code=404, detail=f"No ban to lift for '{email}' — the user is not banned.")
-    admin_audit_mod.log_admin_event("user_unbanned", f"Unbanned {email}.", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("user_unbanned", f"Unbanned {email}.", admin_email)
     return {"email": email, "banned": False, "detail": f"Unbanned {email}."}
 
 
 @app.get("/api/admin/payments/gateways")
-def admin_list_gateways(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> list[dict]:
+def admin_list_gateways(request: Request) -> list[dict]:
     """Gateway config status (admin only). Key values are never
     returned — configured is a boolean per field."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return payments_mod.list_gateways()
 
 
 @app.get("/api/admin/payments/balances")
-def admin_gateway_balances(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_gateway_balances(request: Request) -> dict:
     """Real gateway balances (admin only, server-side). Each row is
     {gateway, name, status, balance, currency, note}: "ok" carries
     the balance exactly as the gateway returned it; "not_supported"
     means the gateway has no balance API (never a number);
     "not_configured" means no keys are saved; "error" carries the
     gateway's own message. Read-only — no audit row is written."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return {"balances": payments_mod.get_gateway_balances()}
 
 
 @app.get("/api/admin/payments/priority")
-def admin_get_gateway_priority(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_get_gateway_priority(request: Request) -> dict:
     """The gateway fallback priority order (admin only)."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return {"order": payments_mod.get_gateway_priority(),
             "default": list(payments_mod.DEFAULT_GATEWAY_PRIORITY)}
 
 
 @app.put("/api/admin/payments/priority")
-def admin_set_gateway_priority(body: GatewayPriorityUpdate, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_set_gateway_priority(body: GatewayPriorityUpdate, request: Request) -> dict:
     """Save the gateway fallback priority (admin only). Must list
     every gateway exactly once. Audit-logged."""
-    require_admin(x_admin_token)
+    require_admin(request)
     try:
         order = payments_mod.set_gateway_priority(body.order)
     except ValueError as e:
@@ -3455,36 +5996,46 @@ def admin_set_gateway_priority(body: GatewayPriorityUpdate, x_admin_token: str |
 
 
 @app.patch("/api/admin/payments/gateways/{gateway}")
-def admin_set_gateway_keys(gateway: str, body: GatewayKeysUpdate, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
-    """Admin saves gateway keys (write-only, 0600, audit-logged).
-    Only the fields for that gateway are accepted; a key value is
-    never returned by any endpoint."""
-    require_admin(x_admin_token)
+def admin_set_gateway_keys(gateway: str, body: GatewayKeysUpdate, request: Request) -> dict:
+    """Admin saves gateway keys (write-only, 0600, audit-logged)
+    and/or switches the gateway on/off. Only the fields for that
+    gateway are accepted; a key value is never returned by any
+    endpoint. Disabling a gateway never deletes its keys, so it can
+    be switched back on without re-pasting them."""
+    require_admin(request)
     if gateway not in payments_mod.GATEWAYS:
         raise HTTPException(status_code=404, detail=f"Unknown gateway: {gateway}.")
+    enabled = body.enabled
+    if enabled is not None:
+        try:
+            payments_mod.set_gateway_enabled(gateway, bool(enabled))
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e)) from e
     fields = [f for f, _ in payments_mod.GATEWAY_KEY_FIELDS.get(gateway, [])] \
         + list(payments_mod.GATEWAY_OPTIONAL_FIELDS.get(gateway, []))
     keys = {f: v for f, v in body.model_dump().items() if f in fields and v is not None}
-    if not keys:
+    if keys:
+        try:
+            payments_mod.set_gateway_keys(gateway, keys)
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e)) from e
+    if enabled is None and not keys:
         raise HTTPException(status_code=422, detail=f"No {payments_mod.GATEWAYS[gateway]['name']} key fields were provided.")
-    try:
-        payments_mod.set_gateway_keys(gateway, keys)
-    except ValueError as e:
-        raise HTTPException(status_code=422, detail=str(e)) from e
-    return {"ok": True, "gateway": gateway, "configured": payments_mod.gateway_configured(gateway)}
+    return {"ok": True, "gateway": gateway, "configured": payments_mod.gateway_configured(gateway),
+            "enabled": payments_mod.gateway_enabled(gateway)}
 
 
 @app.get("/api/admin/payments/orders")
-def admin_list_orders(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_list_orders(request: Request) -> dict:
     """All payment orders (admin only)."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return {"orders": [payments_mod._public_order(o) for o in payments_mod.list_orders()]}
 
 
 @app.get("/api/admin/payments/orders/{order_id}")
-def admin_get_order(order_id: str, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_get_order(order_id: str, request: Request) -> dict:
     """One payment order (admin only)."""
-    require_admin(x_admin_token)
+    require_admin(request)
     order = payments_mod.get_order(order_id)
     if order is None:
         raise HTTPException(status_code=404, detail=f"Unknown order: {order_id}.")
@@ -3492,18 +6043,17 @@ def admin_get_order(order_id: str, x_admin_token: str | None = Header(default=No
 
 
 @app.post("/api/admin/payments/orders/{order_id}/refund")
-def admin_refund_order(order_id: str, body: RefundRequest, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_refund_order(order_id: str, body: RefundRequest, request: Request) -> dict:
     """Refund a paid order, admin-only, server-side. The refund goes
     through the gateway's own API for the STORED order amount; on
     success the order becomes 'refunded' and the buyer's plan is
-    reversed to free Starter (only when they still hold the plan
+    reversed to the free plan (only when they still hold the plan
     this order bought). Idempotent — refunding an already-refunded
     order returns the existing refund. 422 for an unpaid order,
     502 when the gateway refuses."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     # The admin email for the audit log: the session token carries
     # it; a raw ADMIN_TOKEN has no email, so it logs as "admin".
-    admin_email = admin_auth_mod.verify_admin_session(x_admin_token) or "admin"
     try:
         order, refunded = payments_mod.refund_order(order_id, body.reason or "", admin_email)
     except payments_mod.PaymentNotConfigured as e:
@@ -3521,7 +6071,7 @@ def admin_refund_order(order_id: str, body: RefundRequest, x_admin_token: str | 
             f"Your {plan.name} payment of {order.get('amount_major')} "
             f"{order.get('currency')} was refunded in full"
             + (f" ({body.reason})." if body.reason else ".")
-            + " Your plan is back to free Starter.",
+            + " Your plan is back to the free plan.",
             "/dashboard/upgrade")
         notifications_mod.notify_admin(
             "refund", "Refund issued",
@@ -3532,66 +6082,66 @@ def admin_refund_order(order_id: str, body: RefundRequest, x_admin_token: str | 
 
 
 @app.get("/api/admin/payments/audit")
-def admin_payments_audit(limit: int = 100, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_payments_audit(request: Request, limit: int = 100) -> dict:
     """Payment audit log, newest first (admin only): order created,
     webhook received/verified/rejected, signature results, amount
     checks, activations, duplicates, expiry refusals, refunds."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return {"events": payments_mod.list_audit(limit)}
 
 
 @app.get("/api/admin/audit")
-def admin_audit_log(limit: int = 100, source: str | None = None, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_audit_log(request: Request, limit: int = 100, source: str | None = None) -> dict:
     """Combined audit log, newest first (admin only): every admin
     action (admin_audit.log) plus the payment, credit, country,
     device and security-event logs. Read-only — there is no endpoint
     that edits or deletes audit entries. ``source`` filters to one
     log (admin/payments/credits/country/devices/security); ``limit``
     caps at 200."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return {"events": admin_audit_mod.list_combined(limit, source)}
 
 
 @app.get("/api/admin/flags")
-def admin_list_flags(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_list_flags(request: Request) -> dict:
     """Feature flags (admin only)."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return {"flags": flags_mod.all_flags()}
 
 
 @app.patch("/api/admin/flags")
-def admin_set_flags(body: FlagsUpdateRequest, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_set_flags(body: FlagsUpdateRequest, request: Request) -> dict:
     """Flip feature flags (admin only). A snapshot of the previous
     settings is taken first, so rollback can restore them."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     versions_mod.snapshot("Before feature flag change")
     try:
         result = {"flags": flags_mod.set_flags(body.flags)}
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
-    admin_audit_mod.log_admin_event("flags_updated", f"Feature flags updated ({', '.join(f'{k}={v}' for k, v in body.flags.items())}).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("flags_updated", f"Feature flags updated ({', '.join(f'{k}={v}' for k, v in body.flags.items())}).", admin_email)
     return result
 
 
 @app.get("/api/admin/versions")
-def admin_list_versions(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_list_versions(request: Request) -> dict:
     """Version history: builds + settings snapshots (admin only)."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return {"entries": versions_mod.list_entries(50)}
 
 
 @app.post("/api/admin/versions/{snapshot_id}/rollback")
-def admin_rollback(snapshot_id: str, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_rollback(snapshot_id: str, request: Request) -> dict:
     """Restore a settings snapshot (plans + flags only). This NEVER
     touches user data — no credits, subscriptions, payments,
     projects, clips or accounts are changed. The response says so
     explicitly."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     try:
         result = versions_mod.rollback(snapshot_id)
     except (ValueError, KeyError) as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
-    admin_audit_mod.log_admin_event("version_rollback", f"Settings rolled back to snapshot {snapshot_id} ({', '.join(result.get('restored') or []) or 'nothing'} restored; user data untouched).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("version_rollback", f"Settings rolled back to snapshot {snapshot_id} ({', '.join(result.get('restored') or []) or 'nothing'} restored; user data untouched).", admin_email)
     return result
 
 
@@ -3639,43 +6189,43 @@ def read_all_notifications(user_email: str = Depends(_identity_email)) -> dict:
 
 
 @app.get("/api/admin/notifications")
-def admin_list_notifications(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_list_notifications(request: Request) -> dict:
     """The admin inbox (admin only) — everything addressed to
     "admin", newest first, plus delivery status (email_status)."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return {"notifications": notifications_mod.list_for("admin")}
 
 
 @app.post("/api/admin/notifications/{notification_id}/read")
-def admin_read_notification(notification_id: str, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_read_notification(notification_id: str, request: Request) -> dict:
     """Mark one admin-inbox notification read (admin only)."""
-    require_admin(x_admin_token)
+    require_admin(request)
     if not notifications_mod.mark_read(notification_id, "admin"):
         raise HTTPException(status_code=404, detail="Notification not found.")
     return {"ok": True}
 
 
 @app.post("/api/admin/notifications/read-all")
-def admin_read_all_notifications(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_read_all_notifications(request: Request) -> dict:
     """Mark all admin-inbox notifications read (admin only)."""
-    require_admin(x_admin_token)
+    require_admin(request)
     return {"ok": True, "marked_read": notifications_mod.mark_all_read("admin")}
 
 
 @app.post("/api/admin/notifications/broadcast")
-def admin_broadcast_notifications(body: NotificationBroadcastRequest, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_broadcast_notifications(body: NotificationBroadcastRequest, request: Request) -> dict:
     """Admin broadcasts an announcement to "all" | "paid" | "free" |
     one email address. Fans out into one notification row per
     recipient (each user gets their own read state). The response
     reports the recipients and how many emails were actually sent
     vs skipped (no SMTP) — never claims a send that did not happen."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     try:
         result = notifications_mod.broadcast(
             body.audience, body.type, body.title, body.body, body.link)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e)) from e
-    admin_audit_mod.log_admin_event("notifications_broadcast", f"Broadcast '{body.title}' to '{body.audience}' ({result.get('recipients', '?')} recipients, {result.get('emails_sent', 0)} emails sent).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("notifications_broadcast", f"Broadcast '{body.title}' to '{body.audience}' ({result.get('recipients', '?')} recipients, {result.get('emails_sent', 0)} emails sent).", admin_email)
     return result
 
 
@@ -3706,11 +6256,11 @@ def list_my_beta_features(user_email: str = Depends(_identity_email)) -> dict:
 
 
 @app.get("/api/admin/beta-features")
-def admin_list_beta_features(x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_list_beta_features(request: Request) -> dict:
     """Admin view: every feature with both rollout percents plus
     how many users each tier currently includes (estimated from the
     known accounts)."""
-    require_admin(x_admin_token)
+    require_admin(request)
     features = []
     for feature in beta_mod.list_features():
         row = beta_mod._public(feature)
@@ -3720,11 +6270,11 @@ def admin_list_beta_features(x_admin_token: str | None = Header(default=None, al
 
 
 @app.post("/api/admin/beta-features", status_code=201)
-def admin_create_beta_feature(body: BetaFeatureCreate, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_create_beta_feature(body: BetaFeatureCreate, request: Request) -> dict:
     """Admin creates a beta feature. Enabling it (enabled=true)
     notifies the users who actually get it; a disabled feature
     notifies nobody."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     try:
         feature = beta_mod.create_feature(
             body.name, description=body.description, enabled=body.enabled,
@@ -3734,16 +6284,16 @@ def admin_create_beta_feature(body: BetaFeatureCreate, x_admin_token: str | None
         raise HTTPException(status_code=422, detail=str(e)) from e
     if feature["enabled"]:
         beta_mod.notify_recipients(feature)
-    admin_audit_mod.log_admin_event("beta_feature_created", f"Beta feature '{body.name}' created (enabled={feature['enabled']}, free {body.free_rollout_percent}%, paid {body.paid_rollout_percent}%).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("beta_feature_created", f"Beta feature '{body.name}' created (enabled={feature['enabled']}, free {body.free_rollout_percent}%, paid {body.paid_rollout_percent}%).", admin_email)
     return {"feature": beta_mod._public(feature)}
 
 
 @app.patch("/api/admin/beta-features/{feature_id}")
-def admin_update_beta_feature(feature_id: str, body: BetaFeatureUpdate, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_update_beta_feature(feature_id: str, body: BetaFeatureUpdate, request: Request) -> dict:
     """Admin patches a beta feature (name, description, enabled,
     either rollout percent). Flipping disabled -> enabled notifies
     the users who get it."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     try:
         updated = beta_mod.update_feature(feature_id, body.model_dump(exclude_none=True))
     except ValueError as e:
@@ -3752,30 +6302,30 @@ def admin_update_beta_feature(feature_id: str, body: BetaFeatureUpdate, x_admin_
         raise HTTPException(status_code=404, detail="Beta feature not found.")
     if body.enabled is True:
         beta_mod.notify_recipients(updated)
-    admin_audit_mod.log_admin_event("beta_feature_updated", f"Beta feature {feature_id} updated ({', '.join(sorted(body.model_dump(exclude_none=True)))}).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("beta_feature_updated", f"Beta feature {feature_id} updated ({', '.join(sorted(body.model_dump(exclude_none=True)))}).", admin_email)
     return {"feature": beta_mod._public(updated)}
 
 
 @app.delete("/api/admin/beta-features/{feature_id}")
-def admin_delete_beta_feature(feature_id: str, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_delete_beta_feature(feature_id: str, request: Request) -> dict:
     """Admin deletes a beta feature from the registry."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     if not beta_mod.delete_feature(feature_id):
         raise HTTPException(status_code=404, detail="Beta feature not found.")
-    admin_audit_mod.log_admin_event("beta_feature_deleted", f"Beta feature {feature_id} deleted.", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("beta_feature_deleted", f"Beta feature {feature_id} deleted.", admin_email)
     return {"ok": True}
 
 
 @app.post("/api/admin/beta-features/{feature_id}/release")
-def admin_release_beta_feature(feature_id: str, x_admin_token: str | None = Header(default=None, alias="X-Admin-Token")) -> dict:
+def admin_release_beta_feature(feature_id: str, request: Request) -> dict:
     """Admin graduates a beta feature to ALL users: both rollout
     percents go to 100, status becomes "released" (the Beta badge
     comes off for everyone), and every user is notified about the
     release. One-way — there is no unrelease; disable the feature
     instead if it must be pulled."""
-    require_admin(x_admin_token)
+    admin_email = require_admin(request)
     released = beta_mod.release_to_all(feature_id)
     if released is None:
         raise HTTPException(status_code=404, detail="Beta feature not found.")
-    admin_audit_mod.log_admin_event("beta_feature_released", f"Beta feature {feature_id} released to all users (both rollout percents 100%).", _admin_email(x_admin_token))
+    admin_audit_mod.log_admin_event("beta_feature_released", f"Beta feature {feature_id} released to all users (both rollout percents 100%).", admin_email)
     return {"feature": released}

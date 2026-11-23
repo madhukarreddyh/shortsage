@@ -17,6 +17,14 @@ body { background: #0b0b12; color: #f4f4f8; font-family: Inter, system-ui, sans-
 .input { width: 100%; background: #0b0b12; border: 1px solid #33334a; border-radius: 0.75rem; padding: 0.75rem 1rem; color: #fff; }
 .input:focus { outline: 2px solid #7c3aed; border-color: transparent; }
 .label { display: block; font-size: 0.875rem; font-weight: 600; margin-bottom: 0.375rem; color: #d4d4e0; }
+/* Secondary button — same weight as .btn-ghost (used by Settings).
+ * It was referenced in two places but never defined, so those buttons
+ * rendered unstyled. */
+.btn-secondary { border: 1px solid #33334a; border-radius: 9999px; padding: 0.75rem 1.5rem; font-weight: 600; display: inline-flex; align-items: center; gap: 0.5rem; color: #f4f4f8; background: transparent; }
+.btn-secondary:hover:not(:disabled) { background: #23233a; }
+.btn-secondary:disabled { opacity: 0.5; cursor: not-allowed; }
+/* Visible keyboard focus on links and buttons (inputs have their own). */
+a:focus-visible, button:focus-visible { outline: 2px solid #7c3aed; outline-offset: 2px; }
 
 /* ---- Admin console theme (Google Stitch design: "ShortSage AI Admin Dashboard") ----
  * Scoped to .admin-theme so the public site keeps its own look. Tokens:
@@ -35,6 +43,9 @@ body { background: #0b0b12; color: #f4f4f8; font-family: Inter, system-ui, sans-
 .admin-theme .input:focus { outline: none; border-color: #7c3aed; box-shadow: 0 0 0 1px #7c3aed, 0 0 12px rgba(124, 58, 237, 0.2); }
 .admin-theme .label { color: #e3e1e9; }
 .admin-theme input[type="checkbox"] { accent-color: #7c3aed; width: 16px; height: 16px; }
+.admin-theme .btn-secondary { border: 1px solid #262b3d; border-radius: 0.5rem; color: #f8fafc; background: transparent; padding: 0.75rem 1.5rem; font-weight: 600; display: inline-flex; align-items: center; gap: 0.5rem; }
+.admin-theme .btn-secondary:hover:not(:disabled) { background: #181b26; border-color: rgba(124, 58, 237, 0.4); }
+.admin-theme .btn-secondary:disabled { opacity: 0.5; cursor: not-allowed; }
 /* Stitch tables: filled header, 11px uppercase labels, 52px rows, hover tint. */
 .admin-theme table { border-collapse: separate; border-spacing: 0; }
 .admin-theme table thead tr { background: #181b26; border-bottom: 1px solid #262b3d; }
@@ -44,3 +55,317 @@ body { background: #0b0b12; color: #f4f4f8; font-family: Inter, system-ui, sans-
 .admin-theme table tbody tr:hover { background: rgba(24, 27, 38, 0.6); }
 .admin-theme table tbody td { padding: 10px 16px 10px 0; }
 .admin-theme table tbody td:last-child { padding-right: 0; }
+
+/* ---- Light theme (opt-in via `light` class on <html>, see layout.tsx) ----
+ * Default is dark; everything above is untouched. These overrides only
+ * apply under `html.light` and only remap the dark surfaces / muted
+ * text the app actually uses (verified by grepping src). Accent colors
+ * (violet #7C3AED, amber, emerald, rose) are kept as-is — they read
+ * fine on light backgrounds. */
+html.light { color-scheme: light; }
+html.light body { background: #f2f3f8; color: #191927; }
+html.light .card { background: #ffffff; border-color: #dfe3ee; }
+html.light .btn-ghost { border-color: #c9cede; color: #191927; }
+html.light .btn-ghost:hover { background: #eceef5; }
+html.light .input { background: #ffffff; border-color: #c9cede; color: #191927; }
+html.light .input::placeholder { color: #8a93a6; }
+html.light .label { color: #3a4157; }
+
+/* Light admin console (same tokens, light values). */
+html.light .admin-theme { background: #f2f3f8; color: #191927; }
+html.light .admin-theme .card { background: #ffffff; border-color: #dfe3ee; }
+html.light .admin-theme .btn-ghost { border-color: #c9cede; color: #191927; background: transparent; }
+html.light .admin-theme .btn-ghost:hover:not(:disabled) { background: #eceef5; border-color: rgba(124, 58, 237, 0.4); }
+html.light .admin-theme .input { background: #ffffff; border-color: #c9cede; color: #191927; }
+html.light .admin-theme .input::placeholder { color: #8a93a6; }
+html.light .admin-theme .label { color: #3a4157; }
+html.light .admin-theme table thead tr { background: #f0f1f7; border-bottom-color: #dfe3ee; }
+html.light .admin-theme table thead th { color: #6b7280; }
+html.light .admin-theme table tbody tr { border-bottom-color: #e8ebf3; }
+html.light .admin-theme table tbody tr:hover { background: rgba(23, 23, 36, 0.04); }
+
+/* Gray text utilities: muted dark text becomes dark-on-light text. */
+html.light .text-gray-200 { color: #1f2937; }
+html.light .text-gray-300 { color: #3f4756; }
+html.light .text-gray-400 { color: #4b5563; }
+html.light .text-gray-500 { color: #5b6478; }
+
+/* Pastel status colors are unreadable on white — use their dark shades. */
+html.light .text-red-100 { color: #991b1b; }
+html.light .text-red-200 { color: #b91c1c; }
+html.light .text-red-300 { color: #dc2626; }
+html.light .text-red-400 { color: #dc2626; }
+html.light .text-green-300 { color: #15803d; }
+html.light .text-emerald-300 { color: #047857; }
+html.light .text-amber-200 { color: #92400e; }
+html.light .text-amber-300 { color: #b45309; }
+html.light .text-violet-200 { color: #5b21b6; }
+html.light .text-violet-300 { color: #6d28d9; }
+html.light .text-violet-400 { color: #7c3aed; }
+html.light .text-rose-300 { color: #be123c; }
+
+/* Near-white / muted hex text used across the app. */
+html.light .text-\[\#F8FAFC\] { color: #191927; }
+html.light .text-\[\#E3E1E9\] { color: #2e3247; }
+html.light .text-\[\#94A3B8\] { color: #5b6478; }
+html.light .text-\[\#64748B\] { color: #5b6478; }
+html.light .text-\[\#A78BFA\] { color: #7c3aed; }
+html.light .text-\[\#C4B5FD\] { color: #6d28d9; }
+html.light .text-\[\#EDE0FF\] { color: #5b21b6; }
+html.light .text-\[\#F59E0B\] { color: #b45309; }
+
+/* Plain white text sits on dark surfaces that turn light — darken it,
+ * except where the element itself carries a colored background
+ * (badges, delete buttons), where white text must stay white. */
+html.light .text-white { color: #191927; }
+html.light .bg-red-600.text-white,
+html.light .bg-violet-600.text-white,
+html.light .bg-green-600.text-white,
+html.light .bg-gray-600.text-white,
+html.light .bg-emerald-600.text-white,
+html.light .bg-amber-600.text-white,
+html.light .bg-blue-600.text-white,
+html.light .bg-\[\#7C3AED\].text-white,
+html.light .bg-\[color\:var\(--ss-ember\)\].text-white { color: #ffffff; }
+html.light .hover\:text-white:hover { color: #111827; }
+/* Dark form controls (publish forms use bg-black/40 + white text). */
+html.light input.text-white,
+html.light select.text-white,
+html.light textarea.text-white { color: #191927; }
+html.light input.bg-black\/40,
+html.light select.bg-black\/40,
+html.light textarea.bg-black\/40 { background-color: #ffffff; }
+
+/* Dark arbitrary surfaces -> light surfaces. */
+html.light .bg-\[\#0b0b12\] { background-color: #ffffff; }
+html.light .bg-\[\#090A0F\] { background-color: #ffffff; }
+html.light .bg-\[\#0F1117\] { background-color: #ffffff; }
+html.light .bg-\[\#14141f\] { background-color: #ffffff; }
+html.light .bg-\[\#1E1F25\] { background-color: #ffffff; }
+html.light .bg-\[\#171724\] { background-color: #eef0f6; }
+html.light .bg-\[\#1c1c2e\] { background-color: #eef0f6; }
+html.light .bg-\[\#181B26\] { background-color: #eef0f6; }
+html.light .bg-\[\#23233a\] { background-color: #eef0f6; }
+html.light .bg-\[\#2a2a3d\] { background-color: #e5e7ef; }
+html.light .bg-\[\#2c2c44\] { background-color: #e5e7ef; }
+html.light .bg-\[\#33334a\] { background-color: #e5e7ef; }
+/* Translucent dark surfaces (sticky header, login card). */
+html.light .bg-\[\#0b0b12\]\/90 { background-color: rgb(255 255 255 / 0.9); }
+html.light .bg-\[\#090A0F\]\/90 { background-color: rgb(255 255 255 / 0.9); }
+html.light .bg-\[\#1E1F25\]\/90 { background-color: rgb(255 255 255 / 0.9); }
+
+/* Dark arbitrary borders -> light borders. */
+html.light .border-\[\#262B3D\] { border-color: #dfe3ee; }
+html.light .border-\[\#33334a\] { border-color: #d5dae6; }
+html.light .border-\[\#2c2c44\] { border-color: #dfe3ee; }
+html.light .border-\[\#23233a\] { border-color: #e3e6ef; }
+html.light .border-gray-700 { border-color: #d1d5db; }
+html.light .border-gray-800 { border-color: #dfe3ee; }
+
+/* White-on-dark translucent fills -> dark-on-light tints. */
+html.light .bg-white\/10 { background-color: rgb(23 23 36 / 0.06); }
+html.light .bg-white\/5 { background-color: rgb(23 23 36 / 0.04); }
+html.light .border-white\/10 { border-color: #d5dae6; }
+
+/* Zinc text (dashboard pages use it heavily) — mid grays are unreadable on white. */
+html.light .text-zinc-300 { color: #3f4756; }
+html.light .text-zinc-400 { color: #4b5563; }
+html.light .text-zinc-500 { color: #5b6478; }
+/* Zinc surfaces (live-watch inputs/tiles, notification dropdown). */
+html.light .bg-zinc-900 { background-color: #ffffff; }
+html.light .border-zinc-700 { border-color: #dfe3ee; }
+/* Faint white borders vanish on white — give them a real border. */
+html.light .border-white\/5 { border-color: #e8ebf3; }
+html.light .border-white\/15 { border-color: #d5dae6; }
+html.light .border-gray-800\/60 { border-color: #dfe3ee; }
+/* Progress track (DashboardStorage). */
+html.light .bg-gray-700 { background-color: #e5e7eb; }
+/* Hover states that stayed dark in light mode (sidebar + admin nav). */
+html.light .hover\:bg-\[\#181B26\]:hover { background-color: #eceef5; }
+html.light .hover\:bg-\[\#23233a\]:hover { background-color: #eceef5; }
+html.light .hover\:bg-white\/5:hover { background-color: rgb(23 23 36 / 0.05); }
+html.light .hover\:text-\[\#F8FAFC\]:hover { color: #191927; }
+html.light .hover\:text-\[\#C4B5FD\]:hover { color: #6d28d9; }
+html.light .hover\:text-violet-300:hover { color: #6d28d9; }
+/* Sky link (settings page). */
+html.light .text-sky-300 { color: #0369a1; }
+/* Important-variant utilities the base overrides don't match. */
+html.light .\!text-red-300 { color: #dc2626; }
+html.light .\!border-red-500\/50 { border-color: rgb(220 38 38 / 0.5); }
+/* Secondary button in light mode. */
+html.light .btn-secondary { border-color: #c9cede; color: #191927; }
+html.light .btn-secondary:hover:not(:disabled) { background: #eceef5; }
+html.light .admin-theme .btn-secondary { border-color: #c9cede; color: #191927; }
+html.light .admin-theme .btn-secondary:hover:not(:disabled) { background: #eceef5; border-color: rgba(124, 58, 237, 0.4); }
+
+/* ---- Pricing pages (dashboard upgrade + public pricing) ----
+ * Same ShortSage identity v2 as the rest of the app: warm surfaces,
+ * ember action colour, 14px card radius, no gradients, no violet.
+ * The section wrapper is transparent (the page canvas shows
+ * through); cards are the standard surface. Focus rings are ember.
+ * The light overrides below stay: the admin contact list still
+ * uses the old dark hex surfaces (see handrika/contact), and they
+ * need a white surface in light mode. */
+.pricing-section { background: transparent; }
+.pricing-card { background: var(--ss-surface); border: 1px solid var(--ss-line); border-radius: 14px; box-shadow: none; }
+.pricing-card-popular { border: 2px solid var(--ss-ember); }
+.pricing-card-selected { box-shadow: 0 0 0 2px var(--ss-ember); }
+.pricing-section :focus-visible, .pricing-card :focus-visible { outline: 2px solid var(--ss-ember); outline-offset: 2px; }
+html.light .pricing-section { background: transparent; }
+html.light .pricing-card { background: #ffffff; border-color: #dfe3ee; box-shadow: 0 8px 24px rgba(15, 17, 21, 0.08); }
+/* Pricing surfaces that had no light override (bug: dark #161922 /
+ * #0F1115 backgrounds stayed dark in light mode, so the text on
+ * them was unreadable). These are used by the billing toggle, the
+ * compare table's sticky column, the order summary and the mobile
+ * sticky bar — and by the admin contact list, which is a card
+ * surface too. */
+html.light .bg-\[\#161922\] { background-color: #ffffff; }
+html.light .bg-\[\#0F1115\] { background-color: #ffffff; }
+html.light .bg-\[\#0F1115\]\/95 { background-color: rgb(255 255 255 / 0.95); }
+/* Cyan #06F0FF accents (check icons, refund link, mailto link) are
+ * too pale on white — use the darker cyan-600 in light mode. */
+html.light .text-\[\#06F0FF\] { color: #0891b2; }
+/* The "Most popular" gradient badge (and the gradient buttons) carry
+ * text-white on a violet gradient: the global .text-white remap
+ * turned their text dark in light mode. Keep it white wherever the
+ * gradient is the background. */
+html.light .from-\[\#7C3AED\].text-white { color: #ffffff; }
+/* The "Most popular" / "Current plan" chip is ember text (#e4572e)
+ * on a pale ember tint — too pale on a white card in light mode.
+ * Use the deeper ember for a readable badge. */
+html.light .chip-brand { color: var(--ss-ember-deep); }
+
+/* ---- ShortSage identity v2 (redesign: not a template) ----
+ * Warm neutrals + ONE ember action colour. No gradients anywhere.
+ * New semantic classes (.btn-brand, .surface, .field, ...) are used by
+ * the redesigned screens, including the pricing pages since the
+ * pricing extension phase. CSS variables flip under html.light, so
+ * every class below works in both themes.
+ * The .admin-theme overrides at the end re-theme the admin console to
+ * the same identity (admin never uses pricing styles). */
+:root {
+  --ss-ember: #e4572e;
+  --ss-ember-deep: #c7431f;
+  --ss-ember-soft: rgba(228, 87, 46, 0.12);
+  --ss-ember-ring: rgba(228, 87, 46, 0.35);
+  --ss-canvas: #131210;
+  --ss-surface: #1c1a18;
+  --ss-raised: #262421;
+  --ss-line: #322e29;
+  --ss-line-strong: #45403a;
+  --ss-text: #f5f2eb;
+  --ss-muted: #a9a29a;
+  --ss-faint: #6e695f;
+  --ss-ok: #34b37a;
+  --ss-warn: #d9a13b;
+  --ss-bad: #e05d4d;
+}
+html.light {
+  --ss-canvas: #f7f5f0;
+  --ss-surface: #ffffff;
+  --ss-raised: #efede6;
+  --ss-line: #e2ddd3;
+  --ss-line-strong: #cfc8ba;
+  --ss-text: #1d1a15;
+  --ss-muted: #6e675c;
+  --ss-faint: #8c8578;
+  --ss-ok: #1d7a4d;
+  --ss-warn: #9a6b12;
+  --ss-bad: #b3372a;
+}
+body { background: var(--ss-canvas); color: var(--ss-text); font-family: var(--font-inter), Inter, system-ui, sans-serif; }
+.font-display { font-family: var(--font-display), 'Space Grotesk', Inter, system-ui, sans-serif; }
+a:focus-visible, button:focus-visible { outline-color: var(--ss-ember); }
+
+/* Type scale: display face for titles, plain 15px body, 12px eyebrows. */
+.eyebrow { font-size: 12px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ss-muted); }
+.page-title { font-family: var(--font-display), 'Space Grotesk', Inter, system-ui, sans-serif; font-size: 28px; line-height: 1.15; font-weight: 600; letter-spacing: -0.01em; color: var(--ss-text); }
+.section-title { font-family: var(--font-display), 'Space Grotesk', Inter, system-ui, sans-serif; font-size: 18px; line-height: 1.3; font-weight: 600; color: var(--ss-text); }
+.lede { font-size: 15px; line-height: 1.6; color: var(--ss-muted); }
+
+/* Buttons: solid ember, 10px radius. No gradients, no pills.
+ * NOTE: these classes set `display`, and this section comes after
+ * Tailwind's utilities in the cascade — so never put `hidden` (or a
+ * responsive display utility like `sm:block`) on the same element as
+ * a v2 class; wrap it in a plain span instead. The guard below
+ * covers plain `hidden` on buttons/chips. */
+.btn-brand { background: var(--ss-ember); color: #fff; border: 1px solid transparent; border-radius: 10px; padding: 10px 18px; font-weight: 600; font-size: 15px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; transition: background 0.15s ease, transform 0.05s ease; }
+.btn-brand:hover:not(:disabled) { background: var(--ss-ember-deep); }
+.btn-brand:active:not(:disabled) { transform: translateY(1px); }
+.btn-brand:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn-outline { background: transparent; color: var(--ss-text); border: 1px solid var(--ss-line-strong); border-radius: 10px; padding: 10px 18px; font-weight: 600; font-size: 15px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; transition: background 0.15s ease, border-color 0.15s ease; }
+.btn-outline:hover:not(:disabled) { background: var(--ss-raised); border-color: var(--ss-muted); }
+.btn-outline:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn-quiet { background: transparent; color: var(--ss-muted); border-radius: 8px; padding: 8px 10px; font-weight: 600; font-size: 14px; display: inline-flex; align-items: center; gap: 6px; }
+.btn-quiet:hover:not(:disabled) { color: var(--ss-ember); background: var(--ss-ember-soft); }
+
+/* Guard: plain `hidden` on a v2 button/chip must hide it (see note above). */
+.btn-brand.hidden, .btn-outline.hidden, .btn-quiet.hidden, .chip.hidden { display: none; }
+
+/* Surfaces: 14px radius, 1px warm border, no gradient, no heavy shadow. */
+.surface { background: var(--ss-surface); border: 1px solid var(--ss-line); border-radius: 14px; }
+.panel { background: var(--ss-raised); border: 1px solid var(--ss-line); border-radius: 14px; }
+.divider { border-color: var(--ss-line); }
+
+/* Forms: 10px radius, ember focus ring. */
+.field { width: 100%; background: var(--ss-canvas); border: 1px solid var(--ss-line-strong); border-radius: 10px; padding: 10px 12px; color: var(--ss-text); font-size: 15px; }
+.field::placeholder { color: var(--ss-faint); }
+.field:focus { outline: 2px solid var(--ss-ember-ring); border-color: var(--ss-ember); }
+.field-label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; color: var(--ss-text); }
+.field-hint { font-size: 13px; color: var(--ss-muted); margin-top: 6px; }
+
+/* Brand utilities: ember is for action only, never decoration. */
+.text-brand { color: var(--ss-ember); }
+.bg-brand-soft { background: var(--ss-ember-soft); }
+.border-brand { border-color: var(--ss-ember); }
+.chip { display: inline-flex; align-items: center; gap: 6px; border-radius: 8px; background: var(--ss-raised); border: 1px solid var(--ss-line); padding: 4px 10px; font-size: 12px; font-weight: 600; color: var(--ss-muted); }
+.chip-brand { background: var(--ss-ember-soft); border-color: rgba(228, 87, 46, 0.4); color: var(--ss-ember); }
+.chip-ok { background: color-mix(in srgb, var(--ss-ok) 12%, transparent); border-color: color-mix(in srgb, var(--ss-ok) 40%, transparent); color: var(--ss-ok); }
+.chip-warn { background: color-mix(in srgb, var(--ss-warn) 12%, transparent); border-color: color-mix(in srgb, var(--ss-warn) 40%, transparent); color: var(--ss-warn); }
+
+/* Muted / status text colours (theme-aware via the --ss-* vars). */
+.text-muted { color: var(--ss-muted); }
+.text-faint { color: var(--ss-faint); }
+.text-ok { color: var(--ss-ok); }
+.text-warn { color: var(--ss-warn); }
+.text-bad { color: var(--ss-bad); }
+
+/* Inline alert boxes (error / ok / warning), same treatment as chips. */
+.alert-bad, .alert-ok, .alert-warn { border-radius: 10px; padding: 12px; font-size: 14px; line-height: 1.5; }
+.alert-bad { border: 1px solid color-mix(in srgb, var(--ss-bad) 40%, transparent); background: color-mix(in srgb, var(--ss-bad) 10%, transparent); color: var(--ss-bad); }
+.alert-ok { border: 1px solid color-mix(in srgb, var(--ss-ok) 40%, transparent); background: color-mix(in srgb, var(--ss-ok) 10%, transparent); color: var(--ss-ok); }
+.alert-warn { border: 1px solid color-mix(in srgb, var(--ss-warn) 40%, transparent); background: color-mix(in srgb, var(--ss-warn) 10%, transparent); color: var(--ss-warn); }
+.stat-label { font-size: 13px; color: var(--ss-muted); }
+.stat-num { font-family: var(--font-display), 'Space Grotesk', Inter, system-ui, sans-serif; font-size: 28px; font-weight: 600; line-height: 1.1; color: var(--ss-text); }
+
+/* Nav items: ember left bar + tint for the active item, no violet pill. */
+.nav-item { display: flex; align-items: center; gap: 12px; border-radius: 10px; border-left: 2px solid transparent; padding: 9px 12px; font-size: 14px; color: var(--ss-muted); transition: background 0.15s ease, color 0.15s ease; }
+.nav-item:hover { background: var(--ss-raised); color: var(--ss-text); }
+.nav-item-active { background: var(--ss-ember-soft); color: var(--ss-ember); font-weight: 600; border-left-color: var(--ss-ember); }
+.nav-item-active:hover { background: var(--ss-ember-soft); color: var(--ss-ember); }
+
+/* Admin console re-theme (same identity, scoped to .admin-theme).
+ * Combined selectors cover both themes; html.light variants win over
+ * the older light rules because they come later with equal specificity. */
+.admin-theme, html.light .admin-theme { background: var(--ss-canvas); color: var(--ss-text); }
+.admin-theme .card, html.light .admin-theme .card { background: var(--ss-surface); border-color: var(--ss-line); border-radius: 14px; }
+.admin-theme .btn-primary, html.light .admin-theme .btn-primary { background: var(--ss-ember); border-radius: 10px; color: #fff; }
+.admin-theme .btn-primary:hover:not(:disabled), html.light .admin-theme .btn-primary:hover:not(:disabled) { background: var(--ss-ember-deep); box-shadow: none; opacity: 1; }
+.admin-theme .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
+.admin-theme .btn-ghost, html.light .admin-theme .btn-ghost { border-color: var(--ss-line-strong); border-radius: 10px; color: var(--ss-text); background: transparent; }
+.admin-theme .btn-ghost:hover:not(:disabled), html.light .admin-theme .btn-ghost:hover:not(:disabled) { background: var(--ss-raised); border-color: var(--ss-muted); opacity: 1; }
+.admin-theme .input, html.light .admin-theme .input { background: var(--ss-canvas); border-color: var(--ss-line-strong); border-radius: 10px; color: var(--ss-text); }
+.admin-theme .input::placeholder, html.light .admin-theme .input::placeholder { color: var(--ss-faint); }
+.admin-theme .input:focus, html.light .admin-theme .input:focus { outline: none; border-color: var(--ss-ember); box-shadow: 0 0 0 2px var(--ss-ember-ring); }
+.admin-theme .label, html.light .admin-theme .label { color: var(--ss-text); }
+.admin-theme input[type="checkbox"] { accent-color: var(--ss-ember); }
+.admin-theme .btn-secondary, html.light .admin-theme .btn-secondary { border-color: var(--ss-line-strong); border-radius: 10px; color: var(--ss-text); background: transparent; }
+.admin-theme .btn-secondary:hover:not(:disabled), html.light .admin-theme .btn-secondary:hover:not(:disabled) { background: var(--ss-raised); border-color: var(--ss-muted); }
+.admin-theme table thead tr, html.light .admin-theme table thead tr { background: var(--ss-raised); border-bottom-color: var(--ss-line); }
+.admin-theme table thead th, html.light .admin-theme table thead th { color: var(--ss-faint); }
+.admin-theme table tbody tr, html.light .admin-theme table tbody tr { border-bottom-color: var(--ss-line); }
+.admin-theme table tbody tr:hover, html.light .admin-theme table tbody tr:hover { background: var(--ss-raised); }
+
+/* The logo lockup is drawn for dark backgrounds (white wordmark) — in
+ * light mode darken the whole image so the wordmark stays readable. */
+html.light img[src="/logo-lockup.png"] { filter: brightness(0.32); }

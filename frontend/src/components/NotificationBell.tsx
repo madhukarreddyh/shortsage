@@ -82,38 +82,38 @@ export default function NotificationBell() {
         type="button"
         onClick={openDropdown}
         aria-label={unread > 0 ? `Notifications, ${unread} unread` : 'Notifications'}
-        className="relative rounded-full p-2 text-zinc-400 transition hover:bg-white/5 hover:text-white"
+        className="relative rounded-lg p-2 text-[var(--ss-muted)] transition hover:bg-[var(--ss-raised)] hover:text-[var(--ss-text)]"
       >
         <Bell className="h-5 w-5" />
         {unread > 0 && (
-          <span className="absolute -right-0.5 -top-0.5 flex h-5 min-w-5 items-center justify-center rounded-full bg-violet-600 px-1 text-[11px] font-semibold text-white">
+          <span className="absolute -right-0.5 -top-0.5 flex h-5 min-w-5 items-center justify-center rounded-lg bg-[var(--ss-ember)] px-1 text-[11px] font-semibold text-[#fff]">
             {unread > 99 ? '99+' : unread}
           </span>
         )}
       </button>
       {open && (
-        <div className="absolute right-0 z-50 mt-2 w-80 overflow-hidden rounded-xl border border-white/10 bg-zinc-900 shadow-2xl">
-          <div className="flex items-center justify-between border-b border-white/10 px-4 py-2.5">
-            <span className="text-sm font-semibold text-white">Notifications</span>
-            <button type="button" onClick={handleMarkAll} className="text-xs text-violet-400 hover:text-violet-300">
+        <div className="surface absolute right-0 z-50 mt-2 w-80 overflow-hidden shadow-2xl">
+          <div className="flex items-center justify-between border-b border-[var(--ss-line)] px-4 py-2.5">
+            <span className="text-sm font-semibold text-[var(--ss-text)]">Notifications</span>
+            <button type="button" onClick={handleMarkAll} className="text-xs font-semibold text-brand hover:underline">
               Mark all read
             </button>
           </div>
           {loading ? (
-            <p className="px-4 py-6 text-sm text-zinc-400">Loading…</p>
+            <p className="px-4 py-6 text-sm text-[var(--ss-muted)]">Loading…</p>
           ) : items.length === 0 ? (
-            <p className="px-4 py-6 text-sm text-zinc-400">No notifications yet.</p>
+            <p className="px-4 py-6 text-sm text-[var(--ss-muted)]">No notifications yet — we&apos;ll let you know here when a render finishes or something needs your attention.</p>
           ) : (
             <ul className="max-h-80 overflow-y-auto">
               {items.map((item) => (
-                <li key={item.id} className="border-b border-white/5 last:border-0">
+                <li key={item.id} className="border-b border-[var(--ss-line)] last:border-0">
                   <Link
                     href={item.link || '/dashboard/notifications'}
                     onClick={() => handleOpen(item)}
-                    className={`block px-4 py-3 hover:bg-white/5 ${item.read ? '' : 'bg-violet-500/10'}`}
+                    className={`block px-4 py-3 hover:bg-[var(--ss-raised)] ${item.read ? '' : 'bg-brand-soft'}`}
                   >
-                    <p className="text-sm font-medium text-white">{item.title}</p>
-                    <p className="mt-0.5 line-clamp-2 text-xs text-zinc-400">{item.body}</p>
+                    <p className="text-sm font-medium text-[var(--ss-text)]">{item.title}</p>
+                    <p className="mt-0.5 line-clamp-2 text-xs text-[var(--ss-muted)]">{item.body}</p>
                   </Link>
                 </li>
               ))}
@@ -122,7 +122,7 @@ export default function NotificationBell() {
           <Link
             href="/dashboard/notifications"
             onClick={() => setOpen(false)}
-            className="block border-t border-white/10 px-4 py-2.5 text-center text-sm text-violet-400 hover:text-violet-300"
+            className="block border-t border-[var(--ss-line)] px-4 py-2.5 text-center text-sm font-semibold text-brand hover:underline"
           >
             View all notifications
           </Link>

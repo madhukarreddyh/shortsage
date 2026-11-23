@@ -20,10 +20,12 @@ backend). Existing files are backed up first and restored at the
 end, so a real admin-saved key is never destroyed by this suite.
 """
 
+import hashlib
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -35,7 +37,40 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 PORT = 8150
 BASE = f"http://127.0.0.1:{PORT}"
-ADMIN = "test123"
+ADMIN_TOKEN = "test123"
+# Admin auth is cookie-only (D1): ADMIN gains the session cookie
+# from admin_login() once the server is up — never an X-Admin-Token
+# header (that path is gone).
+ADMIN = {}
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password. The server
+    writes it to SHORTSAGE_ADMIN_DATA_DIR on first start."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
 BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(BACKEND_DIR, "data")
 SITE_FILE = os.path.join(DATA_DIR, "turnstile_site.json")
@@ -64,9 +99,9 @@ def req(method, path, body=None, headers=None, fwd="203.0.113.50"):
     # 3/10min, forgot-password 3/hour), so all auth calls share ONE
     # fixed test IP and the buckets are reset between phases (see
     # below). Admin calls pass fwd=None: no X-Forwarded-For, so the
-    # IP is 127.0.0.1 — a rotating IP on an admin-token call trips
-    # the emergency "admin token from a new IP" lockdown (learned
-    # the hard way: never rotate X-Forwarded-For on admin calls).
+    # IP is 127.0.0.1 — never rotate X-Forwarded-For on admin
+    # calls (learned the hard way: per-IP rate limits then apply
+    # to the wrong identity).
     data = json.dumps(body).encode() if body is not None else None
     r = urllib.request.Request(BASE + path, data=data, method=method)
     r.add_header("Content-Type", "application/json")
@@ -119,8 +154,11 @@ def start_fake_verify():
 
 
 def start_server(fake_verify_url):
+    admin_tmpdir = tempfile.mkdtemp(prefix="turnstile_admin_")
     env = dict(os.environ)
-    env["ADMIN_TOKEN"] = ADMIN
+    env["ADMIN_TOKEN"] = ADMIN_TOKEN
+    env["SHORTSAGE_ADMIN_DATA_DIR"] = admin_tmpdir
+    env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
     env["SUPABASE_URL"] = ""
     env["SUPABASE_ANON_KEY"] = ""
     env["SUPABASE_SERVICE_KEY"] = ""
@@ -220,6 +258,7 @@ def main():
     try:
         code, h = req("GET", "/api/health")
         check("api-health", code == 200, f"{code} {h}")
+        check("admin-login-cookie", admin_login())
 
         code, body = req("GET", "/api/auth/turnstile/site-key")
         check("api-site-key-null-unconfigured", code == 200 and body.get("site_key") is None, f"{code} {body}")
@@ -227,7 +266,7 @@ def main():
         code, body = req("GET", "/api/admin/security/turnstile", fwd=None)
         check("api-admin-status-401-no-token", code in (401, 403), f"{code}")
 
-        hdrs = {"X-Admin-Token": ADMIN}
+        hdrs = ADMIN
         code, body = req("GET", "/api/admin/security/turnstile", headers=hdrs, fwd=None)
         check("api-admin-status-unconfigured", code == 200 and body.get("configured") is False
               and body.get("site_key_set") is False and body.get("secret_set") is False, f"{code} {body}")

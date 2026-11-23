@@ -35,6 +35,7 @@ Covers:
 Run:  source scripts/dev_env.sh
       backend/.venv/bin/python backend/tests/test_user_bans.py
 """
+import hashlib
 import json
 import os
 import secrets
@@ -57,7 +58,41 @@ load_dotenv(ROOT / ".env", override=True)
 PORTS = (8176, 18176, 18177, 18178, 18179)
 BASE = ["http://127.0.0.1:8176"]
 ADMIN_TOKEN = "test123"
-ADMIN = {"X-Admin-Token": ADMIN_TOKEN}
+# Admin auth is cookie-only (D1): populated by admin_login() once the
+# server is up — the session cookie is sent as a Cookie header, never
+# as X-Admin-Token (that header path is gone).
+ADMIN = {}
+ADMIN_EMAIL = "admin@test.com"
+ADMIN_PASSWORD = "Admin9!xQ47z"
+
+
+def _admin_credential_json() -> str:
+    """Test admin credential record for the SHORTSAGE_ADMIN_CREDENTIALS_JSON
+    bootstrap: hash + salt only, never a plaintext password. The server
+    writes it to SHORTSAGE_ADMIN_DATA_DIR on first start."""
+    salt = os.urandom(16)
+    return json.dumps({
+        "email": ADMIN_EMAIL, "salt": salt.hex(),
+        "password_hash": hashlib.pbkdf2_hmac("sha256", ADMIN_PASSWORD.encode(), salt, 200_000).hex(),
+    })
+
+
+def admin_login() -> bool:
+    """Log in as the test admin; carry the session cookie in ADMIN.
+    The token is never in the login body — it arrives only as
+    Set-Cookie. Returns True on 200."""
+    data = json.dumps({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}).encode()
+    r = urllib.request.Request(BASE[0] + "/api/admin/login", data=data, method="POST",
+                               headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            cookie = next((v for k, v in resp.headers.items() if k.lower() == "set-cookie"), "")
+            if resp.status == 200 and cookie.startswith("shortsage-admin="):
+                ADMIN["Cookie"] = cookie.split(";", 1)[0]
+                return True
+            return False
+    except Exception:
+        return False
 
 TAG = secrets.token_hex(4)
 EMAIL_A = f"shortsage-test-bans-{TAG}a@gmail.com"
@@ -79,7 +114,7 @@ _DATA_DIR_VARS = [
     "SHORTSAGE_CONNECTIONS_DATA_DIR", "SHORTSAGE_COUNTRY_DATA_DIR",
     "SHORTSAGE_CREDITS_DATA_DIR", "SHORTSAGE_CUSTOM_AI_DATA_DIR",
     "SHORTSAGE_DEVICES_DATA_DIR", "SHORTSAGE_EMAIL_DATA_DIR",
-    "SHORTSAGE_EMERGENCY_DATA_DIR", "SHORTSAGE_FLAGS_DATA_DIR",
+    "SHORTSAGE_FLAGS_DATA_DIR",
     "SHORTSAGE_LIVE_WATCH_DATA_DIR", "SHORTSAGE_MAINTENANCE_DATA_DIR",
     "SHORTSAGE_NOTIFICATIONS_DATA_DIR", "SHORTSAGE_PAGES_DATA_DIR",
     "SHORTSAGE_PAYMENTS_DATA_DIR", "SHORTSAGE_RATE_LIMITS_DATA_DIR",
@@ -203,16 +238,10 @@ def main() -> int:
     ac_settings_existed_before = live_ac_settings.exists()
 
     tmpdir = Path(tempfile.mkdtemp(prefix="user_bans_"))
-    (tmpdir / "emergency.json").write_text(json.dumps({
-        "lockdown": False, "reason": None, "triggered_by": None, "triggered_at": None,
-        "auto_lockdown": {"admin_login_burst": True, "sqli_burst": True,
-                          "auth_failures": True, "mass_delete": True,
-                          "new_admin_ip": True},
-        "known_admin_ips": [],
-    }, indent=2), encoding="utf-8")
-    (tmpdir / "security_events.json").write_text(json.dumps({"events": []}), encoding="utf-8")
 
     env = dict(os.environ, ADMIN_TOKEN=ADMIN_TOKEN, PYTHONUNBUFFERED="1")
+
+    env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
     # Never let an empty SUPABASE_* var shadow backend/.env in the
     # server process (load_dotenv never overrides existing env vars).
     for var in ("SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_SERVICE_KEY"):
@@ -239,6 +268,8 @@ def main() -> int:
                 try:
                     status, _ = req("GET", "/api/health")
                     if status == 200:
+                        if not admin_login():
+                            break  # not our server (or no credential) — try the next port
                         a_status, _ = req("GET", "/api/admin/users?limit=1", headers=ADMIN)
                         if a_status == 200:
                             ok = True
@@ -306,7 +337,7 @@ def main() -> int:
         bans_file = json.loads((tmpdir / "user_bans.json").read_text(encoding="utf-8"))
         entry = bans_file.get(EMAIL_A, {})
         check("ban store holds the entry (reason + banned_by + banned_at)",
-              entry.get("reason") == REASON_A and entry.get("banned_by") == "admin"
+              entry.get("reason") == REASON_A and entry.get("banned_by") == ADMIN_EMAIL
               and bool(entry.get("banned_at")), str(entry))
 
         status, text = req("GET", f"/api/admin/users?limit=100&search={TAG}", headers=ADMIN)

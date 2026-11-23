@@ -1,7 +1,7 @@
 """Out-of-band webhook alerts for ShortSage (Phase 7A).
 
-When something serious happens — emergency lockdown engages, or a
-payment fails — the admin should hear about it OUTSIDE the app, not
+When something serious happens — a payment fails — the admin
+should hear about it OUTSIDE the app, not
 just in the in-app notification inbox. This module POSTs a small
 JSON payload to one admin-configured webhook URL (a Slack/Discord/
 generic webhook receiver, or any URL that accepts a JSON POST).
@@ -12,14 +12,14 @@ those are still not built, as stated in docs/ARCHITECTURE.md.
 Payload shape (every event, nothing secret in it):
     {
       "app": "ShortSage",
-      "event": "lockdown_engaged" | "payment_failed" | "test",
+      "event": "payment_failed" | "test",
       "summary": "<short human-readable sentence>",
       "timestamp": "<ISO 8601 UTC>",
       ... event-specific fields (see fire() call sites)
     }
 No secrets, no card data, no raw gateway payloads, no tokens, no
 buyer email — only the order id / plan / gateway needed to find the
-payment in the admin panel, and the lockdown trigger/reason.
+payment in the admin panel.
 
 Secret-storage pattern (same as turnstile.py / custom_ai.py): the
 webhook URL lives in a 0600 file under backend/data/
@@ -46,7 +46,11 @@ from pydantic import BaseModel
 
 logger = logging.getLogger("shortsage.alerts")
 
-DATA_DIR = Path(os.environ.get("SHORTSAGE_ALERTS_DATA_DIR", "")) or Path(__file__).resolve().parent.parent / "data"
+_DATA_DIR_ENV = os.environ.get("SHORTSAGE_ALERTS_DATA_DIR")
+# None-aware form: never build a Path from a possibly-empty env
+# value with an `or` fallback — an empty-string Path is truthy, so
+# it would win over the fallback and resolve CWD-relative.
+DATA_DIR = Path(_DATA_DIR_ENV) if _DATA_DIR_ENV else Path(__file__).resolve().parent.parent / "data"
 SECRET_FILE = DATA_DIR / "alerts_webhook_secret.json"
 SETTINGS_FILE = DATA_DIR / "alerts_settings.json"
 
@@ -221,7 +225,7 @@ def _fire_sync(event: str, summary: str, extra: dict | None = None) -> dict:
 def fire(event: str, summary: str, extra: dict | None = None) -> dict:
     """Fire an alert WITHOUT blocking the caller: the POST runs on a
     daemon thread with a short timeout. Never raises, never blocks
-    the triggering flow (lockdown / payment handling). Returns
+    the triggering flow (payment handling). Returns
     {"fired": False, "reason": "unconfigured"|"disabled"} at once
     when there is nothing to send, else {"fired": True, "queued":
     True} — the thread logs the real delivery outcome."""
