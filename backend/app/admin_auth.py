@@ -26,6 +26,15 @@ Setup: the credential is created once by the operator with
 hashes, writes the file). There is no API that sets the admin
 password — a password-setting endpoint would put plaintext passwords
 in request logs.
+
+Deploy bootstrap: on hosts without a persistent disk (Render Free),
+the file cannot be shipped in the repo (gitignored) and vanishes on
+restart. When the file is missing and the environment variable
+``SHORTSAGE_ADMIN_CREDENTIALS_JSON`` holds the same JSON record
+(email + salt + password_hash), ``_load()`` writes it to the data
+dir first (mode 0600) and then loads it. The variable is re-read
+after every restart, so the credential survives redeploys. The
+plaintext password is never in the variable — only the hash + salt.
 """
 import base64
 import hashlib
@@ -38,6 +47,7 @@ from pathlib import Path
 
 DATA_DIR = Path(os.getenv("SHORTSAGE_ADMIN_DATA_DIR", Path(__file__).resolve().parent.parent / "data"))
 CREDENTIALS_PATH = DATA_DIR / "admin_credentials.json"
+CREDENTIALS_ENV_VAR = "SHORTSAGE_ADMIN_CREDENTIALS_JSON"
 
 SESSION_TTL_SEC = 24 * 3600
 MAX_ATTEMPTS = 5
@@ -57,7 +67,37 @@ def _hash_password(password: str, salt: bytes) -> str:
     return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 200_000).hex()
 
 
+def _bootstrap_from_env() -> None:
+    """Recreate the credential file from the env var when it is
+    missing (diskless deploys). Writes hash + salt only, never a
+    plaintext password. No-op when the file already exists or the
+    variable is unset/invalid."""
+    if CREDENTIALS_PATH.exists():
+        return
+    raw = os.getenv(CREDENTIALS_ENV_VAR)
+    if not raw:
+        return
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return
+        if not (data.get("email") and data.get("salt") and data.get("password_hash")):
+            return
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = CREDENTIALS_PATH.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, CREDENTIALS_PATH)
+        try:
+            os.chmod(CREDENTIALS_PATH, 0o600)
+        except OSError:
+            pass
+    except (ValueError, OSError):
+        return
+
+
 def _load() -> dict | None:
+    _bootstrap_from_env()
     if not CREDENTIALS_PATH.exists():
         return None
     try:

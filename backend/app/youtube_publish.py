@@ -298,13 +298,14 @@ def _proxy_http():
     # the bundle explicitly, or every call dies with
     # CERTIFICATE_VERIFY_FAILED.
     ca_certs = os.environ.get("SSL_CERT_FILE") or None
+    http = None
     for var in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
         raw = (os.environ.get(var) or "").strip()
         if not raw:
             continue
         parsed = urlparse(raw if "://" in raw else "http://" + raw)
         if parsed.hostname and parsed.port:
-            return httplib2.Http(
+            http = httplib2.Http(
                 ca_certs=ca_certs,
                 proxy_info=httplib2.ProxyInfo(
                     httplib2.socks.PROXY_TYPE_HTTP,
@@ -315,7 +316,19 @@ def _proxy_http():
                 ),
             )
         break
-    return httplib2.Http(ca_certs=ca_certs)
+    if http is None:
+        http = httplib2.Http(ca_certs=ca_certs)
+    # httplib2 treats HTTP 308 as a redirect to follow, but for YouTube
+    # resumable uploads 308 "Resume Incomplete" is the NORMAL per-chunk
+    # progress reply — it carries no Location header, so following it
+    # raises RedirectMissingLocation on the first chunk of any file
+    # larger than one chunk (256 KB). Turning redirect-following off
+    # lets googleapiclient's own 308 handling (in _process_response)
+    # see the reply. The YouTube Data API calls used here never
+    # legitimately redirect (channels.list / videos.insert initiation
+    # answer 200 directly), so nothing else is affected.
+    http.follow_redirects = False
+    return http
 
 
 def _youtube_service(creds):
