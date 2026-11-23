@@ -28,3 +28,6 @@ docs/*.mp4
 # --- os / scratch ---
 .DS_Store
 .tmp/
+
+# stray server logs
+*.log
