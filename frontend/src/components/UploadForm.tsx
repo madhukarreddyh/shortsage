@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { Upload } from 'lucide-react';
 import LiveProgress from '@/components/LiveProgress';
-import { fetchImportStatus, fetchPlans, fetchUsage, fetchUsageForWorkspace, fetchWorkspaces, getActiveWorkspaceId, importVideoLink, setActiveWorkspaceId, uploadVideo, type LinkImportStatus, type Plan, type UploadResult, type UsageSummary, type WorkspaceSummary, type WorkspaceUsage } from '@/lib/api';
+import { fetchImportStatus, fetchPlans, fetchUsage, fetchUsageForWorkspace, fetchWorkspaces, getActiveWorkspaceId, importVideoLink, setActiveWorkspaceId, uploadVideo, uploadVideoChunked, type ChunkedUploadError, type LinkImportStatus, type Plan, type UploadResult, type UsageSummary, type WorkspaceSummary, type WorkspaceUsage } from '@/lib/api';
 import { formatResetTime, formatResetsIn, parseLimitDetail, type LimitDetail } from '@/lib/limits';
 import LimitErrorNotice from '@/components/LimitErrorNotice';
 
@@ -23,6 +23,12 @@ export default function UploadForm() {
   const [error, setError] = useState('');
   const [limitError, setLimitError] = useState<LimitDetail | null>(null);
   const [result, setResult] = useState<UploadResult | null>(null);
+  // Chunked upload resume: when a connection drop interrupts the
+  // upload, the server keeps the confirmed chunks and the session id
+  // — Resume continues from the last confirmed chunk, never from zero.
+  const [resumeUploadId, setResumeUploadId] = useState<string | null>(null);
+  const [resumeChunks, setResumeChunks] = useState(0);
+  const [resumeTotalChunks, setResumeTotalChunks] = useState(0);
   // Paste-a-link mode: the same form, but the video comes from a
   // link to your own video (YouTube, Google Drive, or a direct
   // video link) instead of a file. The server fetches it and the
@@ -177,14 +183,29 @@ export default function UploadForm() {
     }
     setUploading(true); setError(''); setLimitError(null); setResult(null); setSent(0); setTotal(file.size);
     try {
-      const res = await uploadVideo(file, { name: name.trim() || undefined, planSlug, workspaceId: targetWs?.id }, (loaded, t) => {
-        setSent(loaded); setTotal(t);
-      });
+      // Chunked upload (~5 MB chunks, per-chunk retry): a dropped
+      // connection only loses the chunk in flight. On failure the
+      // error carries the session id, so the button becomes Resume
+      // and the upload continues from the last confirmed chunk.
+      const res = await uploadVideoChunked(
+        file,
+        { name: name.trim() || undefined, planSlug, workspaceId: targetWs?.id, resumeUploadId: resumeUploadId ?? undefined },
+        (loaded, t) => { setSent(loaded); setTotal(t); },
+      );
       setResult(res);
+      setResumeUploadId(null); setResumeChunks(0); setResumeTotalChunks(0);
     } catch (e) {
       const limit = parseLimitDetail(e);
       if (limit && limit.code) { setLimitError(limit); setError(''); }
-      else setError(e instanceof Error ? e.message : 'Upload failed.');
+      else {
+        const chunked = e as ChunkedUploadError;
+        if (chunked.uploadId) {
+          setResumeUploadId(chunked.uploadId);
+          setResumeChunks(chunked.received?.length ?? 0);
+          setResumeTotalChunks(Math.ceil(file.size / (5 * 1024 * 1024)));
+          setError('Connection dropped — your upload is saved. Tap Resume to continue from where it stopped.');
+        } else setError(e instanceof Error ? e.message : 'Upload failed.');
+      }
     }
     setUploading(false);
   }
@@ -393,6 +414,9 @@ export default function UploadForm() {
         </div>
       )}
       {error && <p className="mt-3 rounded-lg bg-red-500/10 px-3 py-2 text-sm text-red-300">{error}</p>}
+      {resumeUploadId && !uploading && (
+        <p className="mt-3 text-sm text-[var(--ss-muted)]">Upload paused — {resumeChunks} of {resumeTotalChunks} chunks already saved on the server. Nothing is lost.</p>
+      )}
       {/* Server-side block (limitError) or the client-side pre-check
           (blockingDetail, shown as soon as the picked video is too
           long for the minutes left) — either opens the bottom sheet. */}
@@ -405,7 +429,7 @@ export default function UploadForm() {
         title={viewerBlocked ? 'Only Editors and above can upload videos to this workspace.' : blockingLimit ? `Your weekly limit does not cover this video — it resets ${blockingResetsAt ? formatResetTime(blockingResetsAt) : 'soon'}.` : undefined}
         className="btn-brand mt-4 disabled:opacity-50"
       >
-        <Upload size={18} /> {uploading ? 'Uploading…' : viewerBlocked ? 'Viewers cannot upload here' : blockingLimit ? 'Over your weekly limit' : 'Upload video'}
+        <Upload size={18} /> {uploading ? 'Uploading…' : viewerBlocked ? 'Viewers cannot upload here' : blockingLimit ? 'Over your weekly limit' : resumeUploadId ? 'Resume upload' : 'Upload video'}
       </button>
       ) : (
       <button

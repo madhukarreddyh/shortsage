@@ -613,6 +613,14 @@ def _rule_for(request: Request) -> str | None:
         return "verify-email-resend"
     if request.method == "POST" and path == "/api/auth/password-strength":
         return "password-strength"
+    if path.startswith("/api/upload/chunks/"):
+        # Chunked upload: init / chunk PUT / status / abort are parts
+        # of ONE upload, not separate uploads — they ride the general
+        # per-plan API limit. Only the complete call counts as an
+        # upload (5/hour), once, at completion.
+        if path.endswith("/complete"):
+            return "upload"
+        return "general"
     if path.startswith("/api/upload"):
         return "upload"
     if request.method == "POST" and path.startswith("/api/projects/") and path.endswith("/analyze"):

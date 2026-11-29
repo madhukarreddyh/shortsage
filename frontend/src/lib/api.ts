@@ -4165,6 +4165,166 @@ export async function uploadVideo(
   });
 }
 
+/** Chunked / resumable upload: the file is split into ~5 MB chunks
+ *  and each chunk is uploaded and confirmed separately, so a dropped
+ *  connection on slow mobile data only loses the chunk in flight —
+ *  the upload resumes from the last confirmed chunk instead of
+ *  restarting from zero. Each chunk is retried (3 attempts, backoff);
+ *  a 401 refreshes the session once and retries the chunk, so a
+ *  long upload survives the access token expiring mid-way. When the
+ *  server has no chunk support (404/405 on init — an older backend),
+ *  it falls back to the single-POST uploadVideo above. On any failure
+ *  after init, the thrown error carries `uploadId` + `received`, so
+ *  the form can offer Resume instead of starting over. */
+export const CHUNKED_UPLOAD_CHUNK_SIZE = 5 * 1024 * 1024;
+const CHUNKED_MAX_ATTEMPTS = 3;
+
+export type ChunkedUploadSession = {
+  upload_id: string; filename: string; total_size: number;
+  chunk_size: number; total_chunks: number; received: number[];
+  completed: boolean;
+};
+
+export type ChunkedUploadError = Error & { uploadId?: string; received?: number[] };
+
+function chunkedError(message: string, uploadId?: string, received?: number[]): ChunkedUploadError {
+  const e = new Error(message) as ChunkedUploadError;
+  if (uploadId) e.uploadId = uploadId;
+  if (received) e.received = received;
+  return e;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function putChunk(
+  uploadId: string, index: number, blob: Blob, attempt = 0,
+): Promise<ChunkedUploadSession> {
+  const { authHeaders, refreshSession } = await import('./auth');
+  const { deviceHeaders } = await import('./device');
+  let r: Response;
+  try {
+    r = await fetch(`${API}/api/upload/chunks/${encodeURIComponent(uploadId)}/${index}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        ...deviceHeaders(),
+        ...authHeaders(),
+      },
+      body: blob,
+    });
+  } catch {
+    // Network error (dropped connection): retry with backoff.
+    if (attempt + 1 < CHUNKED_MAX_ATTEMPTS) {
+      await sleep(800 * 2 ** attempt);
+      return putChunk(uploadId, index, blob, attempt + 1);
+    }
+    throw new Error('Connection dropped while uploading. Your progress is saved — resume to continue.');
+  }
+  if (r.status === 401) {
+    // The token expired mid-upload: refresh once and retry the chunk.
+    const refreshed = await refreshSession();
+    if (refreshed && attempt + 1 < CHUNKED_MAX_ATTEMPTS) {
+      return putChunk(uploadId, index, blob, attempt + 1);
+    }
+    throw new ApiError(401, 'Your session expired. Sign in again.');
+  }
+  if (r.status === 429 || r.status >= 500) {
+    if (attempt + 1 < CHUNKED_MAX_ATTEMPTS) {
+      await sleep(800 * 2 ** attempt);
+      return putChunk(uploadId, index, blob, attempt + 1);
+    }
+    const data = await r.json().catch(() => ({}));
+    throw new ApiError(r.status, errorDetail(data, `Upload failed (${r.status})`));
+  }
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new ApiError(r.status, errorDetail(data, `Upload failed (${r.status})`));
+  return data as ChunkedUploadSession;
+}
+
+export async function uploadVideoChunked(
+  file: File,
+  opts: { name?: string; planSlug?: string; workspaceId?: string; resumeUploadId?: string } = {},
+  onProgress?: (loaded: number, total: number) => void,
+): Promise<UploadResult> {
+  const total = file.size;
+  // Resume: ask the server which chunks are already confirmed.
+  // Fresh upload: init a session (validates the file + plan cap
+  // up front, before any byte is sent).
+  let session: ChunkedUploadSession;
+  try {
+    if (opts.resumeUploadId) {
+      session = (await authenticatedFetch(`/api/upload/chunks/${encodeURIComponent(opts.resumeUploadId)}`)) as ChunkedUploadSession;
+      if (session.total_size !== total || session.completed) {
+        throw new Error('This upload cannot be resumed — start a new upload.');
+      }
+    } else {
+      session = (await authenticatedFetch('/api/upload/chunks/init', {
+        method: 'POST',
+        body: JSON.stringify({
+          filename: file.name,
+          content_type: file.type || 'video/mp4',
+          total_size: total,
+          chunk_size: CHUNKED_UPLOAD_CHUNK_SIZE,
+          name: opts.name,
+          plan_slug: opts.planSlug ?? 'starter',
+          workspace_id: opts.workspaceId,
+        }),
+      })) as ChunkedUploadSession;
+    }
+  } catch (e) {
+    // An older backend has no chunk endpoints — fall back to the
+    // single-POST upload instead of failing the user.
+    if (e instanceof ApiError && (e.status === 404 || e.status === 405) && !opts.resumeUploadId) {
+      return uploadVideo(file, opts, onProgress);
+    }
+    throw e;
+  }
+  const uploadId = session.upload_id;
+  const chunkSize = session.chunk_size;
+  const received = new Set(session.received);
+  const confirmedBytes = () => {
+    let n = 0;
+    for (const i of received) n += Math.min(chunkSize, total - i * chunkSize);
+    return n;
+  };
+  onProgress?.(confirmedBytes(), total);
+  try {
+    for (let i = 0; i < session.total_chunks; i++) {
+      if (received.has(i)) continue;
+      const start = i * chunkSize;
+      const end = Math.min(total, start + chunkSize);
+      const res = await putChunk(uploadId, i, file.slice(start, end));
+      for (const r of res.received) received.add(r);
+      onProgress?.(confirmedBytes(), total);
+    }
+  } catch (e) {
+    // Keep the session id on the error so the form can resume.
+    throw chunkedError(
+      e instanceof Error ? e.message : 'Upload failed.',
+      uploadId, [...received].sort((a, b) => a - b),
+    );
+  }
+  try {
+    const result = (await authenticatedFetch(`/api/upload/chunks/${encodeURIComponent(uploadId)}/complete`, {
+      method: 'POST',
+    })) as UploadResult;
+    onProgress?.(total, total);
+    return result;
+  } catch (e) {
+    throw chunkedError(
+      e instanceof Error ? e.message : 'Upload failed.',
+      uploadId, [...received].sort((a, b) => a - b),
+    );
+  }
+}
+
+/** Abandon a chunked upload session (delete its stored chunks). */
+export async function abortChunkedUpload(uploadId: string): Promise<void> {
+  await authenticatedFetch(`/api/upload/chunks/${encodeURIComponent(uploadId)}`, { method: 'DELETE' });
+}
+
 /** Paste-link import: start importing a video from a link to your
  *  own video (YouTube, Google Drive, or a direct video link).
  *  POST /api/upload/link answers 202 when the link is accepted and
@@ -6599,13 +6759,26 @@ export async function staffChatMessages(id: string, since?: string): Promise<{ m
 /* --- admin staff management (Super Admin only, /handrika) --- */
 
 async function adminStaffFetch(path: string, init: RequestInit = {}): Promise<unknown> {
-  const r = await fetch(`${API}${path}`, {
-    ...init, credentials: 'include', cache: 'no-store',
-    headers: { ...(init.body ? { 'Content-Type': 'application/json' } : {}), ...((init.headers as Record<string, string> | undefined) ?? {}) },
-  });
-  const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(String((data as { detail?: string }).detail ?? `Request failed (${r.status})`));
-  return data;
+  // Slow mobile data drops single requests ("Failed to fetch") — retry
+  // a network failure up to 2 more times with ~1s backoff. HTTP errors
+  // (4xx/5xx) are server answers, never retried — they surface at once.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const r = await fetch(`${API}${path}`, {
+        ...init, credentials: 'include', cache: 'no-store',
+        headers: { ...(init.body ? { 'Content-Type': 'application/json' } : {}), ...((init.headers as Record<string, string> | undefined) ?? {}) },
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(String((data as { detail?: string }).detail ?? `Request failed (${r.status})`));
+      return data;
+    } catch (e) {
+      const isNetworkError = e instanceof TypeError
+        || (e instanceof Error && /failed to fetch|network ?request failed|networkerror/i.test(e.message));
+      if (!isNetworkError || attempt === 2) throw e;
+      await sleep(1000 * (attempt + 1));
+    }
+  }
+  throw new Error('Request failed.');
 }
 
 export async function adminStaffMembers(): Promise<{ members: StaffMember[] }> {

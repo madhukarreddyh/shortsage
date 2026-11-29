@@ -110,6 +110,7 @@ from . import usage_limits as usage_limits_mod
 from . import supabase_auth as supabase_auth_mod
 from . import link_import as link_import_mod
 from . import uploads as uploads_mod
+from . import chunked_upload as chunked_upload_mod
 from . import version_info as version_info_mod
 from . import versions as versions_mod
 from . import watermark as watermark_mod
@@ -7981,6 +7982,184 @@ async def upload_video(
     # resolution + real output quality on this user's plan.
     result["quality"] = _project_quality(result["project"], ws_owner or user_email)
     return result
+
+
+# --- Chunked / resumable upload: one file in ~5 MB chunks --------------
+# A single-shot POST dies on slow, unstable mobile data — one dropped
+# connection loses the whole file. The chunked path splits the file
+# into confirmed chunks, so a drop only loses the chunk in flight and
+# the client resumes from the last confirmed chunk. The assembled
+# file runs through the exact same intake as POST /api/upload
+# (accept_stored_file), so validation, quota, project + job are
+# identical. Rate limit: init / chunk PUT / status / abort ride the
+# general API limit (see rate_limits._rule_for); only complete counts
+# as an upload (5/hour), once, at completion.
+
+
+def _chunked_identity(request: Request) -> str:
+    """The signed-in user behind a chunked-upload call — same
+    identity rule as POST /api/upload (verified Bearer <redacted> when
+    Supabase is configured, X-User-Email local-dev fallback)."""
+    return _identity_email(
+        request.headers.get("X-User-Email"),
+        request.headers.get("Authorization"),
+    )
+
+
+@app.post("/api/upload/chunks/init", status_code=201)
+async def chunked_upload_init(
+    request: Request,
+    body: dict,
+) -> dict:
+    """Create a chunked upload session. Same gates as POST /api/upload
+    (ban, actor block, uploads flag, plan validation, workspace
+    Editor+ membership, server-resolved plan, credits check) plus the
+    plan size cap on the TOTAL size — a too-big or bad file fails
+    before any byte is uploaded."""
+    user_email = _chunked_identity(request)
+    _enforce_not_banned(user_email)
+    _enforce_actor_block(rate_limits_mod.client_ip(request), None)
+    _enforce_flag("uploads")
+    plan_slug = body.get("plan_slug") or "starter"
+    _validate_requested_plan(plan_slug)
+    workspace_id = body.get("workspace_id") or None
+    ws_owner = None
+    if workspace_id and _workspaces_enabled():
+        _ws, _member = _require_ws_member(workspace_id, user_email, "editor")
+        ws_owner = _ws["owner_email"]
+    plan_slug = _effective_plan(ws_owner or user_email).slug
+    _enforce_credits(user_email, minutes_needed=0.01, clips_needed=1)
+    filename = str(body.get("filename") or "")
+    content_type = str(body.get("content_type") or "")
+    try:
+        total_size = int(body.get("total_size") or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="total_size must be a number.")
+    try:
+        chunk_size = body.get("chunk_size")
+        chunk_size = int(chunk_size) if chunk_size is not None else None
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="chunk_size must be a number.")
+    try:
+        session = chunked_upload_mod.create_session(
+            user_email, filename, content_type, total_size, chunk_size,
+            plan_slug, workspace_id, body.get("name"),
+        )
+    except chunked_upload_mod.ChunkedUploadError as e:
+        raise HTTPException(status_code=e.status, detail=str(e)) from e
+    except ValueError as e:
+        # Any other validation failure is a 422, like POST /api/upload.
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    return session
+
+
+@app.get("/api/upload/chunks/{upload_id}")
+async def chunked_upload_status(request: Request, upload_id: str) -> dict:
+    """Resume status: which chunk indexes are already confirmed on
+    the server. A client that dropped out asks here and uploads only
+    the missing indexes."""
+    user_email = _chunked_identity(request)
+    _enforce_not_banned(user_email)
+    try:
+        return chunked_upload_mod.get_status(upload_id, user_email)
+    except chunked_upload_mod.SessionNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+
+
+@app.post("/api/upload/chunks/{upload_id}/complete", status_code=202)
+async def chunked_upload_complete(request: Request, upload_id: str) -> dict:
+    """Assemble the chunks in order and run the normal upload intake
+    (accept_stored_file) on the assembled file. Auth, workspace
+    membership and credits are re-verified here — the session may
+    have outlived a role change. The 5/hour upload limit is counted
+    ONCE by this call (the middleware maps it to the upload rule);
+    a retried complete returns the stored result instead of a second
+    project."""
+    user_email = _chunked_identity(request)
+    _enforce_not_banned(user_email)
+    _enforce_actor_block(rate_limits_mod.client_ip(request), None)
+    _enforce_flag("uploads")
+    try:
+        done = chunked_upload_mod.completed_result(upload_id, user_email)
+    except chunked_upload_mod.SessionNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    if done is not None:
+        return done
+    try:
+        tmp_path, meta = chunked_upload_mod.assemble(upload_id, user_email)
+    except chunked_upload_mod.SessionNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except chunked_upload_mod.ChunkedUploadError as e:
+        raise HTTPException(status_code=e.status, detail=str(e)) from e
+    _started = meta.get("created_at") or 0
+    download_seconds = max(0.0, time.time() - _started) if _started else 0.0
+    workspace_id = meta.get("workspace_id")
+    ws_owner = None
+    if workspace_id and _workspaces_enabled():
+        _ws, _member = _require_ws_member(workspace_id, user_email, "editor")
+        ws_owner = _ws["owner_email"]
+    # The plan may have changed since init — the CURRENT plan governs
+    # the assembled file (cap re-checked by accept_stored_file).
+    plan_slug = _effective_plan(ws_owner or user_email).slug
+    _enforce_credits(user_email, minutes_needed=0.01, clips_needed=1)
+    try:
+        result = uploads_mod.accept_stored_file(
+            tmp_path, meta["filename"], meta["content_type"],
+            int(meta["total_size"]), meta.get("name"), plan_slug,
+            user_email=user_email,
+            workspace_id=workspace_id if _workspaces_enabled() else None,
+            download_seconds=download_seconds,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+    result["quality"] = _project_quality(result["project"], ws_owner or user_email)
+    try:
+        stored = chunked_upload_mod.mark_completed(upload_id, user_email, result)
+    except chunked_upload_mod.ChunkedUploadError:
+        stored = result
+    return stored
+
+
+@app.post("/api/upload/chunks/{upload_id}/{index}")
+async def chunked_upload_chunk(
+    request: Request,
+    upload_id: str,
+    index: int,
+) -> dict:
+    """Store one chunk (raw bytes, Content-Type: application/octet-stream).
+    Out-of-order is fine; a duplicate chunk with the same size is
+    accepted idempotently. The upload id is a random uuid — only the
+    session owner may add chunks to it. NOTE: this route is registered
+    AFTER the /complete route — FastAPI tries routes in order, and
+    "complete" would otherwise be parsed as the {index} int."""
+    user_email = _chunked_identity(request)
+    _enforce_not_banned(user_email)
+    _enforce_actor_block(rate_limits_mod.client_ip(request), None)
+    _enforce_flag("uploads")
+    data = await request.body()
+    try:
+        return chunked_upload_mod.put_chunk(upload_id, user_email, index, data)
+    except chunked_upload_mod.SessionNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except chunked_upload_mod.ChunkedUploadError as e:
+        raise HTTPException(status_code=e.status, detail=str(e)) from e
+
+
+@app.delete("/api/upload/chunks/{upload_id}")
+async def chunked_upload_abort(request: Request, upload_id: str) -> dict:
+    """Abandon a chunked upload: delete its chunks and session."""
+    user_email = _chunked_identity(request)
+    _enforce_not_banned(user_email)
+    try:
+        chunked_upload_mod.delete_session(upload_id, user_email)
+    except chunked_upload_mod.SessionNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    return {"detail": "Upload abandoned."}
 
 
 # --- Paste-link import: a link to your own video, same pipeline ------
