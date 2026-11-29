@@ -125,6 +125,10 @@ _SEED: list[dict] = [
      "auto_post_enabled": False,
      "scheduler_enabled": False,
      "max_scheduled_posts": 0,
+     "face_tracking_enabled": False,
+     "broll_enabled": False,
+     "brandkit_max_logos": 0, "brandkit_max_fonts": 0,
+     "brandkit_max_templates": 0, "brandkit_intro_outro": False,
      "features": ["20 processing minutes / week"]},
     {"slug": "creator", "name": "Creator", "pricing_mode": "fixed",
      "is_active": True, "sort_order": 2, "is_popular": False,
@@ -144,10 +148,14 @@ _SEED: list[dict] = [
      "translation_enabled": False, "priority_queue": False,
      "caption_editing": True, "srt_download": True,
      "razorpay_plan_id_monthly": None, "razorpay_plan_id_yearly": None,
-     "live_watch": False, "seats": 1,
+     "live_watch": False, "seats": 2,
      "auto_post_enabled": True,
      "scheduler_enabled": True,
      "max_scheduled_posts": 10,
+     "face_tracking_enabled": False,
+     "broll_enabled": False,
+     "brandkit_max_logos": 1, "brandkit_max_fonts": 2,
+     "brandkit_max_templates": 3, "brandkit_intro_outro": True,
      "features": ["90 processing minutes / week"]},
     {"slug": "studio-pro", "name": "Studio Pro", "pricing_mode": "fixed",
      "is_active": True, "sort_order": 3, "is_popular": True,
@@ -167,10 +175,14 @@ _SEED: list[dict] = [
      "translation_enabled": True, "priority_queue": True,
      "caption_editing": True, "srt_download": True,
      "razorpay_plan_id_monthly": None, "razorpay_plan_id_yearly": None,
-     "live_watch": True, "seats": 1,
+     "live_watch": True, "seats": 5,
      "auto_post_enabled": True,
      "scheduler_enabled": True,
      "max_scheduled_posts": 50,
+     "face_tracking_enabled": True,
+     "broll_enabled": True,
+     "brandkit_max_logos": 3, "brandkit_max_fonts": 5,
+     "brandkit_max_templates": 10, "brandkit_intro_outro": True,
      "features": ["350 processing minutes / week"]},
     {"slug": "enterprise", "name": "Business", "pricing_mode": "contact",
      "is_active": True, "sort_order": 4, "is_popular": False,
@@ -190,10 +202,14 @@ _SEED: list[dict] = [
      "translation_enabled": True, "priority_queue": True,
      "caption_editing": True, "srt_download": True,
      "razorpay_plan_id_monthly": None, "razorpay_plan_id_yearly": None,
-     "live_watch": True, "seats": 5,
+     "live_watch": True, "seats": None,
      "auto_post_enabled": True,
      "scheduler_enabled": True,
      "max_scheduled_posts": None,
+     "face_tracking_enabled": True,
+     "broll_enabled": True,
+     "brandkit_max_logos": 10, "brandkit_max_fonts": 10,
+     "brandkit_max_templates": 100, "brandkit_intro_outro": True,
      "features": ["Custom processing minutes / week"]},
 ]
 
@@ -212,25 +228,56 @@ _COMPUTED_EXCLUDE = {
 # the Free values.
 _LIMIT_DEFAULTS: dict[str, dict] = {
     "starter": {"daily_minutes": 10, "weekly_minutes": 20, "auto_post_enabled": False, "scheduler_enabled": False, "max_scheduled_posts": 0,
+                "face_tracking_enabled": False,
+                "broll_enabled": False,
+                "brandkit_max_logos": 0, "brandkit_max_fonts": 0,
+                "brandkit_max_templates": 0, "brandkit_intro_outro": False,
                 "hidden_max_clips_per_project": 20,
                 "safety_max_clips_per_project": 20, "safety_max_clips_per_day": 60,
                 "safety_max_concurrent_jobs": 1, "safety_max_rerenders_per_clip_per_day": 10,
                 "safety_max_render_seconds_per_day": 600},
     "creator": {"daily_minutes": 30, "weekly_minutes": 90, "auto_post_enabled": True, "scheduler_enabled": True, "max_scheduled_posts": 10,
+                "face_tracking_enabled": False,
+                "broll_enabled": False,
+                "brandkit_max_logos": 1, "brandkit_max_fonts": 2,
+                "brandkit_max_templates": 3, "brandkit_intro_outro": True,
                 "hidden_max_clips_per_project": 20,
                 "safety_max_clips_per_project": 20, "safety_max_clips_per_day": 60,
                 "safety_max_concurrent_jobs": 1, "safety_max_rerenders_per_clip_per_day": 10,
                 "safety_max_render_seconds_per_day": 1800},
     "studio-pro": {"daily_minutes": 100, "weekly_minutes": 350, "auto_post_enabled": True, "scheduler_enabled": True, "max_scheduled_posts": 50,
+                   "face_tracking_enabled": True,
+                   "broll_enabled": True,
+                   "brandkit_max_logos": 3, "brandkit_max_fonts": 5,
+                   "brandkit_max_templates": 10, "brandkit_intro_outro": True,
                    "hidden_max_clips_per_project": 20,
                    "safety_max_clips_per_project": 20, "safety_max_clips_per_day": 60,
                    "safety_max_concurrent_jobs": 2, "safety_max_rerenders_per_clip_per_day": 10,
                    "safety_max_render_seconds_per_day": 7200},
     "enterprise": {"daily_minutes": None, "weekly_minutes": None, "auto_post_enabled": True, "scheduler_enabled": True, "max_scheduled_posts": None,
+                   "face_tracking_enabled": True,
+                   "broll_enabled": True,
+                   "brandkit_max_logos": 10, "brandkit_max_fonts": 10,
+                   "brandkit_max_templates": 100, "brandkit_intro_outro": True,
                    "hidden_max_clips_per_project": 20,
                    "safety_max_clips_per_project": 20, "safety_max_clips_per_day": 60,
                    "safety_max_concurrent_jobs": 2, "safety_max_rerenders_per_clip_per_day": 10,
                    "safety_max_render_seconds_per_day": None},
+}
+
+
+# Seats per slug (Phase 7 team workspaces, 2026-11-25): Free 1,
+# Creator 2, Studio Pro 5, Business unlimited (None).
+_SEAT_SEED: dict[str, int | None] = {
+    s["slug"]: s.get("seats", 1) for s in _SEED
+}
+
+# Seat values BEFORE the Phase 7 fix (every plan seeded 1 except
+# Business at 5). seed_plans() migrates a stored value to the new
+# spec ONLY when it still equals the old spec value — an
+# admin-customised value (anything else) is left untouched.
+_SEAT_SEED_PREVIOUS: dict[str, int | None] = {
+    "starter": 1, "creator": 1, "studio-pro": 1, "enterprise": 5,
 }
 
 
@@ -274,6 +321,13 @@ def _migrate_plan_dict(raw: dict) -> dict:
     for _key, _value in _defaults.items():
         if _key not in d:
             d[_key] = _value
+    # Seats (Phase 7 team workspaces, 2026-11-25): a plan written
+    # before `seats` existed gets the new per-slug seed value;
+    # unknown slugs get 1. A stored value (including an explicit
+    # null = unlimited) is never overwritten here — the seed
+    # migration in seed_plans() is what moves old spec values.
+    if "seats" not in d:
+        d["seats"] = _SEAT_SEED.get(d.get("slug") or "", 1)
     if "max_export_height" not in d and d.get("quality"):
         # Old quality string ("720x1280" / "1080x1920" / "2160x3840"):
         # the DISPLAY height is the short side, capped at 1080.
@@ -344,7 +398,7 @@ class Plan(BaseModel):
     razorpay_plan_id_monthly_usd: str | None = None
     razorpay_plan_id_yearly_usd: str | None = None
     live_watch: bool = False
-    seats: int = Field(default=1, ge=1)
+    seats: int | None = Field(default=1, ge=1)
     # YouTube auto-post (Phase 2): Creator and above can publish a
     # rendered clip to their own YouTube account; Free cannot.
     auto_post_enabled: bool = False
@@ -353,6 +407,21 @@ class Plan(BaseModel):
     # queued at once (None = no cap, Business). Free cannot schedule.
     scheduler_enabled: bool = False
     max_scheduled_posts: int | None = 0
+    # Smart reframe (Phase 4): Studio Pro and above get face
+    # tracking — the tracked crop that follows the speaker. Free
+    # and Creator render with the centre crop instead.
+    face_tracking_enabled: bool = False
+    # Stock B-roll (Phase 5): Studio Pro and above can overlay
+    # stock footage inserts on a clip. Free and Creator cannot.
+    broll_enabled: bool = False
+    # Brand kit (Phase 6): per-plan caps for custom logos, fonts and
+    # saved templates, plus whether intro/outro clips are allowed.
+    # Free gets 0/0/0/False — the ShortSage watermark is forced ON
+    # for Free, so a custom logo would conflict with it.
+    brandkit_max_logos: int = Field(default=0, ge=0)
+    brandkit_max_fonts: int = Field(default=0, ge=0)
+    brandkit_max_templates: int = Field(default=0, ge=0)
+    brandkit_intro_outro: bool = False
     features: list[str] = Field(default_factory=list)
 
     @computed_field  # type: ignore[prop-decorator]
@@ -590,8 +659,14 @@ class PlanCreate(BaseModel):
     razorpay_plan_id_monthly_usd: str | None = None
     razorpay_plan_id_yearly_usd: str | None = None
     live_watch: bool = False
-    seats: int = Field(default=1, ge=1)
+    seats: int | None = Field(default=1, ge=1)
     auto_post_enabled: bool = False
+    face_tracking_enabled: bool = False
+    broll_enabled: bool = False
+    brandkit_max_logos: int = Field(default=0, ge=0)
+    brandkit_max_fonts: int = Field(default=0, ge=0)
+    brandkit_max_templates: int = Field(default=0, ge=0)
+    brandkit_intro_outro: bool = False
     features: list[str] = Field(default_factory=list)
 
 
@@ -640,6 +715,12 @@ class PlanUpdate(BaseModel):
     auto_post_enabled: bool | None = None
     scheduler_enabled: bool | None = None
     max_scheduled_posts: int | None = Field(default=None, ge=0)
+    face_tracking_enabled: bool | None = None
+    broll_enabled: bool | None = None
+    brandkit_max_logos: int | None = Field(default=None, ge=0)
+    brandkit_max_fonts: int | None = Field(default=None, ge=0)
+    brandkit_max_templates: int | None = Field(default=None, ge=0)
+    brandkit_intro_outro: bool | None = None
     features: list[str] | None = None
 
 
@@ -688,13 +769,30 @@ def seed_plans() -> list[Plan]:
             changed = True
     # Limit migration (old spec -> new spec, per field, only when
     # the stored value is still exactly the old spec value).
+    # Seat migration (Phase 7, 2026-11-25) runs for EVERY plan in
+    # the same loop — enterprise has no _LIMIT_SEED_PREVIOUS entry,
+    # so the seat check must not sit behind that guard.
     for i, plan in enumerate(plans):
         previous = _LIMIT_SEED_PREVIOUS.get(plan.slug)
         seed = _seed_by_slug.get(plan.slug)
-        if previous is None or seed is None:
-            continue
         merged = plan.model_dump(exclude=_COMPUTED_EXCLUDE)
         plan_changed = False
+        # Seat migration (Phase 7, 2026-11-25): a stored seats value
+        # that still equals the OLD spec value moves to the new spec
+        # value (creator 1 -> 2, studio-pro 1 -> 5, enterprise
+        # 5 -> None, starter 1 -> 1 no change). Any other stored
+        # value is an admin choice and is kept untouched.
+        _prev_seats = _SEAT_SEED_PREVIOUS.get(plan.slug)
+        _new_seats = _SEAT_SEED.get(plan.slug, 1)
+        if (_prev_seats is not None and merged.get("seats") == _prev_seats
+                and merged.get("seats") != _new_seats):
+            merged["seats"] = _new_seats
+            plan_changed = True
+        if previous is None or seed is None:
+            if plan_changed:
+                plans[i] = Plan(**merged)
+                changed = True
+            continue
         for field in ("max_video_minutes", "daily_minutes", "weekly_minutes"):
             if merged.get(field) == previous.get(field) and merged.get(field) != seed.get(field):
                 merged[field] = seed[field]

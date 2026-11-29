@@ -98,7 +98,7 @@ export default function FaqAccordion({ plans, gateways }: { plans: Plan[]; gatew
           <div key={item.q}>
             <button
               type="button"
-              className="flex w-full items-center justify-between gap-3 py-4 text-left focus-visible:outline-2 focus-visible:outline-[color:var(--ss-ember)]"
+              className="flex w-full items-center justify-between gap-3 py-4 text-left focus-visible:outline-2 focus-visible:outline-[color:var(--ss-accent)]"
               aria-expanded={open === i}
               onClick={() => setOpen(open === i ? null : i)}
             >

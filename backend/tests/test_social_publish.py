@@ -142,10 +142,11 @@ def wait_job(job_id, want="done", timeout=300):
     return {}
 
 
-def wait_project_ready(pid, timeout=180):
+def wait_project_ready(pid, timeout=180, user="test@shortsage.dev"):
     t0 = time.time()
     while time.time() - t0 < timeout:
-        code, body = req("GET", f"/api/projects/{pid}")
+        code, body = req("GET", f"/api/projects/{pid}",
+                         headers={"X-User-Email": user})
         if body.get("status") == "ready":
             return True
         time.sleep(2)
@@ -264,7 +265,8 @@ def main():
         check("api-upload-202", code == 202, f"{code} {up}")
         pid = (up.get("project") or {}).get("id", "")
         check("api-upload-has-project", bool(pid), json.dumps(up)[:200])
-        check("api-project-ready", wait_project_ready(pid), pid)
+        # Poll + read as the uploader: project reads are owner-checked.
+        check("api-project-ready", wait_project_ready(pid, user="social@test.com"), pid)
         code, an = req("POST", f"/api/projects/{pid}/analyze", headers={"X-User-Email": "social@test.com"})
         check("api-analyze-202", code == 202, f"{code} {an}")
         job = wait_job((an.get("job") or {}).get("id", ""))
@@ -284,7 +286,8 @@ def main():
         check("api-render-202", code == 202, f"{code} {ren}")
         job = wait_job((ren.get("job") or {}).get("id", ""))
         check("api-render-done", job.get("status") == "done", json.dumps(job)[:200])
-        code, clips = req("GET", f"/api/projects/{pid}/clips")
+        code, clips = req("GET", f"/api/projects/{pid}/clips",
+                          headers={"X-User-Email": "social@test.com"})
         clip_list = clips.get("clips", []) if isinstance(clips, dict) else []
         check("api-has-clip", len(clip_list) > 0, json.dumps(clips)[:200])
         clip_id = clip_list[0].get("id", "") if clip_list else ""

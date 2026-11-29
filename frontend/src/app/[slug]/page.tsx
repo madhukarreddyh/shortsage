@@ -10,6 +10,7 @@ const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://127.0.0.1:8000';
 type CustomPage = { slug: string; title: string; content: string; updated_at: string };
 
 export const dynamic = 'force-dynamic';
+export const runtime = 'edge'; // Cloudflare Pages (next-on-pages): all non-static routes must run on the Edge Runtime.
 export const revalidate = 0;
 
 async function loadPage(slug: string): Promise<CustomPage | null> {

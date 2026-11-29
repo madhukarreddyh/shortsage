@@ -64,7 +64,7 @@ export default function AdminPlans() {
     max_export_height: 1080, quality: '1080x1920', watermark: true,
     translation_enabled: false, priority_queue: false, caption_editing: false,
     srt_download: false, live_watch: false, retention_days: 30 as number | null,
-    seats: 1, is_active: true, pricing_mode: 'fixed' as 'fixed' | 'contact',
+    seats: 1 as number | null, is_active: true, pricing_mode: 'fixed' as 'fixed' | 'contact',
     is_popular: false, sort_order: 99,
   });
   const [createFeatures, setCreateFeatures] = useState('');
@@ -230,7 +230,7 @@ export default function AdminPlans() {
       setPlans((ps) => [...(ps ?? []), created]);
       setDrafts((d) => ({ ...d, [created.slug]: created }));
       setShowCreate(false);
-      setCreateDraft({ slug: '', name: '', priceMonthlyInr: '0', priceMonthlyUsd: '0', yearlyDiscountPct: '16.6667', yearlyTotalInr: '', yearlyTotalUsd: '', yearly_enabled: true, max_video_minutes: 15, max_upload_mb: 500, storage_gb: 0, weekly_minutes: 0, hidden_max_clips_per_project: 0, safety_max_clips_per_project: 0, safety_max_clips_per_day: 0, safety_max_concurrent_jobs: 1, safety_max_rerenders_per_clip_per_day: 0, safety_max_render_seconds_per_day: 0, max_export_height: 1080, quality: '1080x1920', watermark: true, translation_enabled: false, priority_queue: false, caption_editing: false, srt_download: false, live_watch: false, retention_days: 30, seats: 1, is_active: true, pricing_mode: 'fixed', is_popular: false, sort_order: 99 });
+      setCreateDraft({ slug: '', name: '', priceMonthlyInr: '0', priceMonthlyUsd: '0', yearlyDiscountPct: '16.6667', yearlyTotalInr: '', yearlyTotalUsd: '', yearly_enabled: true, max_video_minutes: 15, max_upload_mb: 500, storage_gb: 0, weekly_minutes: 0, hidden_max_clips_per_project: 0, safety_max_clips_per_project: 0, safety_max_clips_per_day: 0, safety_max_concurrent_jobs: 1, safety_max_rerenders_per_clip_per_day: 0, safety_max_render_seconds_per_day: 0, max_export_height: 1080, quality: '1080x1920', watermark: true, translation_enabled: false, priority_queue: false, caption_editing: false, srt_download: false, live_watch: false, retention_days: 30, seats: 1 as number | null, is_active: true, pricing_mode: 'fixed', is_popular: false, sort_order: 99 });
       setCreateFeatures('');
       setMessage(`${created.name} created — it now shows on the public pricing page.`);
     } catch (e) { setError(e instanceof Error ? e.message : 'Create failed.'); }
@@ -307,14 +307,14 @@ export default function AdminPlans() {
 
       <div className="card mt-6 p-5">
         {adminEmail && (
-          <p className="text-sm text-gray-300">Signed in as <strong>{adminEmail}</strong>. <button className="text-violet-300 underline" onClick={logOut}>Log out</button></p>
+          <p className="text-sm text-gray-300">Signed in as <strong>{adminEmail}</strong>. <button className="text-brand underline" onClick={logOut}>Log out</button></p>
         )}
         {error && <p role="alert" className="mt-3 rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-300">{error}</p>}
         {message && <p role="status" className="mt-3 rounded-lg border border-green-500/40 bg-green-500/10 p-3 text-sm text-green-300">{message}</p>}
         <p className="mt-3 text-sm">
-          <a className="text-violet-300 underline" href="/pricing" target="_blank" rel="noreferrer">Preview the public pricing page</a>
+          <a className="text-brand underline" href="/pricing" target="_blank" rel="noreferrer">Preview the public pricing page</a>
           {' · '}
-          <button type="button" className="text-violet-300 underline" onClick={syncRazorpay} disabled={busy}>Sync plans to Razorpay</button>
+          <button type="button" className="text-brand underline" onClick={syncRazorpay} disabled={busy}>Sync plans to Razorpay</button>
           {syncMsg && <span className="ml-2 text-gray-300">{syncMsg}</span>}
         </p>
       </div>
@@ -361,7 +361,7 @@ export default function AdminPlans() {
                 <div><label className="label" htmlFor="new-duration">Max video length (min)</label><input id="new-duration" type="number" min={1} className="input" value={createDraft.max_video_minutes} onChange={(e) => setCreateDraft({ ...createDraft, max_video_minutes: Math.max(1, Number(e.target.value)) })} /></div>
                 <div><label className="label" htmlFor="new-file-mb">Max file size (MB)</label><input id="new-file-mb" type="number" min={1} className="input" value={createDraft.max_upload_mb} onChange={(e) => setCreateDraft({ ...createDraft, max_upload_mb: Math.max(1, Number(e.target.value)) })} /></div>
                 <div><label className="label" htmlFor="new-storage">Storage (GB)</label><input id="new-storage" type="number" min={0} className="input" value={createDraft.storage_gb} onChange={(e) => setCreateDraft({ ...createDraft, storage_gb: Math.max(0, Number(e.target.value)) })} /></div>
-                <div><label className="label" htmlFor="new-seats">Seats</label><input id="new-seats" type="number" min={1} className="input" value={createDraft.seats} onChange={(e) => setCreateDraft({ ...createDraft, seats: Math.max(1, Number(e.target.value)) })} /></div>
+                <div><label className="label" htmlFor="new-seats">Seats (blank = unlimited)</label><input id="new-seats" type="number" min={1} className="input" value={createDraft.seats === null ? '' : createDraft.seats} onChange={(e) => setCreateDraft({ ...createDraft, seats: e.target.value.trim() === '' ? null : Math.max(1, Number(e.target.value)) })} /></div>
                 <div>
                   <label className="label" htmlFor="new-quality">Render quality cap (max)</label>
                   <select id="new-quality" className="input" value={createDraft.quality} onChange={(e) => setCreateDraft({ ...createDraft, quality: e.target.value })}>
@@ -444,8 +444,12 @@ export default function AdminPlans() {
                   </div>
                   {NUM_FIELDS.map((f) => (
                     <div key={f.key}>
-                      <label className="label" htmlFor={`${plan.slug}-${f.key}`}>{f.label}</label>
-                      <input id={`${plan.slug}-${f.key}`} type="number" className="input" value={Number(d[f.key])} onChange={(e) => setDraft(plan.slug, { [f.key]: Number(e.target.value) } as Partial<Plan>)} />
+                      <label className="label" htmlFor={`${plan.slug}-${f.key}`}>{f.label}{f.key === 'seats' ? ' (blank = unlimited)' : ''}</label>
+                      {/* Seats is nullable: null means unlimited — an
+                          empty box, never 0 (Number(null) is 0, which
+                          the server refuses). Every other field here
+                          is a plain number. */}
+                      <input id={`${plan.slug}-${f.key}`} type="number" className="input" value={f.key === 'seats' ? (d.seats === null ? '' : d.seats) : Number(d[f.key])} onChange={(e) => setDraft(plan.slug, f.key === 'seats' ? { seats: e.target.value.trim() === '' ? null : Math.max(1, Number(e.target.value)) } : { [f.key]: Number(e.target.value) } as Partial<Plan>)} />
                     </div>
                   ))}
                   <div>
@@ -562,7 +566,7 @@ export default function AdminPlans() {
                   <p className="label">Features (shown on pricing page)</p>
                   <ul className="mt-1 space-y-1 text-sm text-gray-300">
                     {d.features.map((f, i) => (
-                      <li key={i} className="flex items-center justify-between gap-2 rounded-lg bg-[#1c1c2e] px-3 py-1.5">
+                      <li key={i} className="flex items-center justify-between gap-2 rounded-lg bg-[var(--ss-raised)] px-3 py-1.5">
                         <span>{f}</span>
                         <button type="button" className="text-red-300" onClick={() => setDraft(plan.slug, { features: d.features.filter((_, j) => j !== i) })}>Remove</button>
                       </li>

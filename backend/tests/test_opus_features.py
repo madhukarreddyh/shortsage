@@ -147,10 +147,11 @@ def wait_job(job_id, want="done", timeout=300):
     return {}
 
 
-def wait_project_ready(pid, timeout=180):
+def wait_project_ready(pid, timeout=180, user="test@shortsage.dev"):
     t0 = time.time()
     while time.time() - t0 < timeout:
-        code, body = req("GET", f"/api/projects/{pid}")
+        code, body = req("GET", f"/api/projects/{pid}",
+                         headers={"X-User-Email": user})
         # GET /api/projects/{id} returns the project dict directly
         # (no "project" wrapper).
         if body.get("status") == "ready":
@@ -278,7 +279,9 @@ def main():
         pid = (up.get("project") or {}).get("id") or ""
         check("api-upload-has-project", bool(pid), json.dumps(up)[:200])
         if pid:
-            check("api-project-ready", wait_project_ready(pid), pid)
+            # Poll as the uploader: project reads are owner-checked,
+            # so the default test identity would 403 here.
+            check("api-project-ready", wait_project_ready(pid, user="opus@test.com"), pid)
             code, an = req("POST", f"/api/projects/{pid}/analyze", body={},
                            headers={"X-User-Email": "opus@test.com"})
             check("api-analyze-202", code in (200, 202), f"{code} {an}")
@@ -297,7 +300,8 @@ def main():
             check("api-analyze-done", job.get("status") == "done",
                   f"status={job.get('status')} stage={job.get('stage')} "
                   f"error={job.get('error')} message={job.get('message')}")
-            code, analysis = req("GET", f"/api/projects/{pid}/analysis")
+            code, analysis = req("GET", f"/api/projects/{pid}/analysis",
+                                 headers={"X-User-Email": "opus@test.com"})
             highlights = analysis.get("highlights") or []
             scored = [h for h in highlights if isinstance(h.get("score"), int)]
             check("api-highlights-have-scores", len(highlights) > 0 and len(scored) == len(highlights)

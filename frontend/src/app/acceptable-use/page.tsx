@@ -7,7 +7,7 @@ export default function AcceptableUse() {
 
   <h2 className="mt-8 text-xl font-semibold">Lawful and honest use</h2>
   <ul className="list-disc pl-5 text-gray-300">
-    <li>Do not upload content that is unlawful, defamatory, or that infringes anyone&apos;s copyright, trademark, privacy, or other rights. See the <a className="text-violet-300 underline" href="/copyright">Copyright Policy</a>.</li>
+    <li>Do not upload content that is unlawful, defamatory, or that infringes anyone&apos;s copyright, trademark, privacy, or other rights. See the <a className="text-brand underline" href="/copyright">Copyright Policy</a>.</li>
     <li>Do not upload content that is violent, hateful, or intended to harass, threaten, or deceive anyone.</li>
     <li>Do not use ShortSage to create misleading clips — for example, cutting a video to make someone appear to say something they did not say.</li>
     <li>Do not upload content involving children in a sexual or exploitative way, or any other illegal material. Such accounts are terminated and reported where the law requires it.</li>
@@ -16,7 +16,7 @@ export default function AcceptableUse() {
   <h2 className="mt-8 text-xl font-semibold">Do not bypass plan limits</h2>
   <ul className="list-disc pl-5 text-gray-300">
     <li>Do not try to get around your plan&apos;s limits on processing minutes, clips, storage, or video length — for example, by splitting one video across many accounts, or by re-uploading the same video to reset a quota.</li>
-    <li>Do not share your account or your device to let someone else use your plan. One account per device, as described in the <a className="text-violet-300 underline" href="/terms">Terms of Service</a>.</li>
+    <li>Do not share your account or your device to let someone else use your plan. One account per device, as described in the <a className="text-brand underline" href="/terms">Terms of Service</a>.</li>
     <li>Do not resell access to your account or to the service.</li>
   </ul>
 
@@ -34,8 +34,8 @@ export default function AcceptableUse() {
   <p className="text-gray-300">You may only publish clips to social accounts you own or are authorised to manage. Do not publish clips to someone else&apos;s account, and do not use the publish feature to spam a platform or to post content that breaks that platform&apos;s own rules. Once a clip is live on your account, that platform&apos;s rules apply to it.</p>
 
   <h2 className="mt-8 text-xl font-semibold">What happens if you break these rules</h2>
-  <p className="text-gray-300">We may warn you, limit your account, remove offending content, or suspend or terminate your account, depending on how serious the abuse is. For serious abuse — including illegal content, repeated copyright infringement, or attacks on the service — we may act without notice. Ending your account ends your access to the service, and your files are deleted as described in the <a className="text-violet-300 underline" href="/privacy">Privacy Policy</a> and the <a className="text-violet-300 underline" href="/data-deletion">Data Deletion page</a>.</p>
+  <p className="text-gray-300">We may warn you, limit your account, remove offending content, or suspend or terminate your account, depending on how serious the abuse is. For serious abuse — including illegal content, repeated copyright infringement, or attacks on the service — we may act without notice. Ending your account ends your access to the service, and your files are deleted as described in the <a className="text-brand underline" href="/privacy">Privacy Policy</a> and the <a className="text-brand underline" href="/data-deletion">Data Deletion page</a>.</p>
 
   <h2 className="mt-8 text-xl font-semibold">Contact</h2>
-  <p className="text-gray-300">Questions about this policy: use the <a className="text-violet-300 underline" href="/contact">contact page</a>.</p></div>);
+  <p className="text-gray-300">Questions about this policy: use the <a className="text-brand underline" href="/contact">contact page</a>.</p></div>);
 }

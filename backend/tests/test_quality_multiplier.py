@@ -138,6 +138,31 @@ def wait_job(job_id, want_status=None, timeout=300):
     return last
 
 
+def start_render(project_id, body=None):
+    """POST /render, retrying while the app honestly 429s CONCURRENT —
+    another heavy job for this user (analysis or an earlier render)
+    is still draining on a loaded VM. The guard is per-user
+    (usage_limits.py), so a retry a few seconds later is the correct
+    client behaviour; any other status is returned as-is so the
+    caller's check still sees the real answer."""
+    last = (0, {})
+    # Gentle on purpose: 18 tries x 10 s. A tight loop burns the
+    # render rate limit (60/hour/user) and turns a transient
+    # CONCURRENT into a 55-minute rate-limit block — that is what
+    # the first version of this helper did to test_clip_duration.
+    for _ in range(18):
+        code, rn = req_json("POST", f"/api/projects/{project_id}/render",
+                            body=body or {})
+        last = (code, rn)
+        if code == 202:
+            return code, rn
+        detail = rn.get("detail") if isinstance(rn, dict) else None
+        if code == 429 and isinstance(detail, dict) and detail.get("code") == "CONCURRENT":
+            time.sleep(10)
+            continue
+        return code, rn
+    return last
+
 def wait_project_ready(project_id, timeout=120):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -149,7 +174,18 @@ def wait_project_ready(project_id, timeout=120):
 
 
 def analyze_and_select(project_id, clips):
-    code, an = req_json("POST", f"/api/projects/{project_id}/analyze", body={})
+    # Standard quality + forced English on purpose (same as
+    # test_phase3_publish_scheduler): this suite flips the test user
+    # to paid plans to test RENDER resolution caps, and a paid user
+    # defaults to Pro transcription — on this keyless test server a
+    # Pro job pauses as waiting_for_pro (non-terminal), so the wait
+    # below would never see "done". The 1080p source also trips the
+    # language-confidence guard (detected en at 0.80); a forced
+    # language bypasses detection entirely (analysis.py:329).
+    # Transcription quality/language are irrelevant to what this
+    # suite tests.
+    code, an = req_json("POST", f"/api/projects/{project_id}/analyze",
+                        body={"transcription_quality": "standard", "language": "en"})
     assert code == 202, f"analyze {code} {an}"
     st = wait_job(an["job"]["id"], want_status="done", timeout=420)
     if st.get("status") == "failed" and "Transcription timed out" in (st.get("error") or ""):
@@ -159,7 +195,8 @@ def analyze_and_select(project_id, clips):
         # honestly — see the job error). The app says "please retry",
         # and the failed job's weekly reserve was released, so retry
         # once on exactly this error.
-        code, an = req_json("POST", f"/api/projects/{project_id}/analyze", body={})
+        code, an = req_json("POST", f"/api/projects/{project_id}/analyze",
+                            body={"transcription_quality": "standard", "language": "en"})
         assert code == 202, f"analyze retry {code} {an}"
         st = wait_job(an["job"]["id"], want_status="done", timeout=420)
     assert st.get("status") == "done", f"analysis job {st}"
@@ -386,11 +423,11 @@ def main():
         check("api-analysis-quality", code == 200 and (an_a.get("quality") or {}).get("output_label") == "up to 360p",
               json.dumps(an_a)[:300])
         w_before = weekly_used()
-        code, rn = req_json("POST", f"/api/projects/{pid_a}/render", body={"caption_code": "en"})
+        code, rn = start_render(pid_a, {"caption_code": "en"})
         check("api-render-202-1x", code == 202 and rn.get("quality_multiplier") == 1.0
               and abs(float(rn.get("estimated_minutes") or -1) - 0.13) < 0.01
               and (rn.get("quality") or {}).get("output_label") == "up to 360p", f"{code} {rn}")
-        st = wait_job(rn["job"]["id"], want_status="done")
+        st = wait_job(rn["job"]["id"], want_status="done") if code == 202 else {}
         check("api-render-done", st.get("status") == "done", json.dumps(st)[:300])
         code, clips_a = req_json("GET", f"/api/projects/{pid_a}/clips")
         c_a = (clips_a.get("clips") or [{}])[0]
@@ -443,10 +480,10 @@ def main():
               and q_b.get("quality_multiplier") == 1.0, json.dumps(up)[:400])
         wait_project_ready(pid_b)
         analyze_and_select(pid_b, [{"start": 0, "end": 4, "title": "1080p clip"}])
-        code, rn = req_json("POST", f"/api/projects/{pid_b}/render", body={"caption_code": "en"})
+        code, rn = start_render(pid_b, {"caption_code": "en"})
         check("api-render-1080-202-1x", code == 202 and rn.get("quality_multiplier") == 1.0
               and abs(float(rn.get("estimated_minutes") or -1) - 0.07) < 0.01, f"{code} {rn}")
-        st = wait_job(rn["job"]["id"], want_status="done")
+        st = wait_job(rn["job"]["id"], want_status="done") if code == 202 else {}
         check("api-render-1080-done", st.get("status") == "done", json.dumps(st)[:300])
         code, clips_b = req_json("GET", f"/api/projects/{pid_b}/clips")
         c_b = (clips_b.get("clips") or [{}])[0]
@@ -514,11 +551,11 @@ def main():
         analyze_and_select(pid_c, [{"start": 0, "end": 4, "title": "True 4K clip"},
                                   {"start": 2, "end": 6, "title": "True 4K clip 2"}])
         w_before = weekly_used()
-        code, rn = req_json("POST", f"/api/projects/{pid_c}/render", body={"caption_code": "en"})
+        code, rn = start_render(pid_c, {"caption_code": "en"})
         check("api-render-4k-202-2x", code == 202 and rn.get("quality_multiplier") == 2.0
               and abs(float(rn.get("estimated_minutes") or -1) - 0.27) < 0.01
               and (rn.get("quality") or {}).get("output_label") == "True 4K", f"{code} {rn}")
-        st = wait_job(rn["job"]["id"], want_status="done", timeout=600)
+        st = wait_job(rn["job"]["id"], want_status="done", timeout=600) if code == 202 else {}
         check("api-render-4k-done", st.get("status") == "done", json.dumps(st)[:300])
         code, clips_c = req_json("GET", f"/api/projects/{pid_c}/clips")
         _cl = {c.get("title"): c for c in (clips_c.get("clips") or [])}
@@ -589,10 +626,10 @@ def main():
         src_path = os.path.join(os.path.dirname(__file__), "..", "data", "uploads",
                                 "projects", pid_d, "source.mp4")
         os.unlink(src_path)
-        code, rn = req_json("POST", f"/api/projects/{pid_d}/render", body={"caption_code": "en"})
+        code, rn = start_render(pid_d, {"caption_code": "en"})
         check("api-fail-render-202", code == 202 and rn.get("quality_multiplier") == 1.0
               and abs(float(rn.get("estimated_minutes") or -1) - 0.13) < 0.01, f"{code} {rn}")
-        st = wait_job(rn["job"]["id"], want_status="failed", timeout=300)
+        st = wait_job(rn["job"]["id"], want_status="failed", timeout=300) if code == 202 else {}
         check("api-fail-render-failed", st.get("status") == "failed", json.dumps(st)[:300])
         released = False
         for _ in range(30):

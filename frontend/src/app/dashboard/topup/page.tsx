@@ -211,7 +211,7 @@ export default function TopupPage() {
                     type="button"
                     onClick={() => setSelectedId(pack.id)}
                     aria-pressed={active}
-                    className={`surface p-5 text-left ${active ? 'ring-2 ring-[var(--ss-ember)]' : ''}`}
+                    className={`surface p-5 text-left ${active ? 'ring-2 ring-[var(--ss-accent)]' : ''}`}
                   >
                     <p className="text-base font-semibold">{pack.name}</p>
                     <p className="mt-1 text-2xl font-bold tabular-nums">{pack.minutes} <span className="text-base font-semibold">processing minutes</span></p>

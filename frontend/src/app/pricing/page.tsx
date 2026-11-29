@@ -10,6 +10,7 @@ export const metadata = pageMeta({
   keywords: ['ShortSage pricing', 'AI shorts maker price India', 'Creator plan'],
 });
 export const dynamic = 'force-dynamic';
+export const runtime = 'edge'; // Cloudflare Pages (next-on-pages): all non-static routes must run on the Edge Runtime.
 
 /** Pricing page (server component: metadata + structured data only).
  *  The interactive body (PricingPageBody) resolves the visitor's

@@ -1,30 +1,62 @@
 'use client';
 import { useEffect, useMemo, useState } from 'react';
-import { fetchCaptionLanguages, type CaptionLanguage } from '@/lib/api';
+import { fetchCaptionLanguages, fetchTranscriptionLanguages, type CaptionLanguage } from '@/lib/api';
 
-/** Caption language selector — searchable dropdown showing the native
+/** Language selector — searchable dropdown showing the native
  *  name first (తెలుగు, हिन्दी, தமிழ் …), so creators pick by script,
- *  not by English name. Only admin-enabled languages are listed. */
+ *  not by English name.
+ *
+ *  Two sources (same search/grouping behaviour, different lists):
+ *  - "caption" (default): only admin-enabled caption languages.
+ *  - "transcription": all 100 languages transcription can be forced
+ *    to (GET /api/transcription/languages). Rows for languages with
+ *    no burned-in caption font say so plainly, so forcing one is an
+ *    informed choice — transcription + transcript still work. */
+type PickerLanguage = {
+  code: string; name: string; native_name: string; direction: 'ltr' | 'rtl';
+  font_family: string; font_status?: string; is_default?: boolean;
+};
+
+const RTL_CODES = new Set(['ar', 'he', 'fa', 'ur', 'ps', 'sd', 'ku']);
+
 export default function CaptionLanguageSelector({
   value,
   onChange,
   label = 'Caption language',
+  source = 'caption',
 }: {
   value: string;
   onChange: (code: string) => void;
   label?: string;
+  source?: 'caption' | 'transcription';
 }) {
-  const [languages, setLanguages] = useState<CaptionLanguage[]>([]);
+  const [languages, setLanguages] = useState<PickerLanguage[]>([]);
   const [search, setSearch] = useState('');
   const [open, setOpen] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
     (async () => {
-      try { setLanguages(await fetchCaptionLanguages()); }
-      catch (e) { setError(e instanceof Error ? e.message : 'Could not load caption languages.'); }
+      try {
+        if (source === 'transcription') {
+          const list = await fetchTranscriptionLanguages();
+          setLanguages(list.map((l) => ({
+            code: l.code, name: l.name, native_name: l.native_name,
+            direction: RTL_CODES.has(l.code) ? 'rtl' as const : 'ltr' as const,
+            font_family: l.font_family, font_status: l.font_status,
+          })));
+        } else {
+          const list: CaptionLanguage[] = await fetchCaptionLanguages();
+          setLanguages(list.map((l) => ({
+            code: l.code, name: l.name, native_name: l.native_name,
+            direction: l.direction, font_family: l.font_family,
+            is_default: l.is_default,
+          })));
+        }
+      }
+      catch (e) { setError(e instanceof Error ? e.message : 'Could not load languages.'); }
     })();
-  }, []);
+  }, [source]);
 
   const selected = languages.find((l) => l.code === value) ?? null;
   const filtered = useMemo(() => {
@@ -41,7 +73,7 @@ export default function CaptionLanguageSelector({
         id="caption-lang-search"
         className="field"
         value={search}
-        placeholder="Search languages — try Telugu, हिन्दी, தமிழ்…"
+        placeholder="Search languages — try Hindi, Tamil, Bengali…"
         onChange={(e) => { setSearch(e.target.value); setOpen(true); }}
         onFocus={() => setOpen(true)}
         autoComplete="off"
@@ -49,7 +81,10 @@ export default function CaptionLanguageSelector({
       {selected && (
         <p className="mt-2 text-sm text-[var(--ss-muted)]">
           Selected: <strong>{selected.native_name}</strong> ({selected.name}, {selected.code})
-          {' · '}Font: {selected.font_family}{selected.direction === 'rtl' ? ' · Right-to-left' : ''}
+          {selected.font_status === 'unsupported'
+            ? ' · No burned-in captions — the transcript is still available to download.'
+            : <> · Font: {selected.font_family}</>}
+          {selected.direction === 'rtl' ? ' · Right-to-left' : ''}
         </p>
       )}
       {error && <p role="alert" className="mt-2 text-sm text-red-300">{error}</p>}
@@ -63,14 +98,18 @@ export default function CaptionLanguageSelector({
                 onClick={() => { onChange(l.code); setSearch(''); setOpen(false); }}
               >
                 <span><span className="font-semibold">{l.native_name}</span> <span className="text-[var(--ss-muted)]">— {l.name}</span></span>
-                <span className="text-xs text-[var(--ss-faint)]">{l.code}{l.is_default ? ' · default' : ''}</span>
+                <span className="text-xs text-[var(--ss-faint)]">{l.code}{l.is_default ? ' · default' : ''}{l.font_status === 'unsupported' ? ' · no burned-in captions' : ''}</span>
               </button>
             </li>
           ))}
         </ul>
       )}
       {open && filtered.length === 0 && languages.length > 0 && (
-        <p className="mt-2 text-sm text-[var(--ss-muted)]">No enabled caption language matches “{search}”. An admin can add it at /handrika/captions/languages.</p>
+        <p className="mt-2 text-sm text-[var(--ss-muted)]">
+          {source === 'transcription'
+            ? <>No transcription language matches “{search}”.</>
+            : <>No enabled caption language matches “{search}”. An admin can add it at /handrika/captions/languages.</>}
+        </p>
       )}
     </div>
   );

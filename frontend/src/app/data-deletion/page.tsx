@@ -27,8 +27,8 @@ export default function DataDeletion() {
   <p className="text-gray-300">Backups may retain copies of deleted data for a limited period after deletion; we do not promise instant deletion from backups, and backup copies are not used for anything else. We may also keep a minimal record where the law requires it — for example, payment records held by the payment gateway, which ShortSage does not control.</p>
 
   <h2 className="mt-8 text-xl font-semibold">Before you delete</h2>
-  <p className="text-gray-300">Download your clips first — deletion cannot be undone. If you only want a break, you can simply stop using the service; your files are deleted automatically after your plan&apos;s retention period anyway. If you cannot delete your account yourself, contact us via the <a className="text-violet-300 underline" href="/contact">contact page</a> from your account email and we will help.</p>
+  <p className="text-gray-300">Download your clips first — deletion cannot be undone. If you only want a break, you can simply stop using the service; your files are deleted automatically after your plan&apos;s retention period anyway. If you cannot delete your account yourself, contact us via the <a className="text-brand underline" href="/contact">contact page</a> from your account email and we will help.</p>
 
   <h2 className="mt-8 text-xl font-semibold">Contact</h2>
-  <p className="text-gray-300">Questions about deleting your data: use the <a className="text-violet-300 underline" href="/contact">contact page</a>.</p></div>);
+  <p className="text-gray-300">Questions about deleting your data: use the <a className="text-brand underline" href="/contact">contact page</a>.</p></div>);
 }

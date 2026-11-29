@@ -235,7 +235,16 @@ def main():
             check("api-upload-202", code == 202, f"{code} {up}")
             pid = (up.get("project") or {}).get("id", "")
             check("api-project-ready", wait_project_ready(pid), pid)
-            code, an = req("POST", f"/api/projects/{pid}/analyze")
+            code, an = req("POST", f"/api/projects/{pid}/analyze",
+                          # Standard quality on purpose (same as
+                          # test_phase3_publish_scheduler.py): a Creator user
+                          # defaults to Pro, and on this keyless test server
+                          # a Pro job pauses as waiting_for_pro (non-terminal),
+                          # so wait_job would poll the full 300s and return {},
+                          # the render would 422, and the clip lookup below
+                          # would crash on clip['id']. This suite tests
+                          # connections/publishing, not transcription quality.
+                          body={"transcription_quality": "standard"})
             check("api-analyze-202", code == 202, f"{code} {an}")
             job = wait_job((an.get("job") or {}).get("id", ""))
             check("api-analyze-done", job.get("status") == "done",
@@ -248,9 +257,13 @@ def main():
             code, clips = req("GET", f"/api/projects/{pid}/clips")
             clip = (clips.get("clips") or [{}])[0]
             check("api-clip-done", clip.get("status") == "done", json.dumps(clip)[:200])
-            code, body = req("POST", f"/api/clips/{clip['id']}/publish/youtube", {"title": clip.get("title", "clip")})
-            check("api-publish-no-connection-501",
-                  code == 501 and "Settings" in str(body.get("detail", "")), f"{code} {body}")
+            if not clip.get("id"):
+                check("api-publish-no-connection-501", False,
+                      "no clip rendered — cannot exercise the publish gate")
+            else:
+                code, body = req("POST", f"/api/clips/{clip['id']}/publish/youtube", {"title": clip.get("title", "clip")})
+                check("api-publish-no-connection-501",
+                      code == 501 and "Settings" in str(body.get("detail", "")), f"{code} {body}")
             # A fake stored token proves the USER branch is reached: the
             # upload then fails honestly at the missing OAuth client
             # (422 "not set up yet"), not with "not connected" (501).

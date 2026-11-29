@@ -54,7 +54,7 @@ sys.path.insert(0, str(ROOT))
 
 from dotenv import load_dotenv
 
-load_dotenv(ROOT / ".env", override=True)
+load_dotenv(ROOT / ".env", override=False)
 
 PORTS = (8177, 18187, 18188, 18189, 18190)
 BASE = ["http://127.0.0.1:8177"]
@@ -243,6 +243,16 @@ def main() -> int:
     shutil.copy(live_data / "plans.json", tmpdir / "plans.json")
 
     env = dict(os.environ, ADMIN_TOKEN=ADMIN_TOKEN, PYTHONUNBUFFERED="1")
+    # Scrub live Razorpay keys: the dev .env now holds LIVE keys and
+    # get_gateway_keys() is env-first, so this test server would see
+    # Razorpay as configured (and could even hit the real API) instead
+    # of unconfigured. Tests must see "no keys in env".
+    for _v in ("RAZORPAY_KEY_ID", "RAZORPAY_KEY_SECRET", "RAZORPAY_WEBHOOK_SECRET"):
+        # Set (do NOT pop): main.py load_dotenv() refills popped vars from
+        # backend/.env (LIVE keys). Empty env blocks load_dotenv (it never
+        # overrides existing vars), so get_gateway_keys() falls back to the
+        # test secret file in the tmp data dir (or None when unconfigured).
+        env[_v] = ""
 
     env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
     for var in ("SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_SERVICE_KEY"):

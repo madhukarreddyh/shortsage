@@ -140,7 +140,9 @@ def wait_job(job_id, want_status=None, timeout=240):
 def wait_project_ready(project_id, timeout=120):
     deadline = time.time() + timeout
     while time.time() < deadline:
-        code, proj = req_json("GET", f"/api/projects/{project_id}")
+        # Poll as the uploader: project reads are owner-checked.
+        code, proj = req_json("GET", f"/api/projects/{project_id}",
+                              headers={"X-User-Email": "phase5@test.com"})
         if code == 200 and proj.get("status") == "ready":
             return proj
         time.sleep(2)
@@ -148,8 +150,13 @@ def wait_project_ready(project_id, timeout=120):
 
 
 def analyze_and_select(project_id, clips):
+    # Standard quality on purpose (same as test_phase3_publish_scheduler):
+    # phase5@test.com is on a paid plan, which defaults to Pro, and on
+    # this keyless test server a Pro job pauses as waiting_for_pro
+    # (non-terminal), so the wait below would never see "done". This
+    # suite tests translation, not transcription quality.
     code, an = req_json("POST", f"/api/projects/{project_id}/analyze",
-                        body={}, headers={"X-User-Email": "phase5@test.com"})
+                        body={"transcription_quality": "standard"}, headers={"X-User-Email": "phase5@test.com"})
     assert code == 202, f"analyze {code} {an}"
     st = wait_job(an["job"]["id"], want_status="done", timeout=360)
     if st.get("status") == "failed" and "Transcription timed out" in (st.get("error") or ""):
@@ -160,12 +167,13 @@ def analyze_and_select(project_id, clips):
         # and the failed job's weekly reserve was released, so retry
         # once on exactly this error.
         code, an = req_json("POST", f"/api/projects/{project_id}/analyze",
-                            body={}, headers={"X-User-Email": "phase5@test.com"})
+                            body={"transcription_quality": "standard"}, headers={"X-User-Email": "phase5@test.com"})
         assert code == 202, f"analyze retry {code} {an}"
         st = wait_job(an["job"]["id"], want_status="done", timeout=360)
     assert st.get("status") == "done", f"analysis job {st}"
     code, body = req_json("PATCH", f"/api/projects/{project_id}/highlights",
-                          body={"selected": clips})
+                          body={"selected": clips},
+                          headers={"X-User-Email": "phase5@test.com"})
     assert code == 200, f"highlights {code} {body}"
     return body
 
@@ -178,6 +186,10 @@ def ffprobe(path):
 
 def main():
     from app import clips_editor as ce_mod
+    # _safe_name moved to xml_export when the XML export step took over
+    # file-safe naming (clips_editor no longer defines it); the unit
+    # checks below test the same behaviour in its new home.
+    from app import xml_export as xe_mod
 
     print("== unit: trim validation + safe names ==")
     def bad_trim(start, end, dur=300.0):
@@ -201,9 +213,9 @@ def main():
     check("trim-non-numeric", bad_trim("a", 10, 15.04))
     check("trim-exactly-3s", not bad_trim(5, 8, 15.04))
     check("trim-exactly-120s", not bad_trim(0, 120, 300.0))
-    check("safe-name-strips-slashes", ce_mod._safe_name("My/clip: test?", "x") == "My clip test")
-    check("safe-name-empty-fallback", ce_mod._safe_name("   ", "fallback") == "fallback")
-    check("safe-name-long-truncated", len(ce_mod._safe_name("a" * 200, "x")) <= 80)
+    check("safe-name-strips-slashes", xe_mod._safe_name("My/clip: test?", "x") == "My clip test")
+    check("safe-name-empty-fallback", xe_mod._safe_name("   ", "fallback") == "fallback")
+    check("safe-name-long-truncated", len(xe_mod._safe_name("a" * 200, "x")) <= 80)
 
     print("== api: fresh server on :8138 ==")
     env = dict(os.environ, ADMIN_TOKEN=ADMIN_TOKEN, SUPABASE_URL="", SUPABASE_ANON_KEY="",
@@ -260,7 +272,8 @@ def main():
         check("api-render-202", code == 202, f"{code} {rn}")
         st = wait_job(rn["job"]["id"], want_status="done")
         check("api-render-done", st.get("status") == "done", json.dumps(st)[:300])
-        code, clips_body = req_json("GET", f"/api/projects/{pid}/clips")
+        code, clips_body = req_json("GET", f"/api/projects/{pid}/clips",
+                                    headers={"X-User-Email": "phase5@test.com"})
         clips = clips_body.get("clips", [])
         check("api-two-clips", code == 200 and len(clips) == 2, f"{code} {clips_body}")
         clip1, clip2 = clips[0], clips[1]
@@ -270,26 +283,33 @@ def main():
         # --- Trim validation: 404 / 422s, and the clip is unchanged. ---
         code, body = req_json("POST", "/api/clips/nope/trim", body={"start": 2, "end": 8})
         check("api-trim-unknown-404", code == 404, f"{code} {body}")
-        code, body = req_json("POST", f"/api/clips/{clip1['id']}/trim", body={"start": 2, "end": 10})
+        code, body = req_json("POST", f"/api/clips/{clip1['id']}/trim", body={"start": 2, "end": 10},
+                              headers={"X-User-Email": "phase5@test.com"})
         check("api-trim-same-range-422", code == 422, f"{code} {body}")
-        code, body = req_json("POST", f"/api/clips/{clip1['id']}/trim", body={"start": 5, "end": 6.5})
+        code, body = req_json("POST", f"/api/clips/{clip1['id']}/trim", body={"start": 5, "end": 6.5},
+                              headers={"X-User-Email": "phase5@test.com"})
         check("api-trim-too-short-422", code == 422, f"{code} {body}")
-        code, body = req_json("POST", f"/api/clips/{clip1['id']}/trim", body={"start": 10, "end": 20})
+        code, body = req_json("POST", f"/api/clips/{clip1['id']}/trim", body={"start": 10, "end": 20},
+                              headers={"X-User-Email": "phase5@test.com"})
         check("api-trim-past-end-422", code == 422, f"{code} {body}")
-        code, body = req_json("POST", f"/api/clips/{clip1['id']}/trim", body={"start": -1, "end": 8})
+        code, body = req_json("POST", f"/api/clips/{clip1['id']}/trim", body={"start": -1, "end": 8},
+                              headers={"X-User-Email": "phase5@test.com"})
         check("api-trim-negative-422", code == 422, f"{code} {body}")
-        code, before = req_json("GET", f"/api/projects/{pid}/clips")
+        code, before = req_json("GET", f"/api/projects/{pid}/clips",
+                                headers={"X-User-Email": "phase5@test.com"})
         check("api-clip-unchanged-after-bad-trims",
               before["clips"][0].get("start") == 2 and before["clips"][0].get("end") == 10,
               json.dumps(before))
 
         # --- Trim the first clip 2–10s -> 3–9s; record + MP4 + SRT change. ---
-        code, tr = req_json("POST", f"/api/clips/{clip1['id']}/trim", body={"start": 3, "end": 9})
+        code, tr = req_json("POST", f"/api/clips/{clip1['id']}/trim", body={"start": 3, "end": 9},
+                            headers={"X-User-Email": "phase5@test.com"})
         check("api-trim-202", code == 202 and tr.get("job", {}).get("kind") == "trim",
               f"{code} {tr}")
         st = wait_job(tr["job"]["id"], want_status="done")
         check("api-trim-job-done", st.get("status") == "done", json.dumps(st)[:300])
-        code, after = req_json("GET", f"/api/projects/{pid}/clips")
+        code, after = req_json("GET", f"/api/projects/{pid}/clips",
+                               headers={"X-User-Email": "phase5@test.com"})
         t1 = after["clips"][0]
         check("api-trim-record", t1.get("id") == clip1["id"] and t1.get("start") == 3
               and t1.get("end") == 9 and abs(t1.get("duration_sec", 0) - 6.0) < 0.6
@@ -298,7 +318,8 @@ def main():
               json.dumps(t1))
         check("api-trim-same-urls", t1.get("video_url") == clip1["video_url"]
               and t1.get("srt_url") == clip1["srt_url"], json.dumps(t1))
-        code, raw = req("GET", f"/api/clips/{clip1['id']}/download")
+        code, raw = req("GET", f"/api/clips/{clip1['id']}/download",
+                        headers={"X-User-Email": "phase5@test.com"})
         check("api-trim-download-200", code == 200 and len(raw) == t1.get("size_bytes"),
               f"{code} len={len(raw)} size={t1.get('size_bytes')}")
         tmp = f"/tmp/p5_{clip1['id']}.mp4"
@@ -309,7 +330,8 @@ def main():
               abs(float(probe.get("format", {}).get("duration", 0)) - 6.0) < 0.6,
               probe.get("format", {}).get("duration"))
         os.unlink(tmp)
-        code, srt_raw = req("GET", f"/api/clips/{clip1['id']}/srt")
+        code, srt_raw = req("GET", f"/api/clips/{clip1['id']}/srt",
+                            headers={"X-User-Email": "phase5@test.com"})
         srt_text = srt_raw.decode("utf-8", "replace")
         check("api-trim-srt-starts-at-zero", code == 200 and srt_text.startswith("1\n00:00:00,"),
               srt_text[:120])
@@ -319,34 +341,42 @@ def main():
 
         # --- Reorder: swap the two clips; order persists in the list. ---
         code, body = req_json("PATCH", f"/api/projects/{pid}/clips/order",
-                              body={"clip_ids": [clip2["id"], clip1["id"]]})
+                              body={"clip_ids": [clip2["id"], clip1["id"]]},
+                              headers={"X-User-Email": "phase5@test.com"})
         check("api-reorder-200", code == 200, f"{code} {body}")
-        code, ordered = req_json("GET", f"/api/projects/{pid}/clips")
+        code, ordered = req_json("GET", f"/api/projects/{pid}/clips",
+                                 headers={"X-User-Email": "phase5@test.com"})
         check("api-reorder-persists",
               [c["id"] for c in ordered["clips"]] == [clip2["id"], clip1["id"]]
               and ordered["clips"][0].get("order") == 0
               and ordered["clips"][1].get("order") == 1,
               json.dumps(ordered))
         code, body = req_json("PATCH", f"/api/projects/{pid}/clips/order",
-                              body={"clip_ids": [clip1["id"]]})
+                              body={"clip_ids": [clip1["id"]]},
+                              headers={"X-User-Email": "phase5@test.com"})
         check("api-reorder-missing-422", code == 422, f"{code} {body}")
         code, body = req_json("PATCH", f"/api/projects/{pid}/clips/order",
-                              body={"clip_ids": [clip1["id"], clip1["id"]]})
+                              body={"clip_ids": [clip1["id"], clip1["id"]]},
+                              headers={"X-User-Email": "phase5@test.com"})
         check("api-reorder-duplicate-422", code == 422, f"{code} {body}")
         code, body = req_json("PATCH", f"/api/projects/{pid}/clips/order",
-                              body={"clip_ids": [clip1["id"], "nope"]})
+                              body={"clip_ids": [clip1["id"], "nope"]},
+                              headers={"X-User-Email": "phase5@test.com"})
         check("api-reorder-foreign-422", code == 422, f"{code} {body}")
         code, body = req_json("PATCH", "/api/projects/nope/clips/order",
                               body={"clip_ids": [clip1["id"]]})
         check("api-reorder-unknown-404", code == 404, f"{code} {body}")
 
-        # --- Download-all ZIP: both clips, MP4 + SRT, in display order. ---
-        code, zraw = req("GET", f"/api/projects/{pid}/download-all")
+        # --- Download-all ZIP: both clips, MP4 + SRT, in display order,
+        # plus the project timeline XML (XML export, 2026-11-26). ---
+        code, zraw = req("GET", f"/api/projects/{pid}/download-all",
+                         headers={"X-User-Email": "phase5@test.com"})
         check("api-download-all-200", code == 200 and len(zraw) > 1000, f"{code} len={len(zraw)}")
         zf = zipfile.ZipFile(io.BytesIO(zraw))
         names = zf.namelist()
-        check("api-zip-contents", names == ["01 - Closing.mp4", "01 - Closing.srt",
-                                            "02 - Welcome highlight.mp4", "02 - Welcome highlight.srt"],
+        check("api-zip-contents", names[:4] == ["01 - Closing.mp4", "01 - Closing.srt",
+                                                "02 - Welcome highlight.mp4", "02 - Welcome highlight.srt"]
+              and len(names) == 5 and names[4].endswith(".fcpxml"),
               str(names))
         mp4 = zf.read("02 - Welcome highlight.mp4")
         tmp2 = f"/tmp/p5_zip_{clip1['id']}.mp4"
@@ -366,7 +396,8 @@ def main():
         code, up2 = upload_file("tests/media/test_en.mp4", plan="creator")
         pid2 = up2["project"]["id"]
         wait_project_ready(pid2)
-        code, body = req_json("GET", f"/api/projects/{pid2}/download-all")
+        code, body = req_json("GET", f"/api/projects/{pid2}/download-all",
+                              headers={"X-User-Email": "phase5@test.com"})
         check("api-download-all-empty-422", code == 422, f"{code} {body}")
         code, body = req_json("GET", "/api/projects/nope/download-all")
         check("api-download-all-unknown-404", code == 404, f"{code} {body}")

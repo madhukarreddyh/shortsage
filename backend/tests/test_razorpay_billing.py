@@ -129,6 +129,7 @@ FAKE = {
     "n_plan": [0],
     "n_sub": [0],
     "n_order": [0],
+    "fail_subscriptions": [False],  # when True, POST /subscriptions -> fake 502
 }
 
 
@@ -177,6 +178,9 @@ class _FakeHandler(BaseHTTPRequestHandler):
             }
             return self._json(200, FAKE["plans"][pid])
         if method == "POST" and parts == ["subscriptions"]:
+            if FAKE["fail_subscriptions"][0]:
+                return self._json(502, {"error": {"code": "GATEWAY_ERROR",
+                                                  "description": "Bad gateway (fake 502)"}})
             FAKE["n_sub"][0] += 1
             sid = f"sub_test{FAKE['n_sub'][0]}"
             FAKE["subs"][sid] = {
@@ -334,6 +338,60 @@ def _plan_renewal_grants(email: str) -> int:
     except (FileNotFoundError, KeyError, json.JSONDecodeError):
         return 0
     return len([t for t in txs if t.get("user_id") == email and t.get("kind") == "plan_renewal"])
+
+
+def _admin_notifications(ntype: str) -> list:
+    """Admin-inbox rows of one type, read straight from the isolated
+    notifications store (the server subprocess writes it)."""
+    path = os.path.join(_TMP, "notifications.json")
+    try:
+        rows = json.load(open(path))["notifications"]
+    except (FileNotFoundError, KeyError, json.JSONDecodeError):
+        return []
+    return [r for r in rows if r.get("audience") == "admin" and r.get("type") == ntype]
+
+
+def test_gateway_502_alerts_admin():
+    # A gateway 502 at subscribe time: the user gets a 422, and the
+    # admin inbox must gain a gateway_error alert — before this fix
+    # the failure was user-visible only and the admin heard nothing.
+    FAKE["fail_subscriptions"][0] = True
+    try:
+        r = requests.post(f"{APP_URL}/api/billing/subscribe",
+                          json={"plan_id": "creator", "period": "monthly"},
+                          headers=_user_headers("bob@test.com"), timeout=10)
+        assert r.status_code == 422, r.text
+        assert "502" in r.text, r.text
+    finally:
+        FAKE["fail_subscriptions"][0] = False
+    notes = _admin_notifications("gateway_error")
+    assert notes, "no gateway_error admin notification recorded"
+    assert "bob@test.com" in notes[-1]["body"] and "502" in notes[-1]["body"], notes[-1]
+    assert _plan_slug("bob@test.com") == "starter", "failed order must grant nothing"
+    print("ok: gateway 502 at subscribe -> 422 to user + gateway_error admin alert")
+
+
+def test_webhook_dispatch_failure_alerts_admin(alice_sub):
+    # A dispatch failure inside handle_webhook (here a malformed
+    # current_start that raises before any grant — the same except
+    # block that catches a real finalize failure): the endpoint
+    # answers 500 (an unexpected server-side failure, so Razorpay
+    # retries), the event row is marked error, AND the admin inbox
+    # gains a webhook_error alert.
+    bad = _sub_entity(alice_sub, "not-a-number", 2)
+    r = _webhook("subscription.activated", bad,
+                 {"id": "pay_bad_trigger", "amount": 79900, "currency": "INR",
+                  "method": "card", "subscription_id": alice_sub},
+                 event_id="evt_test_webhook_fail")
+    assert r.status_code == 500, r.text
+    notes = _admin_notifications("webhook_error")
+    assert notes, "no webhook_error admin notification recorded"
+    assert "subscription.activated" in notes[-1]["body"], notes[-1]
+    events = json.load(open(os.path.join(_TMP, "razorpay_webhook_events.json")))["events"]
+    row = next((e for e in events if e.get("razorpay_event_id") == "evt_test_webhook_fail"), None)
+    assert row is not None and row.get("status") == "error", row
+    assert _plan_slug("alice@test.com") == "creator", "failed webhook must not change the plan"
+    print("ok: webhook dispatch failure -> 500 + error row + webhook_error admin alert")
 
 
 def _set_rzp_current_end(email: str, end_ts: int) -> None:
@@ -756,6 +814,8 @@ def main():
             ("replay+legacy-route", test_webhook_replay_and_legacy_route),
             ("downgrade-job-past-due", test_downgrade_job_past_due),
             ("admin-payments", test_admin_payments_overview),
+            ("gateway-502-alert", test_gateway_502_alerts_admin),
+            ("webhook-failure-alert", lambda: test_webhook_dispatch_failure_alerts_admin(alice_sub)),
         ):
             try:
                 fn()
@@ -765,7 +825,7 @@ def main():
     finally:
         _shutdown(fake, proc)
     print(f"\n{'ALL GREEN' if not failures else f'{len(failures)} FAILURES'} "
-          f"({len(failures)} failed of 12 groups)")
+          f"({len(failures)} failed of 14 groups)")
     for name, e in failures:
         print(f"  - {name}: {e!r}")
     return 1 if failures else 0

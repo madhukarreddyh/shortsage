@@ -4,47 +4,50 @@
 
 :root { color-scheme: dark; }
 html { scroll-behavior: smooth; }
-body { background: #0b0b12; color: #f4f4f8; font-family: Inter, system-ui, sans-serif; }
+body { background: #050505; color: #f4f4f8; font-family: Inter, system-ui, sans-serif; }
 @keyframes fadeUp { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: translateY(0); } }
 @keyframes floaty { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-8px); } }
 .animate-fade-up { animation: fadeUp 0.6s ease both; }
 .animate-fade-up-2 { animation: fadeUp 0.6s 0.15s ease both; }
 .animate-floaty { animation: floaty 5s ease-in-out infinite; }
-.card { background: #14141f; border: 1px solid #26263a; border-radius: 1rem; }
-.btn-primary { background: linear-gradient(135deg,#7c3aed,#3b82f6); color: #fff; border-radius: 9999px; padding: 0.75rem 1.5rem; font-weight: 600; display: inline-flex; align-items: center; gap: 0.5rem; }
-.btn-primary:hover { opacity: 0.92; }
-.btn-ghost { border: 1px solid #33334a; border-radius: 9999px; padding: 0.75rem 1.5rem; font-weight: 600; display: inline-flex; align-items: center; gap: 0.5rem; }
-.input { width: 100%; background: #0b0b12; border: 1px solid #33334a; border-radius: 0.75rem; padding: 0.75rem 1rem; color: #fff; }
-.input:focus { outline: 2px solid #7c3aed; border-color: transparent; }
+.card { background: var(--ss-surface); border: 1px solid var(--ss-line); border-radius: 1rem; }
+.btn-primary { background: var(--ss-accent); color: #000; border-radius: 12px; padding: 0.75rem 1.5rem; font-weight: 600; display: inline-flex; align-items: center; gap: 0.5rem; }
+.btn-primary:hover:not(:disabled) { background: var(--ss-accent-deep); }
+.btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn-ghost { border: 1px solid #33334a; border-radius: 12px; padding: 0.75rem 1.5rem; font-weight: 600; display: inline-flex; align-items: center; gap: 0.5rem; }
+.input { width: 100%; background: var(--ss-canvas); border: 1px solid var(--ss-line-strong); border-radius: 12px; padding: 0.75rem 1rem; color: #fff; }
+.input:focus { outline: 2px solid var(--ss-accent); border-color: transparent; }
 .label { display: block; font-size: 0.875rem; font-weight: 600; margin-bottom: 0.375rem; color: #d4d4e0; }
 /* Secondary button — same weight as .btn-ghost (used by Settings).
  * It was referenced in two places but never defined, so those buttons
  * rendered unstyled. */
-.btn-secondary { border: 1px solid #33334a; border-radius: 9999px; padding: 0.75rem 1.5rem; font-weight: 600; display: inline-flex; align-items: center; gap: 0.5rem; color: #f4f4f8; background: transparent; }
-.btn-secondary:hover:not(:disabled) { background: #23233a; }
+.btn-secondary { border: 1px solid #33334a; border-radius: 12px; padding: 0.75rem 1.5rem; font-weight: 600; display: inline-flex; align-items: center; gap: 0.5rem; color: #f4f4f8; background: transparent; }
+.btn-secondary:hover:not(:disabled) { background: var(--ss-raised); }
 .btn-secondary:disabled { opacity: 0.5; cursor: not-allowed; }
 /* Visible keyboard focus on links and buttons (inputs have their own). */
-a:focus-visible, button:focus-visible { outline: 2px solid #7c3aed; outline-offset: 2px; }
+a:focus-visible, button:focus-visible { outline: 2px solid var(--ss-accent); outline-offset: 2px; }
 
-/* ---- Admin console theme (Google Stitch design: "ShortSage AI Admin Dashboard") ----
- * Scoped to .admin-theme so the public site keeps its own look. Tokens:
- * canvas #090A0F, card #0F1117, elevated #181B26, border #262B3D,
- * primary #7C3AED (hover #8B5CF6), violet text #A78BFA, text #F8FAFC,
- * muted #94A3B8, faint #64748B, emerald #10B981, amber #F59E0B, rose #F43F5E. */
-.admin-theme { background: #090a0f; color: #f8fafc; }
-.admin-theme .card { background: #0f1117; border: 1px solid #262b3d; border-radius: 1rem; }
-.admin-theme .btn-primary { background: #7c3aed; border-radius: 0.5rem; color: #f8fafc; }
-.admin-theme .btn-primary:hover:not(:disabled) { background: #8b5cf6; box-shadow: 0 0 16px rgba(124, 58, 237, 0.35); opacity: 1; }
+/* ---- Admin console theme (same ShortSage identity as the public
+ * site: near-black canvas, lime action colour). Scoped to
+ * .admin-theme so the public site keeps its own look. Tokens:
+ * canvas #050505, card #15161b, elevated #1a1c22, border #23252c,
+ * primary #c9f24b, text #e1e2e6, muted #9ca3af, faint #6b7280,
+ * emerald #34b37a, amber #d9a13b (warning only), rose #e05d4d
+ * (error only). */
+.admin-theme { background: #050505; color: #f8fafc; }
+.admin-theme .card { background: #15161b; border: 1px solid #23252c; border-radius: 1rem; }
+.admin-theme .btn-primary { background: var(--ss-accent); border-radius: 12px; color: #000; }
+.admin-theme .btn-primary:hover:not(:disabled) { background: var(--ss-accent-deep); box-shadow: none; opacity: 1; }
 .admin-theme .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
-.admin-theme .btn-ghost { border: 1px solid #262b3d; border-radius: 0.5rem; color: #f8fafc; background: transparent; }
-.admin-theme .btn-ghost:hover:not(:disabled) { background: #181b26; border-color: rgba(124, 58, 237, 0.4); opacity: 1; }
-.admin-theme .input { background: #0f1117; border: 1px solid #262b3d; border-radius: 0.5rem; color: #f8fafc; }
-.admin-theme .input::placeholder { color: #64748b; }
-.admin-theme .input:focus { outline: none; border-color: #7c3aed; box-shadow: 0 0 0 1px #7c3aed, 0 0 12px rgba(124, 58, 237, 0.2); }
+.admin-theme .btn-ghost { border: 1px solid #23252c; border-radius: 12px; color: #f8fafc; background: transparent; }
+.admin-theme .btn-ghost:hover:not(:disabled) { background: #1a1c22; border-color: rgba(201, 242, 75, 0.4); opacity: 1; }
+.admin-theme .input { background: #15161b; border: 1px solid #23252c; border-radius: 12px; color: #f8fafc; }
+.admin-theme .input::placeholder { color: #6b7280; }
+.admin-theme .input:focus { outline: none; border-color: var(--ss-accent); box-shadow: 0 0 0 1px var(--ss-accent), 0 0 12px rgba(201, 242, 75, 0.2); }
 .admin-theme .label { color: #e3e1e9; }
-.admin-theme input[type="checkbox"] { accent-color: #7c3aed; width: 16px; height: 16px; }
-.admin-theme .btn-secondary { border: 1px solid #262b3d; border-radius: 0.5rem; color: #f8fafc; background: transparent; padding: 0.75rem 1.5rem; font-weight: 600; display: inline-flex; align-items: center; gap: 0.5rem; }
-.admin-theme .btn-secondary:hover:not(:disabled) { background: #181b26; border-color: rgba(124, 58, 237, 0.4); }
+.admin-theme input[type="checkbox"] { accent-color: var(--ss-accent); width: 16px; height: 16px; }
+.admin-theme .btn-secondary { border: 1px solid #23252c; border-radius: 12px; color: #f8fafc; background: transparent; padding: 0.75rem 1.5rem; font-weight: 600; display: inline-flex; align-items: center; gap: 0.5rem; }
+.admin-theme .btn-secondary:hover:not(:disabled) { background: #1a1c22; border-color: rgba(201, 242, 75, 0.4); }
 .admin-theme .btn-secondary:disabled { opacity: 0.5; cursor: not-allowed; }
 /* Stitch tables: filled header, 11px uppercase labels, 52px rows, hover tint. */
 .admin-theme table { border-collapse: separate; border-spacing: 0; }
@@ -60,7 +63,7 @@ a:focus-visible, button:focus-visible { outline: 2px solid #7c3aed; outline-offs
  * Default is dark; everything above is untouched. These overrides only
  * apply under `html.light` and only remap the dark surfaces / muted
  * text the app actually uses (verified by grepping src). Accent colors
- * (violet #7C3AED, amber, emerald, rose) are kept as-is — they read
+ * (lime #c9f24b, amber, emerald, rose) are kept as-is — they read
  * fine on light backgrounds. */
 html.light { color-scheme: light; }
 html.light body { background: #f2f3f8; color: #191927; }
@@ -75,7 +78,7 @@ html.light .label { color: #3a4157; }
 html.light .admin-theme { background: #f2f3f8; color: #191927; }
 html.light .admin-theme .card { background: #ffffff; border-color: #dfe3ee; }
 html.light .admin-theme .btn-ghost { border-color: #c9cede; color: #191927; background: transparent; }
-html.light .admin-theme .btn-ghost:hover:not(:disabled) { background: #eceef5; border-color: rgba(124, 58, 237, 0.4); }
+html.light .admin-theme .btn-ghost:hover:not(:disabled) { background: #eceef5; border-color: rgba(201, 242, 75, 0.4); }
 html.light .admin-theme .input { background: #ffffff; border-color: #c9cede; color: #191927; }
 html.light .admin-theme .input::placeholder { color: #8a93a6; }
 html.light .admin-theme .label { color: #3a4157; }
@@ -99,9 +102,9 @@ html.light .text-green-300 { color: #15803d; }
 html.light .text-emerald-300 { color: #047857; }
 html.light .text-amber-200 { color: #92400e; }
 html.light .text-amber-300 { color: #b45309; }
-html.light .text-violet-200 { color: #5b21b6; }
-html.light .text-violet-300 { color: #6d28d9; }
-html.light .text-violet-400 { color: #7c3aed; }
+html.light .text-violet-200 { color: var(--ss-accent-text); }
+html.light .text-violet-300 { color: var(--ss-accent-text); }
+html.light .text-violet-400 { color: var(--ss-accent-text); }
 html.light .text-rose-300 { color: #be123c; }
 
 /* Near-white / muted hex text used across the app. */
@@ -109,9 +112,9 @@ html.light .text-\[\#F8FAFC\] { color: #191927; }
 html.light .text-\[\#E3E1E9\] { color: #2e3247; }
 html.light .text-\[\#94A3B8\] { color: #5b6478; }
 html.light .text-\[\#64748B\] { color: #5b6478; }
-html.light .text-\[\#A78BFA\] { color: #7c3aed; }
-html.light .text-\[\#C4B5FD\] { color: #6d28d9; }
-html.light .text-\[\#EDE0FF\] { color: #5b21b6; }
+html.light .text-\[\#A78BFA\] { color: var(--ss-accent-text); }
+html.light .text-\[\#C4B5FD\] { color: var(--ss-accent-text); }
+html.light .text-\[\#EDE0FF\] { color: var(--ss-accent-text); }
 html.light .text-\[\#F59E0B\] { color: #b45309; }
 
 /* Plain white text sits on dark surfaces that turn light — darken it,
@@ -125,8 +128,8 @@ html.light .bg-gray-600.text-white,
 html.light .bg-emerald-600.text-white,
 html.light .bg-amber-600.text-white,
 html.light .bg-blue-600.text-white,
-html.light .bg-\[\#7C3AED\].text-white,
-html.light .bg-\[color\:var\(--ss-ember\)\].text-white { color: #ffffff; }
+html.light .bg-\[color\:var\(--ss-accent\)\].text-white,
+html.light .bg-\[var\(--ss-accent\)\].text-white { color: #000000; }
 html.light .hover\:text-white:hover { color: #111827; }
 /* Dark form controls (publish forms use bg-black/40 + white text). */
 html.light input.text-white,
@@ -185,10 +188,8 @@ html.light .hover\:bg-\[\#181B26\]:hover { background-color: #eceef5; }
 html.light .hover\:bg-\[\#23233a\]:hover { background-color: #eceef5; }
 html.light .hover\:bg-white\/5:hover { background-color: rgb(23 23 36 / 0.05); }
 html.light .hover\:text-\[\#F8FAFC\]:hover { color: #191927; }
-html.light .hover\:text-\[\#C4B5FD\]:hover { color: #6d28d9; }
-html.light .hover\:text-violet-300:hover { color: #6d28d9; }
-/* Sky link (settings page). */
-html.light .text-sky-300 { color: #0369a1; }
+html.light .hover\:text-\[\#C4B5FD\]:hover { color: var(--ss-accent-text); }
+html.light .hover\:text-violet-300:hover { color: var(--ss-accent-text); }
 /* Important-variant utilities the base overrides don't match. */
 html.light .\!text-red-300 { color: #dc2626; }
 html.light .\!border-red-500\/50 { border-color: rgb(220 38 38 / 0.5); }
@@ -196,21 +197,21 @@ html.light .\!border-red-500\/50 { border-color: rgb(220 38 38 / 0.5); }
 html.light .btn-secondary { border-color: #c9cede; color: #191927; }
 html.light .btn-secondary:hover:not(:disabled) { background: #eceef5; }
 html.light .admin-theme .btn-secondary { border-color: #c9cede; color: #191927; }
-html.light .admin-theme .btn-secondary:hover:not(:disabled) { background: #eceef5; border-color: rgba(124, 58, 237, 0.4); }
+html.light .admin-theme .btn-secondary:hover:not(:disabled) { background: #eceef5; border-color: rgba(201, 242, 75, 0.4); }
 
 /* ---- Pricing pages (dashboard upgrade + public pricing) ----
  * Same ShortSage identity v2 as the rest of the app: warm surfaces,
- * ember action colour, 14px card radius, no gradients, no violet.
+ * lime action colour, 14px card radius, no gradients, no violet.
  * The section wrapper is transparent (the page canvas shows
- * through); cards are the standard surface. Focus rings are ember.
+ * through); cards are the standard surface. Focus rings are lime.
  * The light overrides below stay: the admin contact list still
  * uses the old dark hex surfaces (see handrika/contact), and they
  * need a white surface in light mode. */
 .pricing-section { background: transparent; }
 .pricing-card { background: var(--ss-surface); border: 1px solid var(--ss-line); border-radius: 14px; box-shadow: none; }
-.pricing-card-popular { border: 2px solid var(--ss-ember); }
-.pricing-card-selected { box-shadow: 0 0 0 2px var(--ss-ember); }
-.pricing-section :focus-visible, .pricing-card :focus-visible { outline: 2px solid var(--ss-ember); outline-offset: 2px; }
+.pricing-card-popular { border: 2px solid var(--ss-accent); }
+.pricing-card-selected { box-shadow: 0 0 0 2px var(--ss-accent); }
+.pricing-section :focus-visible, .pricing-card :focus-visible { outline: 2px solid var(--ss-accent); outline-offset: 2px; }
 html.light .pricing-section { background: transparent; }
 html.light .pricing-card { background: #ffffff; border-color: #dfe3ee; box-shadow: 0 8px 24px rgba(15, 17, 21, 0.08); }
 /* Pricing surfaces that had no light override (bug: dark #161922 /
@@ -222,21 +223,14 @@ html.light .pricing-card { background: #ffffff; border-color: #dfe3ee; box-shado
 html.light .bg-\[\#161922\] { background-color: #ffffff; }
 html.light .bg-\[\#0F1115\] { background-color: #ffffff; }
 html.light .bg-\[\#0F1115\]\/95 { background-color: rgb(255 255 255 / 0.95); }
-/* Cyan #06F0FF accents (check icons, refund link, mailto link) are
- * too pale on white — use the darker cyan-600 in light mode. */
-html.light .text-\[\#06F0FF\] { color: #0891b2; }
-/* The "Most popular" gradient badge (and the gradient buttons) carry
- * text-white on a violet gradient: the global .text-white remap
- * turned their text dark in light mode. Keep it white wherever the
- * gradient is the background. */
-html.light .from-\[\#7C3AED\].text-white { color: #ffffff; }
-/* The "Most popular" / "Current plan" chip is ember text (#e4572e)
- * on a pale ember tint — too pale on a white card in light mode.
- * Use the deeper ember for a readable badge. */
-html.light .chip-brand { color: var(--ss-ember-deep); }
+/* The "Most popular" / "Current plan" chip is lime text
+ * on a pale lime tint — too pale on a white card in light mode.
+ * In light mode it uses the dark lime text token for a readable badge. */
+html.light .chip-brand { color: var(--ss-accent-text); }
 
 /* ---- ShortSage identity v2 (redesign: not a template) ----
- * Warm neutrals + ONE ember action colour. No gradients anywhere.
+ * Cool neutrals + ONE lime action colour (#c9f24b, from the new
+ * studio dashboard design). No gradients anywhere.
  * New semantic classes (.btn-brand, .surface, .field, ...) are used by
  * the redesigned screens, including the pricing pages since the
  * pricing extension phase. CSS variables flip under html.light, so
@@ -244,38 +238,42 @@ html.light .chip-brand { color: var(--ss-ember-deep); }
  * The .admin-theme overrides at the end re-theme the admin console to
  * the same identity (admin never uses pricing styles). */
 :root {
-  --ss-ember: #e4572e;
-  --ss-ember-deep: #c7431f;
-  --ss-ember-soft: rgba(228, 87, 46, 0.12);
-  --ss-ember-ring: rgba(228, 87, 46, 0.35);
-  --ss-canvas: #131210;
-  --ss-surface: #1c1a18;
-  --ss-raised: #262421;
-  --ss-line: #322e29;
-  --ss-line-strong: #45403a;
-  --ss-text: #f5f2eb;
-  --ss-muted: #a9a29a;
-  --ss-faint: #6e695f;
+  --ss-accent: #c9f24b;
+  --ss-accent-deep: color-mix(in srgb, var(--ss-accent) 88%, #000);
+  --ss-accent-soft: rgba(201, 242, 75, 0.15);
+  --ss-accent-ring: rgba(201, 242, 75, 0.35);
+  --ss-accent-text: #c9f24b;
+  --ss-canvas: #050505;
+  --ss-surface: #15161b;
+  --ss-sidebar: #111216;
+  --ss-raised: #1a1c22;
+  --ss-line: #23252c;
+  --ss-line-strong: #282a32;
+  --ss-text: #e1e2e6;
+  --ss-muted: #9ca3af;
+  --ss-faint: #6b7280;
   --ss-ok: #34b37a;
   --ss-warn: #d9a13b;
   --ss-bad: #e05d4d;
 }
 html.light {
-  --ss-canvas: #f7f5f0;
+  --ss-canvas: #f4f5f7;
   --ss-surface: #ffffff;
-  --ss-raised: #efede6;
-  --ss-line: #e2ddd3;
-  --ss-line-strong: #cfc8ba;
-  --ss-text: #1d1a15;
-  --ss-muted: #6e675c;
-  --ss-faint: #8c8578;
+  --ss-sidebar: #ffffff;
+  --ss-raised: #eceef1;
+  --ss-line: #e2e5ea;
+  --ss-line-strong: #c9ced8;
+  --ss-text: #17181c;
+  --ss-muted: #5b6472;
+  --ss-faint: #8a93a3;
   --ss-ok: #1d7a4d;
   --ss-warn: #9a6b12;
   --ss-bad: #b3372a;
+  --ss-accent-text: #4a6b00;
 }
 body { background: var(--ss-canvas); color: var(--ss-text); font-family: var(--font-inter), Inter, system-ui, sans-serif; }
 .font-display { font-family: var(--font-display), 'Space Grotesk', Inter, system-ui, sans-serif; }
-a:focus-visible, button:focus-visible { outline-color: var(--ss-ember); }
+a:focus-visible, button:focus-visible { outline-color: var(--ss-accent); }
 
 /* Type scale: display face for titles, plain 15px body, 12px eyebrows. */
 .eyebrow { font-size: 12px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ss-muted); }
@@ -283,43 +281,45 @@ a:focus-visible, button:focus-visible { outline-color: var(--ss-ember); }
 .section-title { font-family: var(--font-display), 'Space Grotesk', Inter, system-ui, sans-serif; font-size: 18px; line-height: 1.3; font-weight: 600; color: var(--ss-text); }
 .lede { font-size: 15px; line-height: 1.6; color: var(--ss-muted); }
 
-/* Buttons: solid ember, 10px radius. No gradients, no pills.
+/* Buttons: solid lime, 12px radius. No gradients, no pills.
  * NOTE: these classes set `display`, and this section comes after
  * Tailwind's utilities in the cascade — so never put `hidden` (or a
  * responsive display utility like `sm:block`) on the same element as
  * a v2 class; wrap it in a plain span instead. The guard below
  * covers plain `hidden` on buttons/chips. */
-.btn-brand { background: var(--ss-ember); color: #fff; border: 1px solid transparent; border-radius: 10px; padding: 10px 18px; font-weight: 600; font-size: 15px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; transition: background 0.15s ease, transform 0.05s ease; }
-.btn-brand:hover:not(:disabled) { background: var(--ss-ember-deep); }
+.btn-brand { background: var(--ss-accent); color: #000; border: 1px solid transparent; border-radius: 12px; padding: 10px 18px; font-weight: 600; font-size: 15px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; transition: background 0.15s ease, transform 0.05s ease; }
+.btn-brand:hover:not(:disabled) { background: var(--ss-accent-deep); }
 .btn-brand:active:not(:disabled) { transform: translateY(1px); }
 .btn-brand:disabled { opacity: 0.5; cursor: not-allowed; }
-.btn-outline { background: transparent; color: var(--ss-text); border: 1px solid var(--ss-line-strong); border-radius: 10px; padding: 10px 18px; font-weight: 600; font-size: 15px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; transition: background 0.15s ease, border-color 0.15s ease; }
+.btn-outline { background: transparent; color: var(--ss-text); border: 1px solid var(--ss-line-strong); border-radius: 12px; padding: 10px 18px; font-weight: 600; font-size: 15px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; transition: background 0.15s ease, border-color 0.15s ease; }
 .btn-outline:hover:not(:disabled) { background: var(--ss-raised); border-color: var(--ss-muted); }
 .btn-outline:disabled { opacity: 0.5; cursor: not-allowed; }
 .btn-quiet { background: transparent; color: var(--ss-muted); border-radius: 8px; padding: 8px 10px; font-weight: 600; font-size: 14px; display: inline-flex; align-items: center; gap: 6px; }
-.btn-quiet:hover:not(:disabled) { color: var(--ss-ember); background: var(--ss-ember-soft); }
+.btn-quiet:hover:not(:disabled) { color: var(--ss-accent-text); background: var(--ss-accent-soft); }
 
 /* Guard: plain `hidden` on a v2 button/chip must hide it (see note above). */
 .btn-brand.hidden, .btn-outline.hidden, .btn-quiet.hidden, .chip.hidden { display: none; }
 
-/* Surfaces: 14px radius, 1px warm border, no gradient, no heavy shadow. */
-.surface { background: var(--ss-surface); border: 1px solid var(--ss-line); border-radius: 14px; }
-.panel { background: var(--ss-raised); border: 1px solid var(--ss-line); border-radius: 14px; }
+/* Surfaces: 16px radius, 1px cool border, no gradient, no heavy shadow. */
+.surface { background: var(--ss-surface); border: 1px solid var(--ss-line); border-radius: 16px; }
+.panel { background: var(--ss-raised); border: 1px solid var(--ss-line); border-radius: 16px; }
 .divider { border-color: var(--ss-line); }
 
-/* Forms: 10px radius, ember focus ring. */
-.field { width: 100%; background: var(--ss-canvas); border: 1px solid var(--ss-line-strong); border-radius: 10px; padding: 10px 12px; color: var(--ss-text); font-size: 15px; }
+/* Forms: 12px radius, lime focus ring. */
+.field { width: 100%; background: var(--ss-canvas); border: 1px solid var(--ss-line-strong); border-radius: 12px; padding: 10px 12px; color: var(--ss-text); font-size: 15px; }
 .field::placeholder { color: var(--ss-faint); }
-.field:focus { outline: 2px solid var(--ss-ember-ring); border-color: var(--ss-ember); }
+.field:focus { outline: 2px solid var(--ss-accent-ring); border-color: var(--ss-accent); }
 .field-label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; color: var(--ss-text); }
 .field-hint { font-size: 13px; color: var(--ss-muted); margin-top: 6px; }
 
-/* Brand utilities: ember is for action only, never decoration. */
-.text-brand { color: var(--ss-ember); }
-.bg-brand-soft { background: var(--ss-ember-soft); }
-.border-brand { border-color: var(--ss-ember); }
+/* Brand utilities: lime is for action only, never decoration. */
+.text-brand { color: var(--ss-accent-text); }
+.bg-brand-soft { background: var(--ss-accent-soft); }
+.border-brand { border-color: var(--ss-accent); }
 .chip { display: inline-flex; align-items: center; gap: 6px; border-radius: 8px; background: var(--ss-raised); border: 1px solid var(--ss-line); padding: 4px 10px; font-size: 12px; font-weight: 600; color: var(--ss-muted); }
-.chip-brand { background: var(--ss-ember-soft); border-color: rgba(228, 87, 46, 0.4); color: var(--ss-ember); }
+.chip-brand { background: var(--ss-accent-soft); border-color: color-mix(in srgb, var(--ss-accent) 40%, transparent); color: var(--ss-accent-text); }
+/* Pill variant of the brand chip (plan badge on the dashboard card). */
+.chip-pill { display: inline-flex; align-items: center; gap: 6px; border-radius: 9999px; border: 1px solid color-mix(in srgb, var(--ss-accent) 40%, transparent); background: color-mix(in srgb, var(--ss-accent) 15%, transparent); padding: 2px 10px; font-size: 12px; font-weight: 600; color: var(--ss-accent-text); }
 .chip-ok { background: color-mix(in srgb, var(--ss-ok) 12%, transparent); border-color: color-mix(in srgb, var(--ss-ok) 40%, transparent); color: var(--ss-ok); }
 .chip-warn { background: color-mix(in srgb, var(--ss-warn) 12%, transparent); border-color: color-mix(in srgb, var(--ss-warn) 40%, transparent); color: var(--ss-warn); }
 
@@ -338,27 +338,37 @@ a:focus-visible, button:focus-visible { outline-color: var(--ss-ember); }
 .stat-label { font-size: 13px; color: var(--ss-muted); }
 .stat-num { font-family: var(--font-display), 'Space Grotesk', Inter, system-ui, sans-serif; font-size: 28px; font-weight: 600; line-height: 1.1; color: var(--ss-text); }
 
-/* Nav items: ember left bar + tint for the active item, no violet pill. */
+/* Nav items: lime left bar + tint for the active item, no violet pill. */
 .nav-item { display: flex; align-items: center; gap: 12px; border-radius: 10px; border-left: 2px solid transparent; padding: 9px 12px; font-size: 14px; color: var(--ss-muted); transition: background 0.15s ease, color 0.15s ease; }
 .nav-item:hover { background: var(--ss-raised); color: var(--ss-text); }
-.nav-item-active { background: var(--ss-ember-soft); color: var(--ss-ember); font-weight: 600; border-left-color: var(--ss-ember); }
-.nav-item-active:hover { background: var(--ss-ember-soft); color: var(--ss-ember); }
+.nav-item-active { background: var(--ss-accent-soft); color: var(--ss-accent-text); font-weight: 600; border-left-color: var(--ss-accent); }
+.nav-item-active:hover { background: var(--ss-accent-soft); color: var(--ss-accent-text); }
+
+/* Dashboard sidebar items (new studio design): tinted bordered
+ * active state, no left bar. The old .nav-item stays for the
+ * admin console (AdminShell). */
+.dash-nav-item { display: flex; align-items: center; gap: 12px; border-radius: 12px; border: 1px solid transparent; padding: 8px 12px; font-size: 14px; font-weight: 500; color: var(--ss-muted); transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease; }
+.dash-nav-item:hover { background: var(--ss-raised); color: var(--ss-text); }
+.dash-nav-item-active { background: color-mix(in srgb, var(--ss-accent) 10%, transparent); border-color: color-mix(in srgb, var(--ss-accent) 20%, transparent); color: var(--ss-accent-text); }
+.dash-nav-item-active:hover { background: color-mix(in srgb, var(--ss-accent) 10%, transparent); color: var(--ss-accent-text); }
+.dash-nav-item-logout { color: var(--ss-faint); }
+.dash-nav-item-logout:hover { background: var(--ss-raised); color: var(--ss-bad); }
 
 /* Admin console re-theme (same identity, scoped to .admin-theme).
  * Combined selectors cover both themes; html.light variants win over
  * the older light rules because they come later with equal specificity. */
 .admin-theme, html.light .admin-theme { background: var(--ss-canvas); color: var(--ss-text); }
 .admin-theme .card, html.light .admin-theme .card { background: var(--ss-surface); border-color: var(--ss-line); border-radius: 14px; }
-.admin-theme .btn-primary, html.light .admin-theme .btn-primary { background: var(--ss-ember); border-radius: 10px; color: #fff; }
-.admin-theme .btn-primary:hover:not(:disabled), html.light .admin-theme .btn-primary:hover:not(:disabled) { background: var(--ss-ember-deep); box-shadow: none; opacity: 1; }
+.admin-theme .btn-primary, html.light .admin-theme .btn-primary { background: var(--ss-accent); border-radius: 10px; color: #000; }
+.admin-theme .btn-primary:hover:not(:disabled), html.light .admin-theme .btn-primary:hover:not(:disabled) { background: var(--ss-accent-deep); box-shadow: none; opacity: 1; }
 .admin-theme .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
 .admin-theme .btn-ghost, html.light .admin-theme .btn-ghost { border-color: var(--ss-line-strong); border-radius: 10px; color: var(--ss-text); background: transparent; }
 .admin-theme .btn-ghost:hover:not(:disabled), html.light .admin-theme .btn-ghost:hover:not(:disabled) { background: var(--ss-raised); border-color: var(--ss-muted); opacity: 1; }
 .admin-theme .input, html.light .admin-theme .input { background: var(--ss-canvas); border-color: var(--ss-line-strong); border-radius: 10px; color: var(--ss-text); }
 .admin-theme .input::placeholder, html.light .admin-theme .input::placeholder { color: var(--ss-faint); }
-.admin-theme .input:focus, html.light .admin-theme .input:focus { outline: none; border-color: var(--ss-ember); box-shadow: 0 0 0 2px var(--ss-ember-ring); }
+.admin-theme .input:focus, html.light .admin-theme .input:focus { outline: none; border-color: var(--ss-accent); box-shadow: 0 0 0 2px var(--ss-accent-ring); }
 .admin-theme .label, html.light .admin-theme .label { color: var(--ss-text); }
-.admin-theme input[type="checkbox"] { accent-color: var(--ss-ember); }
+.admin-theme input[type="checkbox"] { accent-color: var(--ss-accent); }
 .admin-theme .btn-secondary, html.light .admin-theme .btn-secondary { border-color: var(--ss-line-strong); border-radius: 10px; color: var(--ss-text); background: transparent; }
 .admin-theme .btn-secondary:hover:not(:disabled), html.light .admin-theme .btn-secondary:hover:not(:disabled) { background: var(--ss-raised); border-color: var(--ss-muted); }
 .admin-theme table thead tr, html.light .admin-theme table thead tr { background: var(--ss-raised); border-bottom-color: var(--ss-line); }
@@ -369,3 +379,17 @@ a:focus-visible, button:focus-visible { outline-color: var(--ss-ember); }
 /* The logo lockup is drawn for dark backgrounds (white wordmark) — in
  * light mode darken the whole image so the wordmark stays readable. */
 html.light img[src="/logo-lockup.png"] { filter: brightness(0.32); }
+
+/* ---- Flash sale (admin-set offers) ----
+ * The banner and the scrolling strip use the lime action colour;
+ * both hide themselves when no sale is live (the components return
+ * null). Prices revert automatically at expiry because the price is
+ * computed live on the server — nothing here stores a price. */
+.flash-sale-banner { background: var(--ss-accent); color: #000; border-radius: 1rem; }
+.btn-flash-sale { display: inline-flex; align-items: center; gap: 0.5rem; background: #050505; color: var(--ss-accent); border-radius: 9999px; padding: 0.5rem 1.25rem; font-weight: 700; font-size: 0.875rem; }
+.btn-flash-sale:hover { opacity: 0.92; }
+.flash-sale-marquee { display: block; overflow: hidden; background: var(--ss-accent); color: #000; font-size: 0.8125rem; font-weight: 600; letter-spacing: 0.02em; padding: 0.5rem 0; white-space: nowrap; }
+.flash-marquee-track { display: inline-flex; animation: flashMarquee 30s linear infinite; }
+.flash-marquee-track > span { padding-right: 0.5rem; }
+@keyframes flashMarquee { from { transform: translateX(0); } to { transform: translateX(-50%); } }
+@media (prefers-reduced-motion: reduce) { .flash-marquee-track { animation: none; } }

@@ -25,5 +25,5 @@ export default function Cookies() {
   <p className="text-gray-300">You can clear cookies and browser storage at any time from your browser&apos;s settings (usually under Privacy or Site data). Clearing them signs you out and forgets your language choice — the app will still work, and you can sign in again. The device id is recreated on your next visit.</p>
 
   <h2 className="mt-8 text-xl font-semibold">Changes to this policy</h2>
-  <p className="text-gray-300">If we start using any new cookie or storage entry, we will update this page and the date at the top. Questions: use the <a className="text-violet-300 underline" href="/contact">contact page</a>.</p></div>);
+  <p className="text-gray-300">If we start using any new cookie or storage entry, we will update this page and the date at the top. Questions: use the <a className="text-brand underline" href="/contact">contact page</a>.</p></div>);
 }

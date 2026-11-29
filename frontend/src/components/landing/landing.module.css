@@ -1,0 +1,46 @@
+/* Landing page motion. Only the landing page imports this
+ * module, so the rest of the site is untouched. All motion respects
+ * prefers-reduced-motion. */
+
+/* Infinite marquee: the track holds two copies of the same row and
+ * slides exactly one copy width, so the loop has no visible jump. */
+.marquee {
+  overflow: hidden;
+  mask-image: linear-gradient(to right, transparent, black 12%, black 88%, transparent);
+  -webkit-mask-image: linear-gradient(to right, transparent, black 12%, black 88%, transparent);
+}
+.marqueeTrack {
+  display: flex;
+  width: max-content;
+  animation: marquee 48s linear infinite;
+}
+.marquee:hover .marqueeTrack {
+  animation-play-state: paused;
+}
+@keyframes marquee {
+  to {
+    transform: translateX(-50%);
+  }
+}
+
+/* Hand-cursor attention pulse on the demo "Get clips" button. */
+.cursorPulse {
+  animation: cursorPulse 1.6s ease-out infinite;
+}
+@keyframes cursorPulse {
+  0% {
+    transform: scale(0.7);
+    opacity: 0.9;
+  }
+  100% {
+    transform: scale(1.9);
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .marqueeTrack,
+  .cursorPulse {
+    animation: none;
+  }
+}

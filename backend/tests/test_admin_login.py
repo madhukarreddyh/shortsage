@@ -158,7 +158,13 @@ server = subprocess.Popen(
 )
 try:
     s = 0
-    for _ in range(30):
+    # 30 s budget (was 15 s): on a loaded box right after a VM
+    # restart the cold uvicorn boot can take far longer than the
+    # usual 2-3 s, and a too-short wait cascades into every API
+    # check failing (seen once as 53/13 in a full run, never
+    # reproduced standalone). The server either comes up or it
+    # does not — a longer wait masks no product bug.
+    for _ in range(60):
         s, _ = req("GET", "/api/health")
         if s == 200:
             break

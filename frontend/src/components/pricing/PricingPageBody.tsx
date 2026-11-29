@@ -9,6 +9,7 @@ import PricingGrid from '@/components/pricing/PricingGrid';
 import CompareTable from '@/components/pricing/CompareTable';
 import FaqAccordion from '@/components/pricing/FaqAccordion';
 import PricingCta from '@/components/pricing/PricingCta';
+import { FlashSaleBanner } from '@/components/FlashSaleBanner';
 import { maxYearlyDiscount, type Currency } from '@/components/pricing/pricing-utils';
 
 /** The interactive pricing body (client component). Currency is
@@ -80,10 +81,11 @@ export default function PricingPageBody() {
         at the start of your billing-anchored week.
       </p>
       {error && <p className="alert-warn mt-4">{error}</p>}
+      <div className="mt-6"><FlashSaleBanner /></div>
       {!plans && !error && <p className="mt-8 text-center text-sm text-faint">Loading plans…</p>}
       {plans && (
         <div className="mt-8">
-          <PricingGrid plans={plans} mode="public" onRegionChange={handleRegionChange} />
+          <PricingGrid plans={plans} currency={currency} mode="public" onRegionChange={handleRegionChange} />
         </div>
       )}
       <p className="text-faint mx-auto mt-8 max-w-2xl text-center text-sm">

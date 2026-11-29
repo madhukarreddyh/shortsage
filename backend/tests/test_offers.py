@@ -196,6 +196,16 @@ def main() -> int:
     threading.Thread(target=fake.serve_forever, daemon=True).start()
 
     env = dict(os.environ, ADMIN_TOKEN=ADMIN_TOKEN, PYTHONUNBUFFERED="1")
+    # Scrub live Razorpay keys: the dev .env now holds LIVE keys and
+    # get_gateway_keys() is env-first, so this test server would verify
+    # webhooks against the live secret instead of the test secret stored
+    # via the admin panel. Tests must see "no keys in env".
+    for _v in ("RAZORPAY_KEY_ID", "RAZORPAY_KEY_SECRET", "RAZORPAY_WEBHOOK_SECRET"):
+        # Set (do NOT pop): main.py load_dotenv() refills popped vars from
+        # backend/.env (LIVE keys). Empty env blocks load_dotenv (it never
+        # overrides existing vars), so get_gateway_keys() falls back to the
+        # test secret file in the tmp data dir (or None when unconfigured).
+        env[_v] = ""
 
     env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
     env["SUPABASE_URL"] = ""

@@ -1,9 +1,11 @@
 /** Single-device identity for ShortSage.
  * The device id is a random UUID generated once in this browser and kept
- * in localStorage ('shortsage-device-id'). It is NOT a browser
- * fingerprint — no canvas, font, screen or plugin data is collected.
- * The server stores only this UUID plus a truncated hash of the
- * user-agent string. One account per device is enforced server-side.
+ * in localStorage ('shortsage-device-id'). It is sent as the X-Device-Id
+ * header on register/login, alongside the device fingerprint hash from
+ * lib/fingerprint.ts (a SHA-256 hash of stable browser signals — the raw
+ * signals never leave the browser). The server stores only the UUID, the
+ * fingerprint hash, plus a truncated hash of the user-agent string.
+ * One account per device is enforced server-side.
  */
 export const DEVICE_ID_KEY = 'shortsage-device-id';
 export const DEMO_EMAIL_KEY = 'shortsage-demo-email';

@@ -424,6 +424,14 @@ def _apply_upgrade_bonus(referee_email: str, actor: str = "system") -> dict | No
         return None
 
 
+def get_code_owner(code: str) -> str | None:
+    """The email that owns a referral code, or None for an unknown
+    code. Used by the anti-cheat referral-abuse flag so the flag
+    lands on the REFERRER, never the referee."""
+    store = _load()
+    return store["codes"].get((code or "").strip().upper())
+
+
 def set_code_disabled(code: str, disabled: bool) -> bool:
     store = _load()
     code = (code or "").strip().upper()

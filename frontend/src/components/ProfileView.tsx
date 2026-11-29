@@ -57,7 +57,7 @@ function fmtDate(iso: string | null | undefined): string | null {
 
 function Bar({ pct, over }: { pct: number; over?: boolean }) {
   const clamped = Math.max(0, Math.min(100, pct));
-  const color = over ? 'bg-red-500' : clamped >= 80 ? 'bg-amber-500' : 'bg-[var(--ss-ember)]';
+  const color = over ? 'bg-red-500' : clamped >= 80 ? 'bg-amber-500' : 'bg-[var(--ss-accent)]';
   return (
     <div className="mt-3 h-2 w-full overflow-hidden rounded-lg bg-[var(--ss-line)]" role="progressbar" aria-valuenow={Math.round(clamped)} aria-valuemin={0} aria-valuemax={100}>
       <div className={`h-full ${color}`} style={{ width: `${clamped}%` }} />

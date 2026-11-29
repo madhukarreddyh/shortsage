@@ -658,6 +658,9 @@ def process_clean_job(job_id: str) -> None:
             user_email=job.get("user_email"),
             caption_lines=caption_lines,
             job_id=job_id, clip_id=new_id,
+            # Phase 7 (§5.6): a workspace project's clean applies the
+            # WORKSPACE brand kit, never the member's personal kit.
+            workspace_id=(project or {}).get("workspace_id"),
         )
         if abs(float(facts.get("duration_sec") or 0) - built["cleaned_seconds"]) > 0.75:
             raise RuntimeError(

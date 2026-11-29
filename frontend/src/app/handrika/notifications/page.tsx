@@ -163,7 +163,7 @@ export default function AdminNotificationsPage() {
 
       <section className="card mt-6">
         <div className="flex items-center justify-between">
-          <h2 className="section-title text-[var(--ss-text)]">Admin inbox {unread > 0 && <span className="ml-1 rounded-full bg-[var(--ss-ember)] px-2 py-0.5 text-xs font-semibold text-[#fff]">{unread} unread</span>}</h2>
+          <h2 className="section-title text-[var(--ss-text)]">Admin inbox {unread > 0 && <span className="ml-1 rounded-full bg-[var(--ss-accent)] px-2 py-0.5 text-xs font-semibold text-black">{unread} unread</span>}</h2>
           <button type="button" onClick={handleReadAll} className="btn-ghost text-sm">Mark all read</button>
         </div>
         {items === null ? (
@@ -173,14 +173,14 @@ export default function AdminNotificationsPage() {
         ) : (
           <ul className="mt-4 space-y-3">
             {items.map((item) => (
-              <li key={item.id} className={`rounded-xl border p-4 ${item.read ? 'border-[var(--ss-line)] bg-[var(--ss-surface)]' : 'border-[var(--ss-ember)] bg-[var(--ss-ember-soft)]'}`}>
+              <li key={item.id} className={`rounded-xl border p-4 ${item.read ? 'border-[var(--ss-line)] bg-[var(--ss-surface)]' : 'border-[var(--ss-accent)] bg-[var(--ss-accent-soft)]'}`}>
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="rounded-full bg-white/10 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-[var(--ss-text)]">
                         {TYPE_LABELS[item.type] ?? item.type}
                       </span>
-                      {!item.read && <span className="rounded-full bg-[var(--ss-ember)] px-2 py-0.5 text-[11px] font-semibold text-[#fff]">New</span>}
+                      {!item.read && <span className="rounded-full bg-[var(--ss-accent)] px-2 py-0.5 text-[11px] font-semibold text-black">New</span>}
                       <span className="text-xs text-[var(--ss-faint)]">{new Date(item.created_at).toLocaleString()}</span>
                     </div>
                     <p className="mt-2 font-semibold text-[var(--ss-text)]">{item.title}</p>

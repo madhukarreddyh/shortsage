@@ -122,7 +122,7 @@ export default function AdminTiktokPublishing() {
         <p className="mt-1 text-sm text-[var(--ss-muted)]">Sign in with the TikTok account that posts the clips and approve the video publishing permission. The sign-in page opens in a new tab — copy the code from its address bar (localhost does not load) and paste it below. Make sure http://localhost is registered as a redirect URI in the TikTok console first.</p>
         <div className="mt-4 flex flex-wrap items-center gap-3">
           <button className="btn-primary" onClick={openAuthUrl} disabled={busy || !status.client_configured}>Open TikTok sign-in</button>
-          {authUrl && <a className="text-sm text-[var(--ss-ember)] underline" href={authUrl} target="_blank" rel="noreferrer">Sign-in link (opens again)</a>}
+          {authUrl && <a className="text-sm text-[var(--ss-accent-text)] underline" href={authUrl} target="_blank" rel="noreferrer">Sign-in link (opens again)</a>}
         </div>
         <div className="mt-4">
           <label className="label" htmlFor="tiktok-auth-code">Sign-in code from the address bar</label>

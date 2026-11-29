@@ -130,7 +130,9 @@ def wait_job(job_id, want_status=None, timeout=240):
 def wait_project_ready(project_id, timeout=120):
     deadline = time.time() + timeout
     while time.time() < deadline:
-        code, proj = req_json("GET", f"/api/projects/{project_id}")
+        # Poll as the uploader: project reads are owner-checked.
+        code, proj = req_json("GET", f"/api/projects/{project_id}",
+                              headers={"X-User-Email": "phase4@test.com"})
         if code == 200 and proj.get("status") == "ready":
             return proj
         time.sleep(2)
@@ -153,7 +155,8 @@ def analyze_and_select(project_id, clips):
         st = wait_job(an2["job"]["id"], want_status="done")
     assert st.get("status") == "done", f"analysis job {st}"
     code, body = req_json("PATCH", f"/api/projects/{project_id}/highlights",
-                          body={"selected": clips})
+                          body={"selected": clips},
+                          headers={"X-User-Email": "phase4@test.com"})
     assert code == 200, f"highlights {code} {body}"
     return body
 
@@ -203,7 +206,7 @@ def main():
     check("font-regular-found", os.path.isfile(p2), p2)
     check("font-fallback", render_mod.resolve_font("NoSuchFont.ttf").endswith("NotoSans-Regular.ttf"))
     fam, ffile = cap_mod.font_for_language("te")
-    check("font-for-te", fam == "Noto Sans Telugu" and "Telugu" in ffile, f"{fam} {ffile}")
+    check("font-for-te", fam == "Noto Sans Telugu ExtraBold" and "Telugu" in ffile, f"{fam} {ffile}")
 
     print("== unit: dims + plan caps ==")
     r916 = ratios_mod.get_ratio("9:16")
@@ -250,10 +253,13 @@ def main():
           and render_mod.plan_long_side("studio-pro") == 3840)
 
     print("== unit: caption + watermark gates ==")
+    # User decision 2026-11-25: ALL plans include ALL languages — no
+    # plan-tier caption refusal. Only unknown codes are refused.
     check("caption-starter-en", render_mod.caption_allowed_for_plan("en", "starter")[0] is True)
-    check("caption-starter-te-blocked", render_mod.caption_allowed_for_plan("te", "starter")[0] is False)
+    check("caption-starter-te", render_mod.caption_allowed_for_plan("te", "starter")[0] is True)
     check("caption-creator-te", render_mod.caption_allowed_for_plan("te", "creator")[0] is True)
-    check("caption-creator-fr-blocked", render_mod.caption_allowed_for_plan("fr", "creator")[0] is False)
+    check("caption-creator-fr", render_mod.caption_allowed_for_plan("fr", "creator")[0] is True)
+    check("caption-starter-sv", render_mod.caption_allowed_for_plan("sv", "starter")[0] is True)
     check("caption-pro-fr", render_mod.caption_allowed_for_plan("fr", "studio-pro")[0] is True)
     check("caption-unknown", render_mod.caption_allowed_for_plan("xx", "enterprise")[0] is False)
     wm = wm_mod.build_ffmpeg_watermark_filters("starter", None, 202, 360,
@@ -362,7 +368,8 @@ def main():
         rjob = rn["job"]["id"]
         st = wait_job(rjob, want_status="done")
         check("api-render-job-done", st.get("status") == "done", json.dumps(st)[:300])
-        code, clips_body = req_json("GET", f"/api/projects/{pid}/clips")
+        code, clips_body = req_json("GET", f"/api/projects/{pid}/clips",
+                                    headers={"X-User-Email": "phase4@test.com"})
         clips = clips_body.get("clips", [])
         check("api-clips-listed", code == 200 and len(clips) == 1, f"{code} {clips_body}")
         clip = clips[0] if clips else {}
@@ -378,7 +385,8 @@ def main():
         check("api-clip-urls", clip.get("video_url", "").startswith("/api/clips/")
               and clip.get("srt_url", "").endswith("/srt"))
         # Download the real MP4 + SRT and ffprobe the bytes.
-        code, raw = req("GET", f"/api/clips/{clip['id']}/download")
+        code, raw = req("GET", f"/api/clips/{clip['id']}/download",
+                        headers={"X-User-Email": "phase4@test.com"})
         check("api-clip-download-200", code == 200 and len(raw) == clip.get("size_bytes"),
               f"{code} len={len(raw)} size={clip.get('size_bytes')}")
         tmp = f"/tmp/p4_{clip['id']}.mp4"
@@ -392,7 +400,8 @@ def main():
               probe.get("format", {}).get("duration"))
         check("api-clip-ffprobe-audio", "audio" in streams)
         os.unlink(tmp)
-        code, srt_raw = req("GET", f"/api/clips/{clip['id']}/srt")
+        code, srt_raw = req("GET", f"/api/clips/{clip['id']}/srt",
+                            headers={"X-User-Email": "phase4@test.com"})
         srt_text = srt_raw.decode("utf-8", "replace")
         check("api-srt-download", code == 200 and "Hello and welcome" in srt_text, srt_text[:200])
         # Unknown clip: 404 on both.
@@ -406,16 +415,31 @@ def main():
         check("api-render-again-202", code == 202, f"{code} {rn2}")
         st2 = wait_job(rn2["job"]["id"], want_status="done")
         check("api-render-again-done", st2.get("status") == "done", json.dumps(st2)[:200])
-        code, clips_body2 = req_json("GET", f"/api/projects/{pid}/clips")
-        check("api-clips-two-after-rerender", len(clips_body2.get("clips", [])) == 2,
+        code, clips_body2 = req_json("GET", f"/api/projects/{pid}/clips",
+                                     headers={"X-User-Email": "phase4@test.com"})
+        clips2 = clips_body2.get("clips", [])
+        # Glitch-hunt fix (2026-11-26): a re-render REPLACES the old clip
+        # with the same (start, end, title) instead of appending a
+        # duplicate — so after re-rendering the same 1-clip selection
+        # there is still exactly 1 clip, with a NEW id, and the old
+        # clip's file is gone. (The old assertion `== 2` encoded the
+        # duplicate-clips bug.)
+        check("api-clips-one-after-rerender", len(clips2) == 1,
               json.dumps(clips_body2)[:300])
+        check("api-rerender-new-clip-id", bool(clips2) and clips2[0]["id"] != clip["id"],
+              json.dumps(clips_body2)[:300])
+        code, _ = req("GET", f"/api/clips/{clip['id']}/download",
+                      headers={"X-User-Email": "phase4@test.com"})
+        check("api-old-clip-file-gone", code == 404, str(code))
         # Back to free Starter for the Starter block below (the
         # Creator plan was only needed for the renders above).
         code, _ = req("POST", "/api/admin/users/phase4@test.com/cancel",
                       headers=ADMIN)
         check("api-cancel-to-starter", code == 200, str(code))
 
-        # --- Starter project: caption gate + watermark on, plan cap. ---
+        # --- Starter project: all languages on every plan + watermark
+        # on, plan cap. (User decision 2026-11-25: no plan-tier
+        # caption refusal — a Starter render in Telugu is allowed.)
         code, up2 = upload_file("tests/media/test_en.mp4", plan="starter")
         check("api-starter-upload-202", code == 202, f"{code} {up2}")
         pid2 = up2["project"]["id"]
@@ -423,14 +447,15 @@ def main():
         analyze_and_select(pid2, [{"start": 0, "end": 6, "title": "Intro"}])
         code, body = req_json("POST", f"/api/projects/{pid2}/render", body={"caption_code": "te"},
                               headers={"X-User-Email": "phase4@test.com"})
-        check("api-starter-te-caption-422", code == 422, f"{code} {body}")
+        check("api-starter-te-caption-202", code == 202, f"{code} {body}")
         code, rn3 = req_json("POST", f"/api/projects/{pid2}/render", body={"caption_code": "en"},
                              headers={"X-User-Email": "phase4@test.com"})
         check("api-starter-render-202", code == 202, f"{code} {rn3}")
         if rn3.get("job"):
             st3 = wait_job(rn3["job"]["id"], want_status="done")
             check("api-starter-render-done", st3.get("status") == "done", json.dumps(st3)[:300])
-            code, clips3 = req_json("GET", f"/api/projects/{pid2}/clips")
+            code, clips3 = req_json("GET", f"/api/projects/{pid2}/clips",
+                                    headers={"X-User-Email": "phase4@test.com"})
             c3 = (clips3.get("clips") or [{}])[0]
             check("api-starter-clip-true-size", c3.get("width") == 360 and c3.get("height") == 640
                   and c3.get("watermark_on") is True, json.dumps(c3))
@@ -510,7 +535,8 @@ def main():
             assert code == 202, f"analyze retry {code} {an3b}"
             st3 = wait_job(an3b["job"]["id"], want_status="done")
         assert st3.get("status") == "done", f"analysis job {st3}"
-        code, body = req_json("PATCH", f"/api/projects/{pid3}/highlights", body={"selected": []})
+        code, body = req_json("PATCH", f"/api/projects/{pid3}/highlights", body={"selected": []},
+                              headers={"X-User-Email": "phase4@test.com"})
         check("api-clear-selection-200", code == 200, f"{code} {body}")
         code, body = req_json("POST", f"/api/projects/{pid3}/render", body={},
                               headers={"X-User-Email": "phase4@test.com"})

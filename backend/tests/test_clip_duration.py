@@ -128,6 +128,31 @@ def wait_job(job_id, want_status=None, timeout=300):
     return last
 
 
+def start_render(project_id, body=None):
+    """POST /render, retrying while the app honestly 429s CONCURRENT —
+    another heavy job for this user (analysis or an earlier render)
+    is still draining on a loaded VM. The guard is per-user
+    (usage_limits.py), so a retry a few seconds later is the correct
+    client behaviour; any other status is returned as-is so the
+    caller's check still sees the real answer."""
+    last = (0, {})
+    # Gentle on purpose: 18 tries x 10 s. A tight loop burns the
+    # render rate limit (60/hour/user) and turns a transient
+    # CONCURRENT into a 55-minute rate-limit block — that is what
+    # the first version of this helper did to test_clip_duration.
+    for _ in range(18):
+        code, rn = req_json("POST", f"/api/projects/{project_id}/render",
+                            body=body or {})
+        last = (code, rn)
+        if code == 202:
+            return code, rn
+        detail = rn.get("detail") if isinstance(rn, dict) else None
+        if code == 429 and isinstance(detail, dict) and detail.get("code") == "CONCURRENT":
+            time.sleep(10)
+            continue
+        return code, rn
+    return last
+
 def wait_project_ready(project_id, timeout=120):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -313,7 +338,11 @@ def main():
               f"{code} {body}")
 
         # Analyse at 90s: the record carries the max + recommendation.
-        code, an = req_json("POST", f"/api/projects/{pid}/analyze", body={})
+        # Standard quality + forced English on purpose: the shared test
+        # user defaults to Pro on a paid plan, and a Pro job pauses as
+        # waiting_for_pro on this keyless test server (non-terminal).
+        code, an = req_json("POST", f"/api/projects/{pid}/analyze",
+                            body={"transcription_quality": "standard", "language": "en"})
         check("api-analyze-202", code == 202, f"{code} {an}")
         # Transcribing this 120s loop takes >300s on this 1.5-CPU VM
         # even alone (the first 300s wait expired mid-transcription
@@ -339,7 +368,8 @@ def main():
         code, _ = req_json("PATCH", f"/api/projects/{pid}/clip-duration",
                            body={"max_clip_sec": 30})
         check("api-duration-set-30", code == 200, str(code))
-        code, an = req_json("POST", f"/api/projects/{pid}/analyze", body={})
+        code, an = req_json("POST", f"/api/projects/{pid}/analyze",
+                            body={"transcription_quality": "standard", "language": "en"})
         check("api-reanalyze-202", code == 202, f"{code} {an}")
         st = wait_job(an["job"]["id"], want_status="done", timeout=600)
         check("api-reanalyze-done", st.get("status") == "done", json.dumps(st)[:300])
@@ -363,14 +393,14 @@ def main():
         code, _ = req_json("PATCH", f"/api/projects/{pid}/clip-duration",
                            body={"max_clip_sec": 30})
         check("api-duration-lowered-30", code == 200, str(code))
-        code, body = req_json("POST", f"/api/projects/{pid}/render", body={})
+        code, body = start_render(pid, {})
         check("api-render-over-max-422", code == 422 and "30s" in json.dumps(body),
               f"{code} {body}")
         code, _ = req_json("PATCH", f"/api/projects/{pid}/clip-duration",
                            body={"max_clip_sec": 120})
-        code, rn = req_json("POST", f"/api/projects/{pid}/render", body={})
+        code, rn = start_render(pid, {})
         check("api-render-at-max-202", code == 202, f"{code} {rn}")
-        st = wait_job(rn["job"]["id"], want_status="done")
+        st = wait_job(rn["job"]["id"], want_status="done") if code == 202 else {}
         check("api-render-done", st.get("status") == "done", json.dumps(st)[:300])
         code, clips_body = req_json("GET", f"/api/projects/{pid}/clips")
         clips = clips_body.get("clips", [])

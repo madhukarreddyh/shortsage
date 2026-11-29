@@ -8,6 +8,10 @@ import ThemeToggle from './ThemeToggle';
 import { getLang, t, type Lang } from '@/lib/i18n';
 import { getSessionUser, isSignedIn } from '@/lib/auth';
 
+/** Site header (new studio design): logo, main links, theme toggle,
+ *  language switcher, notification bell, Dashboard label, user
+ *  email and Log out. Shared site-wide — the dashboard design's
+ *  header IS the site header. */
 export default function Nav() {
   const [lang, setLang] = useState<Lang>('en');
   const [signedIn, setSignedIn] = useState(false);
@@ -35,24 +39,27 @@ export default function Nav() {
     { href: '/contact', label: t(lang, 'nav_contact') },
   ];
   return (
-    <header className="sticky top-0 z-40 border-b border-[var(--ss-line)] bg-[var(--ss-canvas)]/90 backdrop-blur">
-      <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-3">
-        <Link href="/" className="flex items-center gap-2 section-title">
-          <img src="/logo.png" alt="ShortSage logo" width={36} height={36} className="h-9 w-9 rounded-xl" />
-          <span className="hidden sm:inline">ShortSage</span>
-        </Link>
-        <nav className="hidden items-center gap-6 text-sm text-[var(--ss-muted)] md:flex" aria-label="Main">
-          {links.map((l) => (<Link key={l.href} href={l.href} className="hover:text-[var(--ss-text)]">{l.label}</Link>))}
-        </nav>
-        <div className="flex items-center gap-2">
+    <header className="sticky top-0 z-50 border-b border-[var(--ss-line)] bg-[var(--ss-sidebar)]/90 px-6 py-3 backdrop-blur-md">
+      <div className="mx-auto flex max-w-[1720px] items-center justify-between gap-6">
+        <div className="flex items-center gap-8">
+          <Link href="/" className="group flex items-center gap-2.5">
+            <img src="/logo.png" alt="ShortSage logo" width={32} height={32} className="h-8 w-8 rounded-lg transition-transform duration-200 group-hover:scale-105" />
+            <span className="text-lg font-bold tracking-tight text-[var(--ss-text)]">ShortSage</span>
+          </Link>
+          <nav className="hidden items-center gap-6 text-sm font-medium text-[var(--ss-muted)] lg:flex" aria-label="Main">
+            {links.map((l) => (<Link key={l.href} href={l.href} className="transition-colors duration-150 hover:text-[var(--ss-text)]">{l.label}</Link>))}
+          </nav>
+        </div>
+        <div className="flex items-center gap-4 text-sm">
           <ThemeToggle />
           <LanguageSwitcher onChange={setLang} />
           {signedIn ? (
             <>
               <NotificationBell />
-              <span className="hidden sm:block"><Link href="/dashboard" className="btn-quiet">Dashboard</Link></span>
-              <span className="hidden max-w-44 truncate text-xs text-[var(--ss-faint)] lg:block" title={userEmail}>{userEmail}</span>
-              <SignOutButton className="btn-brand text-sm" />
+              <div className="h-4 w-px bg-[var(--ss-line-strong)]" aria-hidden />
+              <span className="hidden font-medium text-[var(--ss-text)] sm:inline-block"><Link href="/dashboard">Dashboard</Link></span>
+              <span className="hidden max-w-44 truncate font-mono text-xs text-[var(--ss-muted)] md:inline-block" title={userEmail}>{userEmail}</span>
+              <SignOutButton className="rounded-lg bg-[var(--ss-accent)] px-3 py-1.5 text-xs font-semibold tracking-wide text-black shadow-sm transition-all hover:bg-[var(--ss-accent-deep)]" />
             </>
           ) : (
             <>

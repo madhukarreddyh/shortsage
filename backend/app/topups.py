@@ -310,6 +310,15 @@ def create_bucket(email: str, source: str, minutes: float, expires_at,
     email = (email or "").strip().lower()
     if source not in SOURCES:
         raise ValueError(f"Unknown bucket source: {source}.")
+    # Workspace buckets (owner key "ws:{workspace_id}") hold only
+    # bought ("topup") or admin-granted ("admin_grant") minutes.
+    # Referral / promo buckets are personal rewards and are NEVER
+    # spendable inside a workspace — refusing them here keeps the
+    # referral audit reconciling and stops one member donating
+    # personal value to the team.
+    if email.startswith("ws:") and source in ("referral", "promo"):
+        raise ValueError(
+            "Referral and promo minutes are personal — they cannot be added to a workspace.")
     minutes = round(float(minutes), 2)
     if minutes <= 0:
         raise ValueError("A bucket must grant more than 0 minutes.")
@@ -543,9 +552,12 @@ def update_pack(pack_id: str, patch: dict, admin_email: str) -> dict:
 # --- top-up orders --------------------------------------------------------------
 
 def create_order(order_id: str, email: str, pack_id: str,
-                 razorpay_order_id: str, amount_minor: int, currency: str) -> dict:
+                 razorpay_order_id: str, amount_minor: int, currency: str,
+                 workspace_id: str | None = None) -> dict:
     """One topup_orders row. `order_id` is our receipt (the id the
-    Razorpay Order was created with); razorpay_order_id is unique."""
+    Razorpay Order was created with); razorpay_order_id is unique.
+    workspace_id (Phase 7) marks a workspace top-up purchase: the
+    minutes are granted to the ws: bucket, never to the buyer."""
     email = (email or "").strip().lower()
     with _LOCK:
         store = _load_json(ORDERS_PATH, {"orders": []})
@@ -557,6 +569,7 @@ def create_order(order_id: str, email: str, pack_id: str,
             "razorpay_order_id": razorpay_order_id,
             "status": "created", "amount_minor": int(amount_minor),
             "currency": (currency or "INR").upper(), "created_at": _now_iso(),
+            "workspace_id": workspace_id,
         }
         orders.append(row)
         _save_json(ORDERS_PATH, store)

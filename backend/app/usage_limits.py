@@ -210,9 +210,41 @@ def set_timezone(email: str, tz: str) -> dict:
         raise ValueError(f"Unknown timezone: {tz}.") from exc
     with _LOCK:
         store = _load_json(SETTINGS_PATH, {"users": {}})
-        store.setdefault("users", {})[email] = {"timezone": tz, "updated_at": _now_iso()}
+        # Merge into the user's record — never replace it whole, or
+        # saving a timezone would wipe the user's other settings
+        # (delete_source_after_render and any later ones).
+        user = dict((store.setdefault("users", {}).get(email) or {}))
+        user["timezone"] = tz
+        user["updated_at"] = _now_iso()
+        store["users"][email] = user
         _save_json(SETTINGS_PATH, store)
     return {"timezone": tz}
+
+
+def get_delete_source_after_render(email: str) -> bool:
+    """Whether this user deletes the source video after a render
+    (plans-spec §3). Default OFF — a render never deletes anything
+    unless the user asked for it."""
+    email = (email or "").strip().lower()
+    with _LOCK:
+        store = _load_json(SETTINGS_PATH, {"users": {}})
+        value = ((store.get("users") or {}).get(email) or {}).get(
+            "delete_source_after_render")
+    return value is True
+
+
+def set_delete_source_after_render(email: str, enabled: bool) -> dict:
+    """Store the delete-source-after-render choice. Merges into the
+    user's record (same rule as set_timezone)."""
+    email = (email or "").strip().lower()
+    with _LOCK:
+        store = _load_json(SETTINGS_PATH, {"users": {}})
+        user = dict((store.setdefault("users", {}).get(email) or {}))
+        user["delete_source_after_render"] = bool(enabled)
+        user["updated_at"] = _now_iso()
+        store["users"][email] = user
+        _save_json(SETTINGS_PATH, store)
+    return {"delete_source_after_render": bool(enabled)}
 
 
 def day_window(tz_name: str, now: datetime | None = None) -> tuple[datetime, datetime]:
@@ -569,14 +601,25 @@ def _load_ledger() -> dict:
     return _load_json(LEDGER_PATH, {"rows": []})
 
 
-def _used_in_window(email: str, start: datetime, end: datetime, now: datetime | None = None) -> float:
+def _used_in_window(email: str, start: datetime, end: datetime,
+                    now: datetime | None = None, workspace_id: str | None = None) -> float:
     """Minutes used inside [start, end): charge + reserve - release.
-    topup_use rows are informational only and never counted here."""
+    topup_use rows are informational only and never counted here.
+    With a workspace id, only rows tagged with that workspace count
+    (and only for this user — see _used_in_window_for_member);
+    without one, only untagged (personal / legacy) rows count, so a
+    team workspace's minutes never leak into anyone's personal
+    usage. Legacy rows (no workspace_id) count as personal."""
     total = 0.0
     with _LOCK:
         rows = list(_load_ledger().get("rows") or [])
     for row in rows:
         if (row.get("user_id") or "").lower() != email:
+            continue
+        if workspace_id is not None:
+            if row.get("workspace_id") != workspace_id:
+                continue
+        elif row.get("workspace_id"):
             continue
         kind = row.get("kind")
         if kind not in ("charge", "reserve", "release"):
@@ -587,6 +630,54 @@ def _used_in_window(email: str, start: datetime, end: datetime, now: datetime | 
         minutes = float(row.get("minutes") or 0)
         total += minutes if kind in ("charge", "reserve") else -minutes
     return round(max(0.0, total), 2)
+
+
+def _used_in_window_for_member(workspace_id: str, member_email: str,
+                               start: datetime, end: datetime) -> float:
+    """One member's minutes inside one workspace and window: charge
+    + reserve - release, filtered to rows tagged with this workspace
+    AND this member. Used for per-member caps (§4.3)."""
+    return _used_in_window(member_email, start, end, workspace_id=workspace_id)
+
+
+def _used_in_window_workspace(workspace_id: str, start: datetime,
+                              end: datetime) -> float:
+    """The whole workspace's minutes inside a window: charge +
+    reserve - release over ALL members' rows tagged with this
+    workspace. Used for the shared pool (§4.1)."""
+    total = 0.0
+    with _LOCK:
+        rows = list(_load_ledger().get("rows") or [])
+    for row in rows:
+        if row.get("workspace_id") != workspace_id:
+            continue
+        kind = row.get("kind")
+        if kind not in ("charge", "reserve", "release"):
+            continue
+        created = _parse_iso(row.get("created_at"))
+        if created is None or not (start <= created < end):
+            continue
+        minutes = float(row.get("minutes") or 0)
+        total += minutes if kind in ("charge", "reserve") else -minutes
+    return round(max(0.0, total), 2)
+
+
+def _personal_used(email: str, start: datetime, end: datetime) -> float:
+    """A user's PERSONAL minutes inside a window: untagged (legacy)
+    rows plus rows tagged with their own personal workspace. Team
+    workspace rows never count here — the personal shape is the
+    caller's personal workspace (§4.5)."""
+    total = _used_in_window(email, start, end)
+    try:
+        from . import workspaces as workspaces_mod
+
+        personal_id = workspaces_mod.personal_workspace_id_for(email)
+    except Exception:
+        personal_id = None
+    if personal_id:
+        total = round(total + _used_in_window(email, start, end,
+                                              workspace_id=personal_id), 2)
+    return total
 
 
 def _reserve_settled(reserve_id: str) -> bool:
@@ -631,24 +722,39 @@ def topup_available(email: str, now_ts: float | None = None) -> float:
     return topups_mod.total_extra_minutes(email)
 
 
-def grant_topup(email: str, minutes: float, expires_at: int, reason: str = "") -> dict:
+def grant_topup(email: str, minutes: float, expires_at: int, reason: str = "",
+                workspace_id: str | None = None, source: str = "topup") -> dict:
     """Admin/test helper: grant top-up minutes as a minute_bucket
-    (Task 3). Returns the new balance."""
+    (Task 3). With workspace_id the minutes land in the workspace
+    bucket (owner key "ws:{workspace_id}") instead of the user's.
+    `source` is "topup" for purchases/grants and "admin_grant" for
+    platform-admin workspace grants. Returns the new balance."""
     email = (email or "").strip().lower()
     minutes = round(float(minutes), 2)
     if minutes <= 0:
         raise ValueError("A top-up must grant more than 0 minutes.")
     if int(expires_at) <= int(time.time()):
         raise ValueError("A top-up needs a future expiry.")
-    topups_mod.create_bucket(email, "topup", minutes, int(expires_at), reason=reason)
+    bucket_owner = f"ws:{workspace_id}" if workspace_id else email
+    topups_mod.create_bucket(bucket_owner, source, minutes, int(expires_at), reason=reason)
     with _LOCK:
         ledger = _load_ledger()
         ledger.setdefault("rows", []).append({
             "id": f"top_{uuid.uuid4().hex[:12]}", "user_id": email, "project_id": None,
             "job_id": None, "minutes": minutes, "kind": "topup_grant",
-            "created_at": _now_iso(), "ref": None})
+            "created_at": _now_iso(), "ref": None,
+            "workspace_id": workspace_id, "member_email": email})
         _save_json(LEDGER_PATH, ledger)
+    if workspace_id:
+        return {"user_id": email, "workspace_id": workspace_id,
+                "topup_minutes": topups_mod.total_extra_minutes(bucket_owner)}
     return {"user_id": email, "topup_minutes": topup_available(email)}
+
+
+def _fmt_minutes(value: float) -> str:
+    """'20' for whole minutes, '12.5' otherwise — the numbers users see."""
+    value = round(float(value), 2)
+    return str(int(value)) if float(value).is_integer() else str(value)
 
 
 def _deduct_topup_locked(email: str, minutes: float) -> tuple[list[dict], float]:
@@ -687,7 +793,8 @@ def _exceeds_fix(email: str) -> tuple[str, str]:
 
 
 def check_and_reserve(email: str, project_id: str | None, minutes: float,
-                      now: datetime | None = None) -> dict:
+                      now: datetime | None = None,
+                      workspace_id: str | None = None) -> dict:
     """Check-then-reserve under one lock, so two jobs starting at
     once cannot overspend the same limit. Weekly-only: the ONLY
     minute limit is the weekly limit (plan or override, with the
@@ -695,18 +802,59 @@ def check_and_reserve(email: str, project_id: str | None, minutes: float,
     allowance). Raises LimitError (WEEKLY_LIMIT, with the actual
     reset date/time + action) when the weekly limit plus top-up
     cannot cover `minutes`. Returns
-    {reserve_id, minutes, topup_used}."""
+    {reserve_id, minutes, topup_used}.
+
+    With workspace_id the check runs against the WORKSPACE pool
+    (§4.1): the OWNER's weekly limit on the OWNER's billing-anchored
+    week/timezone, and the shortfall draws from the workspace
+    buckets (owner key "ws:{workspace_id}") — personal buckets are
+    never spendable inside a workspace. The per-member cap is
+    checked BEFORE the pool check (§4.3) and raises MEMBER_CAP_LIMIT.
+    The reserve row carries workspace_id + member_email so charge /
+    release rows can copy them."""
     email = (email or "").strip().lower()
     minutes = round(float(minutes), 2)
     now = now or datetime.now(timezone.utc)
     with _LOCK:
         from . import subscriptions as subscriptions_mod
 
-        plan = subscriptions_mod.effective_plan(email)
-        tz_name = get_timezone(email)
-        week_start, week_end = billing_week_window(email, tz_name, now)
-        used_week = _used_in_window(email, week_start, week_end)
-        weekly_limit = effective_weekly_limit(email, plan, week_start, tz_name, now)
+        if workspace_id:
+            from . import workspaces as workspaces_mod
+
+            ws = workspaces_mod.get_workspace(workspace_id)
+            if ws is None:
+                raise ValueError(f"Unknown workspace: {workspace_id}.")
+            owner_email = ws["owner_email"]
+            plan = subscriptions_mod.effective_plan(owner_email)
+            tz_name = get_timezone(owner_email)
+            week_start, week_end = billing_week_window(owner_email, tz_name, now)
+            # Cap check BEFORE pool check (§4.3).
+            member = workspaces_mod.get_member(workspace_id, email)
+            cap = (member or {}).get("cap_minutes")
+            if cap is not None:
+                cap_used = _used_in_window_for_member(
+                    workspace_id, email, week_start, week_end)
+                if cap_used + minutes > float(cap) + 1e-9:
+                    raise LimitError(
+                        "MEMBER_CAP_LIMIT",
+                        f"You have used {_fmt_minutes(cap_used)} of your "
+                        f"{_fmt_minutes(float(cap))} minutes for this week in "
+                        f"this workspace. Your weekly allowance renews on "
+                        f"{_fmt_reset_date(week_end, tz_name)}. Ask a workspace "
+                        f"admin to raise your allowance.",
+                        resets_at=week_end.isoformat(), action=None)
+            used_week = _used_in_window_workspace(workspace_id, week_start, week_end)
+            weekly_limit = effective_weekly_limit(owner_email, plan, week_start, tz_name, now)
+            bucket_owner = f"ws:{workspace_id}"
+            topup_owner = owner_email
+        else:
+            plan = subscriptions_mod.effective_plan(email)
+            tz_name = get_timezone(email)
+            week_start, week_end = billing_week_window(email, tz_name, now)
+            used_week = _personal_used(email, week_start, week_end)
+            weekly_limit = effective_weekly_limit(email, plan, week_start, tz_name, now)
+            bucket_owner = email
+            topup_owner = email
         remaining = None if weekly_limit is None else round(float(weekly_limit) - used_week, 2)
         # The weekly limit covers `remaining` minutes of this job;
         # any excess comes out of the top-up pool first — only when
@@ -721,7 +869,7 @@ def check_and_reserve(email: str, project_id: str | None, minutes: float,
             # overage (minutes - remaining would double-count the
             # minutes already used).
             shortfall = round(minutes - max(remaining, 0.0), 2)
-            if topup_available(email) + 1e-9 < shortfall:
+            if topup_available(bucket_owner) + 1e-9 < shortfall:
                 # A video longer than the WHOLE weekly allowance
                 # can never fit in that window, however fresh it
                 # is — this happens with old data or an override
@@ -730,7 +878,7 @@ def check_and_reserve(email: str, project_id: str | None, minutes: float,
                 # error names the real fixes instead (resets_at
                 # is deliberately None here).
                 if weekly_limit is not None and minutes > float(weekly_limit) + 1e-9:
-                    fix, action = _exceeds_fix(email)
+                    fix, action = _exceeds_fix(topup_owner)
                     raise LimitError(
                         "VIDEO_EXCEEDS_WEEKLY_LIMIT",
                         f"This video is {math.ceil(minutes)} minutes — longer than "
@@ -742,20 +890,22 @@ def check_and_reserve(email: str, project_id: str | None, minutes: float,
                     f"Weekly limit reached. Resets {_fmt_reset_date(week_end, tz_name)}, "
                     f"in {_human_delta(week_end, now)}.",
                     resets_at=week_end.isoformat(), action="upgrade")
-            bucket_allocations, topup_used = _deduct_topup_locked(email, shortfall)
+            bucket_allocations, topup_used = _deduct_topup_locked(bucket_owner, shortfall)
         reserve_id = f"ulr_{uuid.uuid4().hex[:12]}"
         ledger = _load_ledger()
         ledger.setdefault("rows", []).append({
             "id": reserve_id, "user_id": email, "project_id": project_id,
             "job_id": None, "minutes": minutes, "kind": "reserve",
             "created_at": _now_iso(), "ref": None,
-            "bucket_allocations": bucket_allocations})
+            "bucket_allocations": bucket_allocations,
+            "workspace_id": workspace_id, "member_email": email})
         if topup_used > 0:
             ledger["rows"].append({
                 "id": f"ult_{uuid.uuid4().hex[:12]}", "user_id": email,
                 "project_id": project_id, "job_id": None, "minutes": topup_used,
                 "kind": "topup_use", "created_at": _now_iso(), "ref": reserve_id,
-                "bucket_allocations": bucket_allocations})
+                "bucket_allocations": bucket_allocations,
+                "workspace_id": workspace_id, "member_email": email})
         _save_json(LEDGER_PATH, ledger)
         return {"reserve_id": reserve_id, "minutes": minutes, "topup_used": round(topup_used, 2)}
 
@@ -792,10 +942,17 @@ def charge_reserve(reserve_id: str, actual_minutes: float) -> bool:
         topup_held = round(sum(float(a.get("minutes") or 0) for a in allocations), 2)
         plan_held = round(held - topup_held, 2)
         now_iso = _now_iso()
+        # Workspace tagging propagates from the reserve row: the
+        # charge/release rows carry the same workspace_id +
+        # member_email, so pool and cap accounting see the settled
+        # minutes exactly where the reserve saw them.
+        ws_id = reserve.get("workspace_id")
+        member_email = reserve.get("member_email") or reserve.get("user_id")
         ledger.setdefault("rows", []).append({
             "id": f"ulx_{uuid.uuid4().hex[:12]}", "user_id": reserve.get("user_id"),
             "project_id": reserve.get("project_id"), "job_id": reserve.get("job_id"),
-            "minutes": held, "kind": "release", "created_at": now_iso, "ref": reserve_id})
+            "minutes": held, "kind": "release", "created_at": now_iso, "ref": reserve_id,
+            "workspace_id": ws_id, "member_email": member_email})
         if actual_minutes > 0:
             # Plan allowance first, then buckets, in allocation order.
             plan_charge = round(min(actual_minutes, plan_held), 2)
@@ -805,7 +962,8 @@ def charge_reserve(reserve_id: str, actual_minutes: float) -> bool:
                     "id": f"ulc_{uuid.uuid4().hex[:12]}", "user_id": reserve.get("user_id"),
                     "project_id": reserve.get("project_id"), "job_id": reserve.get("job_id"),
                     "minutes": plan_charge, "kind": "charge", "created_at": now_iso,
-                    "ref": reserve_id, "bucket_id": None})
+                    "ref": reserve_id, "bucket_id": None,
+                    "workspace_id": ws_id, "member_email": member_email})
             remaining_bucket = bucket_charge
             for alloc in allocations:
                 if remaining_bucket <= 0:
@@ -817,7 +975,8 @@ def charge_reserve(reserve_id: str, actual_minutes: float) -> bool:
                     "id": f"ulc_{uuid.uuid4().hex[:12]}", "user_id": reserve.get("user_id"),
                     "project_id": reserve.get("project_id"), "job_id": reserve.get("job_id"),
                     "minutes": take, "kind": "charge", "created_at": now_iso,
-                    "ref": reserve_id, "bucket_id": alloc.get("bucket_id")})
+                    "ref": reserve_id, "bucket_id": alloc.get("bucket_id"),
+                    "workspace_id": ws_id, "member_email": member_email})
                 remaining_bucket = round(remaining_bucket - take, 2)
             # Unspent bucket minutes go back, last allocation first.
             unspent = round(topup_held - bucket_charge, 2)
@@ -853,7 +1012,9 @@ def release_reserve(reserve_id: str) -> bool:
         ledger.setdefault("rows", []).append({
             "id": f"ulx_{uuid.uuid4().hex[:12]}", "user_id": reserve.get("user_id"),
             "project_id": reserve.get("project_id"), "job_id": reserve.get("job_id"),
-            "minutes": held, "kind": "release", "created_at": _now_iso(), "ref": reserve_id})
+            "minutes": held, "kind": "release", "created_at": _now_iso(), "ref": reserve_id,
+            "workspace_id": reserve.get("workspace_id"),
+            "member_email": reserve.get("member_email") or reserve.get("user_id")})
         _save_json(LEDGER_PATH, ledger)
         if allocations:
             # Back to the SAME buckets the reserve drew from.
@@ -880,20 +1041,74 @@ def settle_job(job_id: str, success: bool, actual_minutes: float | None = None) 
     return release_reserve(reserve["id"])
 
 
-def get_usage(email: str, now: datetime | None = None) -> dict:
+def get_usage(email: str, now: datetime | None = None,
+              workspace_id: str | None = None) -> dict:
     """The GET /api/usage shape — weekly-only. Storage is computed
     live from disk (storage_usage) — never a cached counter. The
     weekly limit shown is the snapshot-aware limit for the current
-    week (a mid-week downgrade does not cut it until the reset)."""
+    week (a mid-week downgrade does not cut it until the reset).
+    With workspace_id the §4.5 workspace shape is returned instead:
+    the OWNER's pool/week/timezone, workspace buckets only, live
+    workspace storage, and one row per member (the rows sum to
+    weekly.used). Without it the current personal shape is returned
+    byte-for-byte."""
     email = (email or "").strip().lower()
     now = now or datetime.now(timezone.utc)
     ensure_weekly_only_migration()
     from . import subscriptions as subscriptions_mod
 
+    if workspace_id is not None:
+        from . import workspaces as workspaces_mod
+
+        ws = workspaces_mod.get_workspace(workspace_id)
+        if ws is None:
+            raise ValueError(f"Unknown workspace: {workspace_id}.")
+        owner = ws["owner_email"]
+        plan = subscriptions_mod.effective_plan(owner)
+        tz_name = get_timezone(owner)
+        week_start, week_end = billing_week_window(owner, tz_name, now)
+        used_week = _used_in_window_workspace(workspace_id, week_start, week_end)
+        weekly_limit = effective_weekly_limit(owner, plan, week_start, tz_name, now)
+        try:
+            from . import storage_usage as storage_usage_mod
+
+            storage = storage_usage_mod.compute_workspace_usage(workspace_id, plan)
+            storage_block = {"used_bytes": int(storage["usage_bytes"]),
+                             "limit_bytes": int(storage["limit_bytes"])}
+        except Exception:
+            storage_block = {"used_bytes": 0,
+                             "limit_bytes": int(getattr(plan, "storage_gb", 0) or 0) * 1024 ** 3}
+        buckets = topups_mod.list_buckets(f"ws:{workspace_id}")
+        extra_minutes = round(sum(float(b.get("minutes_remaining") or 0) for b in buckets), 2)
+        members = []
+        for member in workspaces_mod.list_members(workspace_id):
+            m_email = member.get("email") or ""
+            m_used = _used_in_window_for_member(workspace_id, m_email, week_start, week_end)
+            cap = member.get("cap_minutes")
+            members.append({
+                "email": m_email,
+                "role": member.get("role"),
+                "used": m_used,
+                "cap_minutes": cap,
+                "cap_remaining": (None if cap is None
+                                  else round(max(0.0, float(cap) - m_used), 2)),
+            })
+        return {
+            "workspace_id": workspace_id,
+            "workspace_name": ws.get("name"),
+            "timezone": tz_name,
+            "weekly": {"used": used_week, "limit": weekly_limit,
+                       "resets_at": week_end.isoformat()},
+            "topup_minutes": extra_minutes,
+            "extra_minutes": extra_minutes,
+            "buckets": buckets,
+            "storage": storage_block,
+            "members": members,
+        }
     plan = subscriptions_mod.effective_plan(email)
     tz_name = get_timezone(email)
     week_start, week_end = billing_week_window(email, tz_name, now)
-    used_week = _used_in_window(email, week_start, week_end)
+    used_week = _personal_used(email, week_start, week_end)
     weekly_limit = effective_weekly_limit(email, plan, week_start, tz_name, now)
     try:
         from . import storage_usage as storage_usage_mod
@@ -1151,15 +1366,43 @@ def _inflight_renders(email: str, tz_name: str, now: datetime | None = None) -> 
 def _running_jobs_for(email: str) -> list[dict]:
     """Non-terminal analyze/render/trim/combine jobs for a user
     (progress store). A job counts as occupying a slot while it is
-    not done/failed/cancelled — queued jobs wait in the same queue."""
+    not done/failed/cancelled — queued jobs wait in the same queue.
+
+    RESTART RULE (same as progress.active_job_for): a job only
+    counts when it is in the LIVE in-memory queue (pending or
+    running in a worker). Jobs are reloaded from jobs.json on
+    restart but the queue itself is in-memory and starts empty, so
+    a job interrupted by a restart is never picked up again — yet
+    it sits non-terminal in the store forever. Counting those
+    stale jobs here permanently consumed the user's concurrency
+    slots: with safety_max_concurrent_jobs 1 and MAX_QUEUED_JOBS 5,
+    six stale jobs made EVERY later render 429 CONCURRENT forever
+    (found by the glitch-hunt neighbour re-runs: the shared test
+    user had 8 stale non-terminal jobs in backend/data/jobs.json
+    and could not render at all). A paused waiting_for_pro job is
+    likewise not running anything, so it does not occupy a slot
+    while it waits — the sweeper re-enqueues it when Pro returns.
+    This is deliberately read-only: nothing here rewrites the
+    stored job. When the live queue cannot be read, fall back to
+    the status-only check (a live job must never slip past the
+    cap because of a lookup failure)."""
     from . import progress as progress_mod
 
+    try:
+        from . import queue as queue_mod
+
+        live = queue_mod.queue_status()
+        live_ids = set(live.get("pending_job_ids") or []) | set(live.get("active_job_ids") or [])
+    except Exception:  # noqa: BLE001 — queue state must never weaken the cap
+        live_ids = None
     jobs = []
     for job in list(progress_mod.JOBS.values()):
         if (job.get("user_email") or "").lower() != email:
             continue
         if (job.get("status") or "") in ("done", "failed", "cancelled"):
             continue
+        if live_ids is not None and job.get("id") not in live_ids:
+            continue  # stale: interrupted by a restart, never re-enqueued
         if (job.get("kind") or "") in ("analyze", "render", "trim", "combine"):
             jobs.append(job)
     return jobs
@@ -1167,7 +1410,8 @@ def _running_jobs_for(email: str) -> list[dict]:
 
 def check_render_safety(email: str, project_id: str | None, new_clips: list[dict],
                         caption_only: bool = False, crop_only: bool = False,
-                        now: datetime | None = None) -> dict:
+                        now: datetime | None = None, plan=None,
+                        limits_email: str | None = None) -> dict:
     """All fair-use checks before a render/re-render is accepted.
     Raises LimitError on a hard block (each block is logged to
     safety_events.json). When the user's concurrent slots are full
@@ -1177,14 +1421,23 @@ def check_render_safety(email: str, project_id: str | None, new_clips: list[dict
     caption_only / crop_only never re-run transcription (render
     never transcribes; analyze skips the reserve when a transcript
     already exists) — they are accepted here for the record and do
-    not change the caps applied."""
+    not change the caps applied.
+
+    Plan values come from `plan` / `limits_email` when given (a
+    workspace render resolves both from the workspace OWNER); the
+    per-day clip/render counts are always the ACTING member's
+    (email), so one member cannot spend another member's daily
+    caps."""
     email = (email or "").strip().lower()
     now = now or datetime.now(timezone.utc)
     with _LOCK:
         from . import subscriptions as subscriptions_mod
 
-        plan = subscriptions_mod.effective_plan(email)
-        limits = effective_limits(email, plan)
+        if plan is not None or limits_email is not None:
+            limits = effective_limits(limits_email or email, plan)
+        else:
+            plan = subscriptions_mod.effective_plan(email)
+            limits = effective_limits(email, plan)
         tz_name = get_timezone(email)
         _day_start, day_end = day_window(tz_name, now)
         new_titles = [(c.get("title") or "").strip() for c in (new_clips or [])]
@@ -1428,7 +1681,8 @@ def run_abuse_checks(email: str) -> list[dict]:
 
 # --- analyze accept helper (Task 1.3) ---------------------------------------
 
-def check_and_reserve_for_analyze(email: str, project: dict, now: datetime | None = None) -> dict | None:
+def check_and_reserve_for_analyze(email: str, project: dict, now: datetime | None = None,
+                                  workspace_id: str | None = None) -> dict | None:
     """The analyze accept-path gate. Returns the reserve dict, or
     None when no transcription minutes are charged:
     - a job is already running for this project (trigger_analysis
@@ -1437,13 +1691,28 @@ def check_and_reserve_for_analyze(email: str, project: dict, now: datetime | Non
       does not re-run transcription, so it charges nothing).
     Raises LimitError for VIDEO_TOO_LONG / STORAGE_FULL / weekly
     blocks. Storage + video-length checks run even when no reserve
-    is needed (a too-long video is still refused)."""
+    is needed (a too-long video is still refused). With a workspace
+    (read from the project when not passed), the video-length and
+    storage gates resolve their plan from the OWNER, and the reserve
+    is workspace-scoped."""
     email = (email or "").strip().lower()
     now = now or datetime.now(timezone.utc)
     from . import progress as progress_mod
     from . import subscriptions as subscriptions_mod
 
-    plan = subscriptions_mod.effective_plan(email)
+    if workspace_id is None:
+        workspace_id = project.get("workspace_id")
+    if workspace_id:
+        from . import workspaces as workspaces_mod
+
+        ws = workspaces_mod.get_workspace(workspace_id)
+        if ws is None:
+            raise ValueError(f"Unknown workspace: {workspace_id}.")
+        owner_email = ws["owner_email"]
+        plan = subscriptions_mod.effective_plan(owner_email)
+    else:
+        owner_email = email
+        plan = subscriptions_mod.effective_plan(email)
     duration_sec = float(project.get("duration_sec") or 0)
     minutes = round(duration_sec / 60, 2) if duration_sec > 0 else 0.0
     # Video too long for the plan (checked first — it is a property
@@ -1460,7 +1729,10 @@ def check_and_reserve_for_analyze(email: str, project: dict, now: datetime | Non
     try:
         from . import storage_usage as storage_usage_mod
 
-        usage = storage_usage_mod.compute_usage(email, plan)
+        if workspace_id:
+            usage = storage_usage_mod.compute_workspace_usage(workspace_id, plan)
+        else:
+            usage = storage_usage_mod.compute_usage(email, plan)
         if usage["over_quota"]:
             raise LimitError(
                 "STORAGE_FULL",
@@ -1485,4 +1757,5 @@ def check_and_reserve_for_analyze(email: str, project: dict, now: datetime | Non
         pass
     if minutes <= 0:
         return None
-    return check_and_reserve(email, project.get("id"), minutes, now=now)
+    return check_and_reserve(email, project.get("id"), minutes, now=now,
+                             workspace_id=workspace_id)

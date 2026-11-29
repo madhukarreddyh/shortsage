@@ -176,7 +176,7 @@ export default function LiveWatchPage() {
           />
           <p className="mt-4 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-2 text-sm text-amber-200">{LIVE_WATCH_WARNING}</p>
           <label className="mt-3 flex items-start gap-2 text-sm">
-            <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} className="mt-0.5 accent-[var(--ss-ember)]" />
+            <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} className="mt-0.5 accent-[var(--ss-accent)]" />
             <span>I understand — I will only post clips I have the right to use.</span>
           </label>
           <div className="mt-4 grid grid-cols-2 gap-4">
@@ -199,7 +199,7 @@ export default function LiveWatchPage() {
           </button>
           {mode === 'auto_cut' && (
             <label className="mt-3 flex items-start gap-2 text-sm">
-              <input type="checkbox" checked={autoPublish} onChange={(e) => setAutoPublish(e.target.checked)} className="mt-0.5 accent-[var(--ss-ember)]" />
+              <input type="checkbox" checked={autoPublish} onChange={(e) => setAutoPublish(e.target.checked)} className="mt-0.5 accent-[var(--ss-accent)]" />
               <span>Auto-publish cuts to my YouTube channel (private). Only applies when this stream is on my connected channel — other people&apos;s streams stay drafts-only. Max 3 per watch.</span>
             </label>
           )}

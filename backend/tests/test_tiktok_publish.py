@@ -150,10 +150,16 @@ def wait_job(job_id, want="done", timeout=300):
     return {}
 
 
-def wait_project_ready(pid, timeout=180):
+def wait_project_ready(pid, timeout=180, headers=None):
+    # The poll must run as the PROJECT OWNER: since Phase 7 the
+    # project read is owner/member-only, so the suite's default
+    # test@shortsage.dev identity gets 403 for a project uploaded
+    # as tiktok@test.com and the poll never sees "ready" (this
+    # failed as api-project-ready after Phase 7 landed; the app
+    # gate is correct — the poller was wrong).
     t0 = time.time()
     while time.time() - t0 < timeout:
-        code, body = req("GET", f"/api/projects/{pid}")
+        code, body = req("GET", f"/api/projects/{pid}", headers=headers)
         if body.get("status") == "ready":
             return True
         time.sleep(2)
@@ -527,7 +533,7 @@ def main():
             check("api-upload-202", code == 202, f"{code} {up}")
             pid = (up.get("project") or {}).get("id", "")
             check("api-upload-has-project", bool(pid), json.dumps(up)[:200])
-            check("api-project-ready", wait_project_ready(pid), pid)
+            check("api-project-ready", wait_project_ready(pid, headers={"X-User-Email": "tiktok@test.com"}), pid)
             code, an = req("POST", f"/api/projects/{pid}/analyze", headers={"X-User-Email": "tiktok@test.com"})
             check("api-analyze-202", code == 202, f"{code} {an}")
             job = wait_job((an.get("job") or {}).get("id", ""))

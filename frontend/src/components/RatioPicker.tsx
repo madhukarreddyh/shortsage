@@ -72,12 +72,12 @@ export default function RatioPicker({
                   ? 'border-brand bg-brand-soft'
                   : locked
                     ? 'cursor-not-allowed border-[var(--ss-line)] bg-[var(--ss-surface)] opacity-60'
-                    : 'border-[var(--ss-line)] bg-[var(--ss-surface)] hover:border-[var(--ss-ember)]'
+                    : 'border-[var(--ss-line)] bg-[var(--ss-surface)] hover:border-[var(--ss-accent)]'
               }`}
             >
               <span
                 aria-hidden="true"
-                className={`rounded-sm border-2 ${active ? 'border-[var(--ss-ember)] bg-[var(--ss-ember-soft)]' : 'border-[var(--ss-faint)] bg-[var(--ss-raised)]'}`}
+                className={`rounded-sm border-2 ${active ? 'border-[var(--ss-accent)] bg-[var(--ss-accent-soft)]' : 'border-[var(--ss-faint)] bg-[var(--ss-raised)]'}`}
                 style={{ width: boxW, height: boxH }}
               />
               <span className="text-sm font-semibold">{r.id}{r.is_default ? ' · default' : ''}</span>

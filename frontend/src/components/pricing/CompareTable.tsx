@@ -61,7 +61,7 @@ function buildSections(plans: Plan[]): Section[] {
     {
       title: 'Captions',
       rows: [
-        { label: 'Hindi, Telugu & English captions', values: col((p) => (captionLine(p) === 'English captions' ? text('English only') : check)) },
+        { label: 'Captions in every language', values: col(() => check) },
         // Caption editing, SRT download and translation are
         // per-plan server flags (caption_editing, srt_download,
         // translation_enabled) — the table follows the plan record.
@@ -105,7 +105,7 @@ function buildSections(plans: Plan[]): Section[] {
       rows: [
         // Team seats / API are not built yet (no server flag says
         // they are) — Business shows "Coming soon".
-        { label: 'Team seats', values: col((p) => (p.pricing_mode === 'contact' ? soon : text(p.seats > 1 ? `${p.seats} seats` : '1 seat'))) },
+        { label: 'Team seats', values: col((p) => (p.pricing_mode === 'contact' ? soon : text(p.seats === null ? 'Unlimited seats' : p.seats > 1 ? `${p.seats} seats` : '1 seat'))) },
         { label: 'API access', values: col((p) => (p.pricing_mode === 'contact' ? soon : dash)) },
       ],
     },
@@ -152,8 +152,8 @@ export default function CompareTable({ plans }: { plans: Plan[] }) {
             role="tab"
             aria-selected={mobilePlan === i}
             onClick={() => setMobilePlan(i)}
-            className={`rounded-lg px-4 py-2 text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-[color:var(--ss-ember)] ${
-              mobilePlan === i ? 'bg-[color:var(--ss-ember)] text-white' : 'text-muted border border-[color:var(--ss-line-strong)]'
+            className={`rounded-lg px-4 py-2 text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-[color:var(--ss-accent)] ${
+              mobilePlan === i ? 'bg-[color:var(--ss-accent)] text-white' : 'text-muted border border-[color:var(--ss-line-strong)]'
             }`}
           >
             {p.name}
@@ -167,7 +167,7 @@ export default function CompareTable({ plans }: { plans: Plan[] }) {
             <div key={section.title} className="border-t border-[color:var(--ss-line)] first:border-t-0">
               <button
                 type="button"
-                className="flex w-full items-center justify-between py-3 text-left focus-visible:outline-2 focus-visible:outline-[color:var(--ss-ember)]"
+                className="flex w-full items-center justify-between py-3 text-left focus-visible:outline-2 focus-visible:outline-[color:var(--ss-accent)]"
                 aria-expanded={open[section.title] ?? false}
                 onClick={() => setOpen((o) => ({ ...o, [section.title]: !(o[section.title] ?? false) }))}
               >
@@ -209,7 +209,7 @@ export default function CompareTable({ plans }: { plans: Plan[] }) {
                 <td colSpan={ordered.length + 1} className="pt-5">
                   <button
                     type="button"
-                    className="flex items-center gap-2 text-sm font-semibold focus-visible:outline-2 focus-visible:outline-[color:var(--ss-ember)]"
+                    className="flex items-center gap-2 text-sm font-semibold focus-visible:outline-2 focus-visible:outline-[color:var(--ss-accent)]"
                     aria-expanded={open[section.title] ?? false}
                     onClick={() => setOpen((o) => ({ ...o, [section.title]: !(o[section.title] ?? false) }))}
                   >

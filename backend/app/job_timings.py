@@ -68,6 +68,9 @@ STAGES = (
     "clip_render",
     "validation",
     "upload",
+    # Smart reframe (Phase 4): the framing analysis is timed as its
+    # own stage so its seconds stay visible separately from renders.
+    "reframe_analysis",
 )
 
 DEFAULT_SETTINGS = {

@@ -41,8 +41,9 @@ PAYMENTS_AUDIT_PATH = DATA_DIR / "payments_audit.log"
 CREDITS_AUDIT_PATH = DATA_DIR / "credits_audit.log"
 COUNTRY_AUDIT_PATH = DATA_DIR / "country_audit.log"
 DEVICE_AUDIT_PATH = DATA_DIR / "device_audit.log"
+WORKSPACES_AUDIT_PATH = DATA_DIR / "workspaces_audit.log"
 
-SOURCES = ("admin", "payments", "credits", "country", "devices")
+SOURCES = ("admin", "payments", "credits", "country", "devices", "workspaces")
 MAX_LIMIT = 200
 
 
@@ -138,5 +139,15 @@ def list_combined(limit: int = 100, source: str | None = None) -> list[dict]:
         entries.extend(_normalise("country", r) for r in _read_jsonl(COUNTRY_AUDIT_PATH))
     if "devices" in wanted:
         entries.extend(_normalise("devices", r) for r in _read_jsonl(DEVICE_AUDIT_PATH))
+    if "workspaces" in wanted:
+        # Workspace events live in workspaces_audit.log (written by
+        # workspaces.py under SHORTSAGE_WORKSPACES_DATA_DIR). In
+        # tests both dirs point at the same temp dir; the rows carry
+        # a workspace_id, which _normalise keeps via the extra key
+        # below.
+        for r in _read_jsonl(WORKSPACES_AUDIT_PATH):
+            row = _normalise("workspaces", r)
+            row["workspace_id"] = r.get("workspace_id")
+            entries.append(row)
     entries.sort(key=lambda e: e["ts"], reverse=True)
     return entries[:limit]

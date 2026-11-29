@@ -196,7 +196,7 @@ export default function AdminBetaFeaturesPage() {
                       {feature.status === 'released' ? (
                         <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">Released to all</span>
                       ) : (
-                        <span className="rounded-full bg-[var(--ss-ember-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--ss-ember)]">Beta</span>
+                        <span className="rounded-full bg-[var(--ss-accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--ss-accent-text)]">Beta</span>
                       )}
                       <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${feature.enabled ? 'bg-emerald-500/20 text-emerald-300' : 'bg-white/10 text-[var(--ss-muted)]'}`}>
                         {feature.enabled ? 'Enabled' : 'Disabled'}

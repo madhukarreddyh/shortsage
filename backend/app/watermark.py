@@ -87,6 +87,15 @@ _DATA_DIR_ENV = os.environ.get("SHORTSAGE_WATERMARK_DATA_DIR")
 DATA_DIR = Path(_DATA_DIR_ENV) if _DATA_DIR_ENV else Path(__file__).resolve().parent.parent / "data"
 WATERMARK_PATH = DATA_DIR / "watermark.json"
 
+# Default ShortSage watermark logo (user-supplied lockup, 2026-11-24):
+# the play-mark + "Shortsage" text, Gemini sparkle removed, upscaled
+# 2x, black background removed to a real alpha channel. Shipped in
+# the repo so a fresh deploy (no watermark.json yet) already carries
+# the mark; the admin can still replace it via logo_url/logo_key.
+DEFAULT_LOGO_PATH = str(
+    Path(__file__).resolve().parent / "assets" / "shortsage-watermark.png"
+)
+
 POSITIONS = ("top-left", "top-right", "bottom-left", "bottom-right")
 
 _SEED: dict = {
@@ -97,7 +106,7 @@ _SEED: dict = {
     "text_enabled": False,
     "logo_enabled": True,
     "text": "ShortSage",
-    "logo_url": "",
+    "logo_url": DEFAULT_LOGO_PATH,
     "logo_key": "",
     "text_position": "bottom-right",
     "logo_position": "top-left",

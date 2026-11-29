@@ -94,7 +94,7 @@ export default function AdminSafety() {
                   <button type="button" className="flex w-full flex-wrap items-center gap-3 text-left" onClick={() => setLimitFilter(limitFilter === key ? '' : key)} title="Tap to filter the events below">
                     <span className="w-44 shrink-0 truncate text-sm font-semibold">{key}</span>
                     <span className="h-2 min-w-0 flex-1 overflow-hidden rounded-lg bg-[var(--ss-line)]">
-                      <span className="block h-full rounded-lg bg-[var(--ss-ember)]" style={{ width: `${maxCount > 0 ? (count / maxCount) * 100 : 0}%` }} />
+                      <span className="block h-full rounded-lg bg-[var(--ss-accent)]" style={{ width: `${maxCount > 0 ? (count / maxCount) * 100 : 0}%` }} />
                     </span>
                     <span className="w-10 shrink-0 text-right text-sm tabular-nums">{count}</span>
                   </button>

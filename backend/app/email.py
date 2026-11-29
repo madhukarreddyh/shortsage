@@ -215,7 +215,56 @@ def send_email(to: str, subject: str, text_body: str, html_body: str | None = No
         server.login(user, password)
         server.send_message(msg)
     finally:
-        server.quit()
+        # quit() after a failed login raises SMTPServerDisconnected
+        # ("please run connect() first") and would MASK the real error
+        # (e.g. Gmail closing the connection on a bad password), so a
+        # failed quit must never replace the original exception.
+        try:
+            server.quit()
+        except Exception:
+            pass
+
+
+def send_workspace_invite_email(email: str, workspace_name: str, inviter_email: str,
+                                role: str, accept_url: str, expires_at) -> None:
+    """Invite email for a team workspace (Phase 7, spec §6.2). Sent
+    via send_email() — same SMTP settings as the verification and
+    reset emails. No provider names, no emojis. Raises on failure;
+    the caller records the outcome honestly and never lets a failed
+    email break the invite creation (201 with email_sent: false)."""
+    from datetime import datetime as _dt
+
+    if isinstance(expires_at, str):
+        try:
+            parsed = _dt.fromisoformat(expires_at.replace("Z", "+00:00"))
+            expiry_date = parsed.strftime("%d %B %Y")
+        except ValueError:
+            expiry_date = str(expires_at)
+    elif expires_at is not None:
+        expiry_date = str(expires_at)
+    else:
+        expiry_date = ""
+    subject = f"You are invited to join {workspace_name} on ShortSage"
+    text_body = (
+        f"{inviter_email} invited you to join the workspace "
+        f'"{workspace_name}" on ShortSage as {role}.\n\n'
+        "Use this link to accept. The link works once and expires on "
+        f"{expiry_date}.\n\n"
+        f"{accept_url}\n\n"
+        "If you do not have a ShortSage account yet, create one first "
+        "with this same email address, then use the link. If you were "
+        "not expecting this invite, ignore this email.\n"
+    )
+    html_body = (
+        f"<html><body><p>{inviter_email} invited you to join the workspace "
+        f'"{workspace_name}" on ShortSage as {role}.</p>'
+        f"<p>Use this link to accept. The link works once and expires on {expiry_date}.</p>"
+        f'<p><a href="{accept_url}">Accept the invite</a></p>'
+        "<p>If you do not have a ShortSage account yet, create one first "
+        "with this same email address, then use the link. If you were "
+        "not expecting this invite, ignore this email.</p></body></html>"
+    )
+    send_email(email, subject, text_body, html_body)
 
 
 def send_verification_email(email: str, token: str) -> None:
@@ -251,7 +300,12 @@ def send_verification_email(email: str, token: str) -> None:
         server.login(user, password)
         server.send_message(msg)
     finally:
-        server.quit()
+        # A failed quit() must never mask the real send/login error
+        # (SMTPServerDisconnected "please run connect() first").
+        try:
+            server.quit()
+        except Exception:
+            pass
 
 
 def send_reset_code_email(email: str, code: str) -> None:
@@ -288,7 +342,12 @@ def send_reset_code_email(email: str, code: str) -> None:
         server.login(user, password)
         server.send_message(msg)
     finally:
-        server.quit()
+        # A failed quit() must never mask the real send/login error
+        # (SMTPServerDisconnected "please run connect() first").
+        try:
+            server.quit()
+        except Exception:
+            pass
 
 
 def send_verification(email: str) -> tuple[bool, str]:

@@ -30,7 +30,7 @@ export default function AdminWatermark() {
   return (
     <AdminShell active="watermark" title="Watermark">
       <p className="mt-2 text-[var(--ss-muted)]">The watermark is burned into the video pixels at render time — never a player overlay. Text and logo are separate switches: turn either off without touching the other. The text is bold (Gemini style) and moves — it jumps to a different corner every 2 seconds with a slight drift, so no fixed crop or blur box can cover it. The logo stays fixed bottom-right, and two faint copies of the text scroll diagonally across the frame. Every clip also gets an invisible forensic code, so it can be traced to the account even if the visible marks are attacked. No watermark is 100% unremovable — but this makes removal impractical without visibly damaging the video.</p>
-      <p className="mt-2 text-sm text-[var(--ss-muted)]">Watermark is forced ON for Free and Creator (₹399 / $5.99), and OFF for Studio Pro and Business. Toggle it per plan in <a href="/handrika/plans" className="text-[var(--ss-ember)] underline">Plans</a> — a user can never turn their own watermark off.</p>
+      <p className="mt-2 text-sm text-[var(--ss-muted)]">Watermark is forced ON for Free and Creator (₹399 / $5.99), and OFF for Studio Pro and Business. Toggle it per plan in <a href="/handrika/plans" className="text-[var(--ss-accent-text)] underline">Plans</a> — a user can never turn their own watermark off.</p>
 
       <div className="card mt-6 p-5">
         {error && <p role="alert" className="mt-3 rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-300">{error}</p>}

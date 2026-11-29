@@ -1,8 +1,10 @@
 import { pageMeta } from '@/lib/seo';
+import SupportEmail from '@/components/SupportEmail';
+export const runtime = 'edge'; // Cloudflare Pages (next-on-pages): all non-static routes must run on the Edge Runtime.
 export const metadata = pageMeta({ title: 'Terms of Service | ShortSage', description: 'The terms for using ShortSage: your account, your content, connected accounts, plans, credits and acceptable use.', path: '/terms' });
 export default function Terms() {
   return (<div className="mx-auto max-w-3xl px-4 py-6 "><h1 className="page-title">Terms of Service</h1>
-  <p className="mt-2 text-sm text-[var(--ss-muted)]">Last updated: 22 November 2026</p>
+  <p className="mt-2 text-sm text-[var(--ss-muted)]">Last updated: 27 November 2026</p>
   <p className="mt-4 text-[var(--ss-muted)]">By creating a ShortSage account you agree to these terms. If you do not agree, do not create an account or use the service. You can explore the public pages (home, features, pricing, and these policy pages) without an account, but everything else — uploading, transcribing, rendering, and publishing — needs a signed-in account.</p>
 
   <h2 className="mt-8 section-title">The service</h2>
@@ -45,6 +47,12 @@ export default function Terms() {
   <h2 className="mt-8 section-title">Acceptable use</h2>
   <p className="text-[var(--ss-muted)]">Do not upload content that infringes copyright, is unlawful, or abuses the service — including attempts to bypass plan limits, access other users&apos; files, use automated tools to scrape the service, or create fake accounts to collect referral rewards. Accounts that abuse the service may be suspended or terminated, and their files may be deleted.</p>
 
+  <h2 className="mt-8 section-title">Temporary login locks</h2>
+  <p className="text-[var(--ss-muted)]">If you enter the wrong password too many times, your login is locked for a short time. The lock is always temporary — it is never permanent. It lifts on its own after a while, and resetting your password clears it straight away. A failed login is not a violation of these terms.</p>
+
+  <h2 className="mt-8 section-title">Suspensions, bans and appeals</h2>
+  <p className="text-[var(--ss-muted)]">We suspend or ban an account only for a real violation — for example confirmed referral abuse, payment fraud, or repeated copyright violations. Failed logins are never a violation and never cause a suspension or a ban. If your account is suspended or banned and you think it is a mistake, you can appeal: email support at <SupportEmail /> and tell us your account email and what happened. We review every appeal and reply by email.</p>
+
   <h2 className="mt-8 section-title">Availability and liability</h2>
   <p className="text-[var(--ss-muted)]">ShortSage is provided as-is, without warranties of any kind. We are not liable for indirect losses, lost profits, or content you publish to your own accounts. Our total liability for any claim is limited to the amount you paid us in the 12 months before the claim (or zero, if you paid nothing). Nothing in these terms limits liability that cannot be limited by law.</p>
 
@@ -55,5 +63,5 @@ export default function Terms() {
   <p className="text-[var(--ss-muted)]">We may update these terms. If we do, we will update the date at the top of this page and, for important changes, tell you in the app. Continued use after a change means you accept the new terms. If you do not accept them, delete your account and stop using the service.</p>
 
   <h2 className="mt-8 section-title">Contact</h2>
-  <p className="text-[var(--ss-muted)]">Questions about these terms: use the <a className="text-brand underline" href="/contact">contact page</a>.</p></div>);
+  <p className="text-[var(--ss-muted)]">Questions about these terms: email support at <SupportEmail /> or use the <a className="text-brand underline" href="/contact">contact page</a>.</p></div>);
 }

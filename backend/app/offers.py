@@ -21,10 +21,27 @@ never a second yearly purchase — payments.py checks the subscription
 history and the paid orders). Renewals stay at the standard yearly
 price (the stored yearly total).
 
+FLASH SALE (kind ``flash_sale``):
+- A time-bound percent-off sale the admin sets with a title,
+  description, discount percent (1–90), which plans it covers
+  (``plan_slugs``, empty = every fixed-price paid plan), which
+  billing (``billing``: "monthly" | "yearly" | "both"), and a start
+  and end date+time (``starts_at`` / ``ends_at``, both required).
+  The sale is live only inside [starts_at, ends_at) — before it
+  starts it is "Scheduled", after it ends it is "Expired" and the
+  price reverts to normal automatically: every price is computed
+  live from the active sale, so there is no manual switch-off.
+- The flash sale REPLACES the launch offer for a purchase it
+  covers (no stacking): payments.py applies the flash discount
+  instead of the first-yearly offer and records the flash-sale
+  offer on the order, so the webhook amount check sees the same
+  number the buyer paid.
+
 An offer is ACTIVE when it is enabled and its end date (ends_at,
 null = no end) has not passed. The public endpoint GET /api/offers
 returns only active offers, so the pricing page shows the badge
-only while the offer is live.
+only while the offer is live. A flash sale is active only inside
+its window (see is_active).
 """
 import json
 import os
@@ -77,6 +94,28 @@ def validate_offer_fields(offer: dict) -> None:
             raise ValueError("A percent-off offer needs a percent value.")
         if float(percent) < 1 or float(percent) > 90:
             raise ValueError("Percent off must be between 1 and 90.")
+    elif kind == "flash_sale":
+        # A flash sale needs a percent, a plan/billing scope, and a
+        # real window (start before end). Both timestamps are
+        # required — a sale with no end would never revert.
+        percent = offer.get("percent")
+        if percent is None or not isinstance(percent, (int, float)) or isinstance(percent, bool):
+            raise ValueError("A flash sale needs a percent value.")
+        if float(percent) < 1 or float(percent) > 90:
+            raise ValueError("Percent off must be between 1 and 90.")
+        billing = str(offer.get("billing") or "both").strip().lower()
+        if billing not in ("monthly", "yearly", "both"):
+            raise ValueError("Flash-sale billing must be 'monthly', 'yearly' or 'both'.")
+        slugs = offer.get("plan_slugs")
+        if slugs is not None and (not isinstance(slugs, list)
+                                  or any(not isinstance(s, str) or not s.strip() for s in slugs)):
+            raise ValueError("Flash-sale plan_slugs must be a list of plan slugs (or empty for all plans).")
+        starts_at = _parse_dt(offer.get("starts_at"))
+        ends_at = _parse_dt(offer.get("ends_at"))
+        if starts_at is None or ends_at is None:
+            raise ValueError("A flash sale needs both a start and an end date.")
+        if not starts_at < ends_at:
+            raise ValueError("A flash sale must end after it starts.")
     elif kind:
         raise ValueError(f"Unknown offer kind: {kind}.")
 
@@ -111,8 +150,8 @@ def _save(offers: list[dict]) -> None:
     os.replace(tmp, OFFERS_PATH)
 
 
-def _parse_ends_at(value: str | None) -> datetime | None:
-    """Parse an ISO end date; None (or unparseable) means no end."""
+def _parse_dt(value: str | None) -> datetime | None:
+    """Parse an ISO date; None (or unparseable) means no date."""
     if not value:
         return None
     try:
@@ -124,14 +163,83 @@ def _parse_ends_at(value: str | None) -> datetime | None:
     return dt
 
 
+def _parse_ends_at(value: str | None) -> datetime | None:
+    """Parse an ISO end date; None (or unparseable) means no end."""
+    return _parse_dt(value)
+
+
 def is_active(offer: dict, now: datetime | None = None) -> bool:
-    """Enabled and not past its end date."""
+    """Enabled and inside its window. A flash sale is live only
+    between starts_at and ends_at; every other kind is live until
+    its end date (ends_at null = no end)."""
     if not offer.get("enabled"):
         return False
-    ends_at = _parse_ends_at(offer.get("ends_at"))
+    now = now or datetime.now(timezone.utc)
+    if str(offer.get("kind") or "") == "flash_sale":
+        starts_at = _parse_dt(offer.get("starts_at"))
+        ends_at = _parse_dt(offer.get("ends_at"))
+        if starts_at is None or ends_at is None:
+            return False
+        return starts_at <= now < ends_at
+    ends_at = _parse_dt(offer.get("ends_at"))
     if ends_at is None:
         return True
-    return (now or datetime.now(timezone.utc)) < ends_at
+    return now < ends_at
+
+
+def flash_sale_status(offer: dict, now: datetime | None = None) -> str:
+    """Human status for a flash sale: 'scheduled' (not started),
+    'live', 'expired', or 'disabled'. Other kinds report 'active'
+    / 'expired' / 'disabled' by the same rule."""
+    if not offer.get("enabled"):
+        return "disabled"
+    now = now or datetime.now(timezone.utc)
+    if str(offer.get("kind") or "") == "flash_sale":
+        starts_at = _parse_dt(offer.get("starts_at"))
+        ends_at = _parse_dt(offer.get("ends_at"))
+        if starts_at is not None and now < starts_at:
+            return "scheduled"
+        if ends_at is not None and now >= ends_at:
+            return "expired"
+        return "live"
+    ends_at = _parse_dt(offer.get("ends_at"))
+    if ends_at is not None and now >= ends_at:
+        return "expired"
+    return "active"
+
+
+def active_flash_sales(now: datetime | None = None) -> list[dict]:
+    """Every live flash sale right now, in stored order. More than
+    one can be live (different plans / billings); the first one
+    covering a plan + billing wins for that purchase."""
+    return [dict(o) for o in _load()
+            if o.get("kind") == "flash_sale" and is_active(o, now)]
+
+
+def active_flash_sale(now: datetime | None = None) -> dict | None:
+    """The live flash sale, if any (at most one is expected — the
+    first live one wins when an admin creates two)."""
+    sales = active_flash_sales(now)
+    return sales[0] if sales else None
+
+
+def flash_sale_for(plan_slug: str, billing: str, now: datetime | None = None) -> dict | None:
+    """The live flash sale covering this plan + billing, or None.
+    plan_slugs empty means every plan; billing 'both' covers both
+    billings. A plan/billing the sale does not cover pays standard.
+    When several sales are live, the first one covering this
+    plan + billing wins — the first live sale overall may cover a
+    different plan, so every live sale is checked, not just the
+    first."""
+    for sale in active_flash_sales(now):
+        slugs = sale.get("plan_slugs") or []
+        if slugs and str(plan_slug or "") not in [str(s) for s in slugs]:
+            continue
+        scope = str(sale.get("billing") or "both").strip().lower()
+        if scope != "both" and scope != str(billing or "").strip().lower():
+            continue
+        return sale
+    return None
 
 
 def list_offers() -> list[dict]:
@@ -170,6 +278,11 @@ class OfferCreate(BaseModel):
     # validate_offer_fields() — a bad value is a 422, never applied.
     months_free: int | None = Field(default=None, ge=1, le=11)
     percent: float | None = Field(default=None, ge=1, le=90)
+    # Flash sale only: plan slugs covered (empty = all fixed-price
+    # paid plans), billing scope, and the sale window (both required).
+    plan_slugs: list[str] | None = Field(default=None)
+    billing: str | None = Field(default=None, max_length=10)
+    starts_at: str | None = None
     enabled: bool = True
     ends_at: str | None = None
 
@@ -182,6 +295,9 @@ class OfferUpdate(BaseModel):
     description: str | None = Field(default=None, max_length=500)
     months_free: int | None = Field(default=None, ge=1, le=11)
     percent: float | None = Field(default=None, ge=1, le=90)
+    plan_slugs: list[str] | None = Field(default=None)
+    billing: str | None = Field(default=None, max_length=10)
+    starts_at: str | None = None
     enabled: bool | None = None
     ends_at: str | None = None
 
@@ -194,6 +310,9 @@ class Offer(BaseModel):
     kind: str
     months_free: int | None = None
     percent: float | None = None
+    plan_slugs: list[str] | None = None
+    billing: str | None = None
+    starts_at: str | None = None
     enabled: bool = True
     ends_at: str | None = None
     created_at: int = 0
@@ -210,6 +329,9 @@ def public_offer(offer: dict) -> dict:
         "kind": offer.get("kind"),
         "months_free": offer.get("months_free", 1) if offer.get("kind") == "first_yearly_month_free" else None,
         "percent": offer.get("percent"),
+        "plan_slugs": offer.get("plan_slugs") or [],
+        "billing": offer.get("billing") or "both",
+        "starts_at": offer.get("starts_at"),
         "ends_at": offer.get("ends_at"),
     }
 
@@ -224,6 +346,11 @@ def create_offer(body: OfferCreate) -> dict:
     offer = body.model_dump()
     if offer.get("kind") == "first_yearly_month_free" and offer.get("months_free") is None:
         offer["months_free"] = 1
+    if offer.get("kind") == "flash_sale":
+        if offer.get("billing") is None:
+            offer["billing"] = "both"
+        if offer.get("plan_slugs") is None:
+            offer["plan_slugs"] = []
     validate_offer_fields(offer)
     offer["created_at"] = int(time.time())
     offers.append(offer)

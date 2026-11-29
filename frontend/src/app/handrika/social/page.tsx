@@ -64,7 +64,7 @@ export default function AdminSocialLinks() {
           <span className="text-sm text-[var(--ss-muted)]">Links must start with https:// — empty hides the icon. The footer updates immediately; no rebuild needed.</span>
         </div>
       </section>
-      <p className="mt-4 text-sm text-[var(--ss-muted)]"><a href="/" className="text-[var(--ss-ember)] underline">Open the home page</a> and scroll to the footer to see the icons.</p>
+      <p className="mt-4 text-sm text-[var(--ss-muted)]"><a href="/" className="text-[var(--ss-accent-text)] underline">Open the home page</a> and scroll to the footer to see the icons.</p>
     </AdminShell>
   );
 }

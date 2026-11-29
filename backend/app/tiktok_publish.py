@@ -368,6 +368,38 @@ def exchange_code(code: str) -> dict:
     return {"account_name": record["account_name"]}
 
 
+def exchange_code_for_workspace(workspace_id: str, code: str, shared_by: str = "") -> dict:
+    """Workspace version of exchange_code_for_user (§11.5): the
+    pasted auth code is exchanged and the tokens are stored under
+    the WORKSPACE's connection only (0600, encrypted), with
+    shared_by recording who connected it. The member's personal
+    TikTok record is never touched. Returns {account_name}
+    (best effort)."""
+    from . import connections as connections_mod
+
+    clean = (code or "").strip()
+    if not clean:
+        raise ValueError("The sign-in code is required.")
+    client = get_client()
+    if not client["client_key"] or not client["client_secret"]:
+        raise ValueError("TikTok publishing is not set up yet — the admin needs to add the client key and secret first.")
+    data = _post_form(TOKEN_URL, {
+        "client_key": client["client_key"],
+        "client_secret": client["client_secret"],
+        "code": clean,
+        "grant_type": "authorization_code",
+        "redirect_uri": REDIRECT_URI,
+    })
+    if not data.get("access_token"):
+        raise ValueError("TikTok did not return an access token — sign in again and approve the access.")
+    record = _store_tokens(data)
+    record["account_name"] = _fetch_account_name(record["access_token"])
+    connections_mod.save_workspace_connection(workspace_id, "tiktok", record,
+                                              account_name=record["account_name"],
+                                              shared_by=shared_by)
+    return {"account_name": record["account_name"]}
+
+
 def exchange_code_for_user(user_email: str, code: str) -> dict:
     """Per-user version of exchange_code: the pasted auth code is
     exchanged and the tokens are stored under THIS user's account only
@@ -452,6 +484,25 @@ def _access_token() -> str:
     if token and int(record.get("expires_at") or 0) > int(time.time()) + 60:
         return token
     return _refresh_access_token(record, lambda fresh: _save_json_0600(OAUTH_PATH, fresh))
+
+
+def _access_token_for_workspace(workspace_id: str) -> str:
+    """A fresh access token for a WORKSPACE's stored TikTok tokens
+    (refreshes from the workspace's refresh token when expired, and
+    saves the rotated tokens back to the workspace record).
+    Raises ValueError when the workspace has no TikTok account."""
+    from . import connections as connections_mod
+
+    record = connections_mod.get_workspace_connection(workspace_id, "tiktok")
+    if not record:
+        raise ValueError("TikTok is not connected for this workspace yet — connect the workspace's TikTok account first.")
+    token = str(record.get("access_token") or "")
+    if token and int(record.get("expires_at") or 0) > int(time.time()) + 60:
+        return token
+    return _refresh_access_token(
+        record,
+        lambda fresh: connections_mod.update_workspace_connection(workspace_id, "tiktok", fresh),
+    )
 
 
 def _access_token_for_user(user_email: str) -> str:
@@ -640,6 +691,12 @@ def get_creator_info(access_token: str) -> dict:
     }
 
 
+def get_creator_info_for_workspace(workspace_id: str) -> dict:
+    """Creator info for a WORKSPACE's TikTok connection (fresh token
+    first). Raises ValueError when not connected."""
+    return get_creator_info(_access_token_for_workspace(workspace_id))
+
+
 def get_creator_info_for_user(user_email: str) -> dict:
     """Creator info for the calling user's own TikTok connection
     (fresh token first). Raises ValueError when not connected."""
@@ -654,6 +711,14 @@ def publish_video(file_path: str, title: str, privacy: str = DEFAULT_PRIVACY) ->
     # input is a 422 even when the account is not connected yet.
     _validate_publish_input(file_path, title, privacy)
     return _publish_with_token(_access_token(), file_path, title, privacy)
+
+
+def publish_video_as_workspace(workspace_id: str, file_path: str, title: str, privacy: str = DEFAULT_PRIVACY) -> dict:
+    """Publish one rendered MP4 to the WORKSPACE's TikTok account
+    (its stored tokens). Same rules as publish_video_as_user. Never
+    touches any member's personal TikTok account."""
+    _validate_publish_input(file_path, title, privacy)
+    return _publish_with_token(_access_token_for_workspace(workspace_id), file_path, title, privacy)
 
 
 def publish_video_as_user(user_email: str, file_path: str, title: str, privacy: str = DEFAULT_PRIVACY) -> dict:

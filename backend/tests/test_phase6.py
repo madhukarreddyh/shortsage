@@ -392,6 +392,16 @@ def main():
     print("== api: fresh server on :8151 ==")
     kill_stale_server(PORT)
     env = dict(os.environ)
+    # Scrub live Razorpay keys: the dev .env now holds LIVE keys and
+    # get_gateway_keys() is env-first, so this test server would verify
+    # webhooks against the live secret instead of the test secret stored
+    # via the admin panel. Tests must see "no keys in env".
+    for _v in ("RAZORPAY_KEY_ID", "RAZORPAY_KEY_SECRET", "RAZORPAY_WEBHOOK_SECRET"):
+        # Set (do NOT pop): main.py load_dotenv() refills popped vars from
+        # backend/.env (LIVE keys). Empty env blocks load_dotenv (it never
+        # overrides existing vars), so get_gateway_keys() falls back to the
+        # test secret file in the tmp data dir (or None when unconfigured).
+        env[_v] = ""
     env["ADMIN_TOKEN"] = "test123"
     env["SUPABASE_URL"] = ""
     env["SUPABASE_ANON_KEY"] = ""
@@ -1130,6 +1140,21 @@ def main():
 
         # ---- flags: kill switches -------------------------------------------
         check("api-reset-limits-flags", reset_limits())
+        # The "all on" check needs all flags ON first: phone_verification
+        # and public_api_enabled default OFF by design (opt-in), so a
+        # fresh flags store fails it. Earlier runs only passed because
+        # another suite had left them on in the shared flags file —
+        # order-dependent. Establish the precondition explicitly.
+        _all_on = {"uploads": True, "analysis": True, "rendering": True,
+                   "publishing": True, "signups": True, "virality": True,
+                   "word_captions": True, "clip_cleaning": True,
+                   "youtube_autopost": True, "instagram_autopost": True,
+                   "facebook_autopost": True, "tiktok_autopost": True,
+                   "scheduler": True, "translation": True, "broll": True,
+                   "phone_verification": True, "public_api_enabled": True}
+        code, body = req("PATCH", "/api/admin/flags", {"flags": _all_on}, headers=ADMIN)
+        check("api-flags-set-all-on", code == 200 and all(body.get("flags", {}).values()),
+              f"{code} {body}")
         code, body = req("GET", "/api/flags", email=u1)
         check("api-flags-all-on", code == 200 and all(body.get("flags", {}).values()),
               f"{code} {body}")
@@ -1158,6 +1183,15 @@ def main():
         check("api-flags-on-publishing", code == 200, f"{code} {body}")
         code, body = req("PATCH", "/api/admin/flags", {"flags": {"nope": True}}, headers=ADMIN)
         check("api-flags-unknown-422", code == 422, f"{code} {body}")
+        # Restore the two opt-in flags to their designed OFF defaults
+        # so this suite leaves the system as it found it.
+        code, body = req("PATCH", "/api/admin/flags",
+                         {"flags": {"phone_verification": False, "public_api_enabled": False}},
+                         headers=ADMIN)
+        check("api-flags-restore-opt-in-off",
+              code == 200 and body.get("flags", {}).get("phone_verification") is False
+              and body.get("flags", {}).get("public_api_enabled") is False,
+              f"{code} {body}")
 
         # ---- versions + rollback --------------------------------------------
         check("api-reset-limits-versions", reset_limits())

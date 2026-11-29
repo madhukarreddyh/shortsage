@@ -27,8 +27,8 @@ export default function BillingToggle({
   offerLabel?: string;
 }) {
   const seg = (active: boolean) =>
-    `rounded-lg px-5 py-2 text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-[color:var(--ss-ember)] ${
-      active ? 'bg-[color:var(--ss-ember)] text-white' : 'text-muted hover:text-[color:var(--ss-text)]'
+    `rounded-lg px-5 py-2 text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-[color:var(--ss-accent)] ${
+      active ? 'bg-[color:var(--ss-accent)] text-white' : 'text-muted hover:text-[color:var(--ss-text)]'
     }`;
   return (
     <div className="flex flex-wrap items-center justify-center gap-3">

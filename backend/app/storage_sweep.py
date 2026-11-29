@@ -28,6 +28,11 @@ Runs two ways:
    ``?dry_run=true`` reporting what WOULD be deleted without deleting
    anything.
 
+Every run first warns (expiry_notice.warn_due) projects whose expiry
+enters the 2-day window — in-app notice + email where configured,
+once per expiry — then deletes the expired ones. A dry run reports
+``would_warn`` and warns nobody.
+
 Settings live in ``backend/data/storage_settings.json`` (env override
 ``SHORTSAGE_STORAGE_SWEEP_DATA_DIR`` for tests, None-aware form).
 """
@@ -176,14 +181,28 @@ def sweep_project(project: dict, dry_run: bool = False,
 
 def sweep(dry_run: bool = False, now: datetime | None = None,
           roots: dict | None = None) -> dict:
-    """Sweep all expired projects. Never raises for one bad project —
-    the error is recorded and the sweep continues."""
+    """Sweep all expired projects. Warns first (2-day notice, once per
+    expiry — see expiry_notice), then deletes. Never raises for one
+    bad project — the error is recorded and the sweep continues."""
+    from . import expiry_notice as expiry_notice_mod
+
     checked = len(projects_mod.list_projects())
+    try:
+        warnings = expiry_notice_mod.warn_due(now=now, dry_run=dry_run)
+    except Exception:  # noqa: BLE001 — a failed warning run must never block deletion
+        logger.exception("Expiry warning run failed; continuing with sweep.")
+        warnings = {"warned": [], "would_warn": [], "already_warned": 0,
+                    "skipped_pending_posts": [], "errors": [{"error": "warning run failed"}]}
     expired = find_expired_projects(now)
     skipped = find_skipped_projects(now)
     out: dict = {
         "dry_run": dry_run,
         "checked": checked,
+        "warned": warnings.get("warned", []),
+        "would_warn": warnings.get("would_warn", []),
+        "already_warned": warnings.get("already_warned", 0),
+        "warn_skipped_pending_posts": warnings.get("skipped_pending_posts", []),
+        "warn_errors": warnings.get("errors", []),
         "expired": len(expired),
         "skipped_pending_posts": [
             {"project_id": p.get("id"), "name": p.get("name"),

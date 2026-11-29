@@ -46,6 +46,13 @@ export default function SettingsPage() {
   // reset. Suggested default: this browser's timezone.
   const [timezone, setTimezone] = useState(browserTimezone());
   const [tzSaved, setTzSaved] = useState('');
+  // Delete-source-after-render (plans-spec §3): when ON, a
+  // successful render deletes the source video file (clips +
+  // transcripts stay). Default OFF.
+  const [deleteSource, setDeleteSource] = useState(false);
+  const [dsSaved, setDsSaved] = useState('');
+  const [dsError, setDsError] = useState('');
+  const [dsBusy, setDsBusy] = useState(false);
   const [tzError, setTzError] = useState('');
   const [tzBusy, setTzBusy] = useState(false);
   const [tzLoaded, setTzLoaded] = useState(false);
@@ -206,6 +213,7 @@ export default function SettingsPage() {
     try {
       const s = await fetchMeSettings();
       if (s.timezone) setTimezone(s.timezone);
+      setDeleteSource(s.delete_source_after_render === true);
     } catch {
       // Not saved yet — keep the browser's timezone as the
       // suggested default. Saving is what stores it.
@@ -216,7 +224,7 @@ export default function SettingsPage() {
   async function saveTimezone() {
     setTzBusy(true); setTzError(''); setTzSaved('');
     try {
-      const s = await updateMeSettings(timezone);
+      const s = await updateMeSettings({ timezone });
       setTimezone(s.timezone);
       setTzSaved(`Timezone saved: ${s.timezone}. Your weekly processing minutes reset in this timezone.`);
     } catch (e) {
@@ -224,6 +232,21 @@ export default function SettingsPage() {
       setTzError(e instanceof Error ? e.message : 'Could not save timezone.');
     }
     setTzBusy(false);
+  }
+
+  async function saveDeleteSource() {
+    setDsBusy(true); setDsError(''); setDsSaved('');
+    try {
+      const s = await updateMeSettings({ delete_source_after_render: deleteSource });
+      setDeleteSource(s.delete_source_after_render === true);
+      setDsSaved(s.delete_source_after_render
+        ? 'Saved: the source video will be deleted after each successful render. Your clips stay.'
+        : 'Saved: the source video will be kept after renders.');
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) { toLogin(); return; }
+      setDsError(e instanceof Error ? e.message : 'Could not save this setting.');
+    }
+    setDsBusy(false);
   }
 
   useEffect(() => {
@@ -343,6 +366,22 @@ export default function SettingsPage() {
           {tzError && <p role="alert" className="mt-3 rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-300">{tzError}</p>}
           {tzSaved && <p role="status" className="mt-3 rounded-lg border border-green-500/40 bg-green-500/10 p-3 text-sm text-green-300">{tzSaved}</p>}
           <button className="btn-brand mt-4" onClick={saveTimezone} disabled={tzBusy}>{tzBusy ? 'Saving…' : 'Save timezone'}</button>
+        </div>
+      )}
+
+      {tzLoaded && (
+        <div className="surface mt-6 p-5">
+          <h2 className="section-title">Delete source video after render</h2>
+          <p className="mt-2 text-sm text-[var(--ss-muted)]">
+            When this is on, a successful render deletes the original uploaded video to free storage. Your rendered clips and transcripts stay.
+            A failed render never deletes anything. Once the source is deleted you cannot re-render that project until you upload a new source video.
+          </p>
+          <label className="mt-4 flex items-center gap-2 text-sm">
+            <input id="delete-source-after-render" type="checkbox" checked={deleteSource} onChange={(e) => setDeleteSource(e.target.checked)} /> Delete the source video after each successful render
+          </label>
+          {dsError && <p role="alert" className="mt-3 rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-300">{dsError}</p>}
+          {dsSaved && <p role="status" className="mt-3 rounded-lg border border-green-500/40 bg-green-500/10 p-3 text-sm text-green-300">{dsSaved}</p>}
+          <button className="btn-brand mt-4" onClick={saveDeleteSource} disabled={dsBusy}>{dsBusy ? 'Saving…' : 'Save'}</button>
         </div>
       )}
 

@@ -1,11 +1,11 @@
 import { pageMeta } from '@/lib/seo';
 import { Captions, Crop, Languages, Hash, Scissors, ShieldCheck, Wand2, Zap } from 'lucide-react';
-export const metadata = pageMeta({ title: 'AI Video Repurposing Features | ShortSage', description: 'AI highlight detection, vertical 9:16 rendering, auto captions in English, Hindi and Telugu, and ready-to-publish titles and hashtags.', path: '/features', keywords: ['AI highlight detection', 'vertical video rendering', 'auto captions', 'shorts maker features'] });
+export const metadata = pageMeta({ title: 'AI Video Repurposing Features | ShortSage', description: 'AI highlight detection, vertical 9:16 rendering, auto captions in every language, and ready-to-publish titles and hashtags.', path: '/features', keywords: ['AI highlight detection', 'vertical video rendering', 'auto captions', 'shorts maker features'] });
 const items = [
   { icon: Wand2, t: 'AI highlight detection', d: 'Transcript analysis finds hooks, advice, surprising facts and conclusions, with a reason and scores for every clip.' },
   { icon: Crop, t: 'Vertical 9:16 rendering', d: 'Centre crop, blurred background and fit modes. Real FFmpeg output at 1080×1920, H.264 MP4.' },
   { icon: Captions, t: 'Burned-in captions', d: 'Captions rendered into the video, plus an SRT download. Style, size, colour and position are configurable.' },
-  { icon: Languages, t: 'English, Hindi & Telugu', d: 'Transcription and captions in EN/HI/TE, with translation where your plan includes it.' },
+  { icon: Languages, t: 'Every language', d: 'Transcription and captions in every language, on every plan, with translation where your plan includes it.' },
   { icon: Hash, t: 'Titles & hashtags', d: 'AI drafts titles, descriptions and hashtags per clip. Regenerate or copy in one tap.' },
   { icon: Scissors, t: 'Clip editor', d: 'Edit start/end times and titles before rendering. No manual timestamps needed for the automatic flow.' },
   { icon: Zap, t: 'Fast, CPU-based queue', d: 'Background jobs with real stage progress — no fake progress bars. Concurrency is limited so costs stay low.' },

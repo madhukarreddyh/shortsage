@@ -1,0 +1,2839 @@
+{
+  "version": 1,
+  "languages": {
+    "en": {
+      "sample": "The quick brown fox jumps over the lazy dog.",
+      "fonts": [
+        {
+          "file": "NotoSans-Bold.ttf",
+          "family": "Noto Sans",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7342,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSans-Regular.ttf",
+          "family": "Noto Sans",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.7342,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "Lato-Black.ttf",
+          "family": "Lato Black",
+          "weight": 900,
+          "recommended": true,
+          "libass_factor": 0.7062,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Inter-ExtraBold.ttf",
+          "family": "Inter ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6992,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Manrope-ExtraBold.ttf",
+          "family": "Manrope ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.7321,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Montserrat-ExtraBold.ttf",
+          "family": "Montserrat ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6402,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Nunito-ExtraBold.ttf",
+          "family": "Nunito ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.7262,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Archivo-Bold.ttf",
+          "family": "Archivo",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6623,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Barlow-Bold.ttf",
+          "family": "Barlow",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7348,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "DMSans-Bold.ttf",
+          "family": "DM Sans 9pt",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7564,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Figtree-Bold.ttf",
+          "family": "Figtree",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.8326,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Heebo-Bold.ttf",
+          "family": "Heebo",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6809,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Inter-Bold.ttf",
+          "family": "Inter",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6992,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Lato-Bold.ttf",
+          "family": "Lato",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7062,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Lexend-Bold.ttf",
+          "family": "Lexend",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6289,
+          "license": "OFL",
+          "source": "google-fonts"
+        }
+      ]
+    },
+    "hi": {
+      "sample": "नमस्ते दुनिया, यह एक सुंदर दिन है।",
+      "fonts": [
+        {
+          "file": "NotoSansDevanagari-Bold.ttf",
+          "family": "Noto Sans Devanagari",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7669,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSansDevanagari-Regular.ttf",
+          "family": "Noto Sans Devanagari",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.7669,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "Baloo2-ExtraBold.ttf",
+          "family": "Baloo 2 ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6353,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Mukta-ExtraBold.ttf",
+          "family": "Mukta ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6017,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Baloo2-Bold.ttf",
+          "family": "Baloo 2",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6353,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Hind-Bold.ttf",
+          "family": "Hind",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6246,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Mukta-Bold.ttf",
+          "family": "Mukta",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6017,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Tillana-Bold.ttf",
+          "family": "Tillana",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.609,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Baloo2-Regular.ttf",
+          "family": "Baloo 2",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6353,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Hind-Regular.ttf",
+          "family": "Hind",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6246,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Mukta-Regular.ttf",
+          "family": "Mukta",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6017,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "RozhaOne-Regular.ttf",
+          "family": "Rozha One",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.7042,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Tillana-Regular.ttf",
+          "family": "Tillana",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.609,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "TiroDevanagariHindi-Regular.ttf",
+          "family": "Tiro Devanagari Hindi",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6281,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "TiroDevanagariSanskrit-Regular.ttf",
+          "family": "Tiro Devanagari Sanskrit",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6112,
+          "license": "OFL",
+          "source": "google-fonts"
+        }
+      ]
+    },
+    "te": {
+      "sample": "నమస్కారం ప్రపంచం, ఇది ఒక పరీక్ష.",
+      "fonts": [
+        {
+          "file": "NotoSansTelugu-ExtraBold.ttf",
+          "family": "Noto Sans Telugu ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.7396,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSansTelugu-Bold.ttf",
+          "family": "Noto Sans Telugu",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7396,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSerifTelugu-Bold.ttf",
+          "family": "Noto Serif Telugu",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.684,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSansTelugu-Regular.ttf",
+          "family": "Noto Sans Telugu",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.7396,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSerifTelugu-Regular.ttf",
+          "family": "Noto Serif Telugu",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.684,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "Peddana-Regular.ttf",
+          "family": "Peddana",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6143,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "TenaliRamakrishna-Regular.ttf",
+          "family": "Tenali Ramakrishna",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6394,
+          "license": "OFL",
+          "source": "google-fonts"
+        }
+      ]
+    },
+    "ta": {
+      "sample": "வணக்கம் உலகம், இது ஒரு சோதனை.",
+      "fonts": [
+        {
+          "file": "NotoSansTamil-Bold.ttf",
+          "family": "Noto Sans Tamil",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.8065,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSansTamil-Regular.ttf",
+          "family": "Noto Sans Tamil",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.8065,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "BalooThambi2-ExtraBold.ttf",
+          "family": "Baloo Thambi 2 ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.651,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Catamaran-ExtraBold.ttf",
+          "family": "Catamaran ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6098,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "MuktaMalar-ExtraBold.ttf",
+          "family": "Mukta Malar ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6017,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "AnekTamil-Bold.ttf",
+          "family": "Anek Tamil",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7102,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Arima-Bold.ttf",
+          "family": "Arima",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6124,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "BalooThambi2-Bold.ttf",
+          "family": "Baloo Thambi 2",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.651,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Catamaran-Bold.ttf",
+          "family": "Catamaran",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6098,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "HindMadurai-Bold.ttf",
+          "family": "Hind Madurai",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7246,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "MuktaMalar-Bold.ttf",
+          "family": "Mukta Malar",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6017,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "NotoSerifTamil-Bold.ttf",
+          "family": "Noto Serif Tamil",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6406,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "AnekTamil-Regular.ttf",
+          "family": "Anek Tamil",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.7102,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Arima-Regular.ttf",
+          "family": "Arima",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6124,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "BalooThambi2-Regular.ttf",
+          "family": "Baloo Thambi 2",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.651,
+          "license": "OFL",
+          "source": "google-fonts"
+        }
+      ]
+    },
+    "kn": {
+      "sample": "ನಮಸ್ಕಾರ ಪ್ರಪಂಚ, ಇದು ಒಂದು ಪರೀಕ್ಷೆ.",
+      "fonts": [
+        {
+          "file": "NotoSansKannada-Bold.ttf",
+          "family": "Noto Sans Kannada",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6079,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSansKannada-Regular.ttf",
+          "family": "Noto Sans Kannada",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.6079,
+          "license": "OFL",
+          "source": "noto"
+        }
+      ]
+    },
+    "mr": {
+      "sample": "नमस्कार जग, हा एक सुंदर दिवस आहे.",
+      "fonts": [
+        {
+          "file": "NotoSansDevanagari-Bold.ttf",
+          "family": "Noto Sans Devanagari",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7669,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSansDevanagari-Regular.ttf",
+          "family": "Noto Sans Devanagari",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.7669,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "Baloo2-ExtraBold.ttf",
+          "family": "Baloo 2 ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6353,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Mukta-ExtraBold.ttf",
+          "family": "Mukta ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6017,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Baloo2-Bold.ttf",
+          "family": "Baloo 2",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6353,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Hind-Bold.ttf",
+          "family": "Hind",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6246,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Mukta-Bold.ttf",
+          "family": "Mukta",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6017,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Tillana-Bold.ttf",
+          "family": "Tillana",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.609,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Baloo2-Regular.ttf",
+          "family": "Baloo 2",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6353,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Hind-Regular.ttf",
+          "family": "Hind",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6246,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Mukta-Regular.ttf",
+          "family": "Mukta",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6017,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "RozhaOne-Regular.ttf",
+          "family": "Rozha One",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.7042,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Tillana-Regular.ttf",
+          "family": "Tillana",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.609,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "TiroDevanagariHindi-Regular.ttf",
+          "family": "Tiro Devanagari Hindi",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6281,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "TiroDevanagariSanskrit-Regular.ttf",
+          "family": "Tiro Devanagari Sanskrit",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6112,
+          "license": "OFL",
+          "source": "google-fonts"
+        }
+      ]
+    },
+    "gu": {
+      "sample": "નમસ્તે દુનિયા, આ એક સુંદર દિવસ છે.",
+      "fonts": [
+        {
+          "file": "NotoSansGujarati-Bold.ttf",
+          "family": "Noto Sans Gujarati",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6739,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSansGujarati-Regular.ttf",
+          "family": "Noto Sans Gujarati",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.6739,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "BalooBhai2-ExtraBold.ttf",
+          "family": "Baloo Bhai 2 ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6274,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "MuktaVaani-ExtraBold.ttf",
+          "family": "Mukta Vaani ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6017,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "BalooBhai2-Bold.ttf",
+          "family": "Baloo Bhai 2",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6274,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "HindVadodara-Bold.ttf",
+          "family": "Hind Vadodara",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6676,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "MuktaVaani-Bold.ttf",
+          "family": "Mukta Vaani",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6017,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Rasa-Bold.ttf",
+          "family": "Rasa",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7179,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "BalooBhai2-Regular.ttf",
+          "family": "Baloo Bhai 2",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6274,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "HindVadodara-Regular.ttf",
+          "family": "Hind Vadodara",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6676,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Mogra-Regular.ttf",
+          "family": "Mogra",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.8333,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "MuktaVaani-Regular.ttf",
+          "family": "Mukta Vaani",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6017,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Rasa-Regular.ttf",
+          "family": "Rasa",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.7179,
+          "license": "OFL",
+          "source": "google-fonts"
+        }
+      ]
+    },
+    "bn": {
+      "sample": "নমস্কার বিশ্ব, এটি একটি সুন্দর দিন।",
+      "fonts": [
+        {
+          "file": "NotoSansBengali-Bold.ttf",
+          "family": "Noto Sans Bengali",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7128,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSansBengali-Regular.ttf",
+          "family": "Noto Sans Bengali",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.7128,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "Atma-Bold.ttf",
+          "family": "Atma",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6177,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "HindSiliguri-Bold.ttf",
+          "family": "Hind Siliguri",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6184,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Atma-Regular.ttf",
+          "family": "Atma",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6177,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Galada-Regular.ttf",
+          "family": "Galada",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6146,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "HindSiliguri-Regular.ttf",
+          "family": "Hind Siliguri",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6184,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "TiroBangla-Regular.ttf",
+          "family": "Tiro Bangla",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6575,
+          "license": "OFL",
+          "source": "google-fonts"
+        }
+      ]
+    },
+    "pa": {
+      "sample": "ਸਤਿ ਸ੍ਰੀ ਅਕਾਲ ਦੁਨੀਆ, ਇਹ ਇੱਕ ਸੋਹਣਾ ਦਿਨ ਹੈ।",
+      "fonts": [
+        {
+          "file": "NotoSansGurmukhi-Bold.ttf",
+          "family": "Noto Sans Gurmukhi",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7669,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSansGurmukhi-Regular.ttf",
+          "family": "Noto Sans Gurmukhi",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.7669,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "MuktaMahee-ExtraBold.ttf",
+          "family": "Mukta Mahee ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6017,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "MuktaMahee-Bold.ttf",
+          "family": "Mukta Mahee",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6017,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "NotoSerifGurmukhi-Bold.ttf",
+          "family": "Noto Serif Gurmukhi",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6974,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "MuktaMahee-Regular.ttf",
+          "family": "Mukta Mahee",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6017,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "NotoSerifGurmukhi-Regular.ttf",
+          "family": "Noto Serif Gurmukhi",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6974,
+          "license": "OFL",
+          "source": "noto"
+        }
+      ]
+    },
+    "ur": {
+      "sample": "السلام علیکم دنیا، یہ ایک خوبصورت دن ہے۔",
+      "fonts": [
+        {
+          "file": "Almarai-ExtraBold.ttf",
+          "family": "Almarai ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6406,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Almarai-Bold.ttf",
+          "family": "Almarai Bold",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6406,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "ElMessiri-Bold.ttf",
+          "family": "El Messiri",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6398,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "MarkaziText-Bold.ttf",
+          "family": "Markazi Text",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7705,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Almarai-Regular.ttf",
+          "family": "Almarai",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6406,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "ElMessiri-Regular.ttf",
+          "family": "El Messiri",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6398,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "MarkaziText-Regular.ttf",
+          "family": "Markazi Text",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.7705,
+          "license": "OFL",
+          "source": "google-fonts"
+        }
+      ]
+    },
+    "es": {
+      "sample": "El rápido zorro marrón salta sobre el perro perezoso.",
+      "fonts": [
+        {
+          "file": "NotoSans-Bold.ttf",
+          "family": "Noto Sans",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7342,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSans-Regular.ttf",
+          "family": "Noto Sans",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.7342,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "Lato-Black.ttf",
+          "family": "Lato Black",
+          "weight": 900,
+          "recommended": true,
+          "libass_factor": 0.7062,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Inter-ExtraBold.ttf",
+          "family": "Inter ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6992,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Manrope-ExtraBold.ttf",
+          "family": "Manrope ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.7321,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Montserrat-ExtraBold.ttf",
+          "family": "Montserrat ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6402,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Nunito-ExtraBold.ttf",
+          "family": "Nunito ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.7262,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Archivo-Bold.ttf",
+          "family": "Archivo",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6623,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Barlow-Bold.ttf",
+          "family": "Barlow",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7348,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "DMSans-Bold.ttf",
+          "family": "DM Sans 9pt",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7564,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Figtree-Bold.ttf",
+          "family": "Figtree",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.8326,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Heebo-Bold.ttf",
+          "family": "Heebo",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6809,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Inter-Bold.ttf",
+          "family": "Inter",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6992,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Lato-Bold.ttf",
+          "family": "Lato",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7062,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Lexend-Bold.ttf",
+          "family": "Lexend",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6289,
+          "license": "OFL",
+          "source": "google-fonts"
+        }
+      ]
+    },
+    "fr": {
+      "sample": "Le renard brun rapide saute par-dessus le chien paresseux.",
+      "fonts": [
+        {
+          "file": "NotoSans-Bold.ttf",
+          "family": "Noto Sans",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7342,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSans-Regular.ttf",
+          "family": "Noto Sans",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.7342,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "Lato-Black.ttf",
+          "family": "Lato Black",
+          "weight": 900,
+          "recommended": true,
+          "libass_factor": 0.7062,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Inter-ExtraBold.ttf",
+          "family": "Inter ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6992,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Manrope-ExtraBold.ttf",
+          "family": "Manrope ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.7321,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Montserrat-ExtraBold.ttf",
+          "family": "Montserrat ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6402,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Nunito-ExtraBold.ttf",
+          "family": "Nunito ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.7262,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Archivo-Bold.ttf",
+          "family": "Archivo",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6623,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Barlow-Bold.ttf",
+          "family": "Barlow",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7348,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "DMSans-Bold.ttf",
+          "family": "DM Sans 9pt",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7564,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Figtree-Bold.ttf",
+          "family": "Figtree",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.8326,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Heebo-Bold.ttf",
+          "family": "Heebo",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6809,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Inter-Bold.ttf",
+          "family": "Inter",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6992,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Lato-Bold.ttf",
+          "family": "Lato",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7062,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Lexend-Bold.ttf",
+          "family": "Lexend",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6289,
+          "license": "OFL",
+          "source": "google-fonts"
+        }
+      ]
+    },
+    "de": {
+      "sample": "Der schnelle braune Fuchs springt über den faulen Hund.",
+      "fonts": [
+        {
+          "file": "NotoSans-Bold.ttf",
+          "family": "Noto Sans",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7342,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSans-Regular.ttf",
+          "family": "Noto Sans",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.7342,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "Lato-Black.ttf",
+          "family": "Lato Black",
+          "weight": 900,
+          "recommended": true,
+          "libass_factor": 0.7062,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Inter-ExtraBold.ttf",
+          "family": "Inter ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6992,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Manrope-ExtraBold.ttf",
+          "family": "Manrope ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.7321,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Montserrat-ExtraBold.ttf",
+          "family": "Montserrat ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6402,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Nunito-ExtraBold.ttf",
+          "family": "Nunito ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.7262,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Archivo-Bold.ttf",
+          "family": "Archivo",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6623,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Barlow-Bold.ttf",
+          "family": "Barlow",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7348,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "DMSans-Bold.ttf",
+          "family": "DM Sans 9pt",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7564,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Figtree-Bold.ttf",
+          "family": "Figtree",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.8326,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Heebo-Bold.ttf",
+          "family": "Heebo",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6809,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Inter-Bold.ttf",
+          "family": "Inter",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6992,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Lato-Bold.ttf",
+          "family": "Lato",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7062,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Lexend-Bold.ttf",
+          "family": "Lexend",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6289,
+          "license": "OFL",
+          "source": "google-fonts"
+        }
+      ]
+    },
+    "pt": {
+      "sample": "A rápida raposa marrom salta sobre o cão preguiçoso.",
+      "fonts": [
+        {
+          "file": "NotoSans-Bold.ttf",
+          "family": "Noto Sans",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7342,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSans-Regular.ttf",
+          "family": "Noto Sans",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.7342,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "Lato-Black.ttf",
+          "family": "Lato Black",
+          "weight": 900,
+          "recommended": true,
+          "libass_factor": 0.7062,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Inter-ExtraBold.ttf",
+          "family": "Inter ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6992,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Manrope-ExtraBold.ttf",
+          "family": "Manrope ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.7321,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Montserrat-ExtraBold.ttf",
+          "family": "Montserrat ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6402,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Nunito-ExtraBold.ttf",
+          "family": "Nunito ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.7262,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Archivo-Bold.ttf",
+          "family": "Archivo",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6623,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Barlow-Bold.ttf",
+          "family": "Barlow",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7348,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "DMSans-Bold.ttf",
+          "family": "DM Sans 9pt",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7564,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Figtree-Bold.ttf",
+          "family": "Figtree",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.8326,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Heebo-Bold.ttf",
+          "family": "Heebo",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6809,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Inter-Bold.ttf",
+          "family": "Inter",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6992,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Lato-Bold.ttf",
+          "family": "Lato",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7062,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Lexend-Bold.ttf",
+          "family": "Lexend",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6289,
+          "license": "OFL",
+          "source": "google-fonts"
+        }
+      ]
+    },
+    "ar": {
+      "sample": "السلام عليكم أيها العالم، هذا يوم جميل.",
+      "fonts": [
+        {
+          "file": "Almarai-ExtraBold.ttf",
+          "family": "Almarai ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6406,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Tajawal-ExtraBold.ttf",
+          "family": "Tajawal ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6775,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Almarai-Bold.ttf",
+          "family": "Almarai Bold",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6406,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "ElMessiri-Bold.ttf",
+          "family": "El Messiri",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6398,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "MarkaziText-Bold.ttf",
+          "family": "Markazi Text",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7705,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Tajawal-Bold.ttf",
+          "family": "Tajawal",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6775,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Almarai-Regular.ttf",
+          "family": "Almarai",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6406,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "ElMessiri-Regular.ttf",
+          "family": "El Messiri",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6398,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "MarkaziText-Regular.ttf",
+          "family": "Markazi Text",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.7705,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Tajawal-Regular.ttf",
+          "family": "Tajawal",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.7189,
+          "license": "OFL",
+          "source": "google-fonts"
+        }
+      ]
+    },
+    "ja": {
+      "sample": "こんにちは世界、これは美しい日です。",
+      "fonts": [
+        {
+          "file": "NotoSansJP-Bold.ttf",
+          "family": "Noto Sans JP",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6906,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSansJP-Regular.ttf",
+          "family": "Noto Sans JP",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.6906,
+          "license": "OFL",
+          "source": "noto"
+        }
+      ]
+    },
+    "ko": {
+      "sample": "안녕하세요 세상, 오늘은 아름다운 날입니다.",
+      "fonts": [
+        {
+          "file": "NotoSansKR-Bold.ttf",
+          "family": "Noto Sans KR",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6906,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSansKR-Regular.ttf",
+          "family": "Noto Sans KR",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.6906,
+          "license": "OFL",
+          "source": "noto"
+        }
+      ]
+    },
+    "zh": {
+      "sample": "你好世界，这是一个美好的一天。",
+      "fonts": [
+        {
+          "file": "NotoSansSC-Bold.ttf",
+          "family": "Noto Sans SC",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6906,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSansSC-Regular.ttf",
+          "family": "Noto Sans SC",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.6906,
+          "license": "OFL",
+          "source": "noto"
+        }
+      ]
+    },
+    "ru": {
+      "sample": "Быстрая коричневая лиса прыгает через ленивую собаку.",
+      "fonts": [
+        {
+          "file": "NotoSans-Bold.ttf",
+          "family": "Noto Sans",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7342,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSans-Regular.ttf",
+          "family": "Noto Sans",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.7342,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "Lato-Black.ttf",
+          "family": "Lato Black",
+          "weight": 900,
+          "recommended": true,
+          "libass_factor": 0.7062,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Inter-ExtraBold.ttf",
+          "family": "Inter ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6992,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Manrope-ExtraBold.ttf",
+          "family": "Manrope ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.7321,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Montserrat-ExtraBold.ttf",
+          "family": "Montserrat ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6402,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Nunito-ExtraBold.ttf",
+          "family": "Nunito ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.7262,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Inter-Bold.ttf",
+          "family": "Inter",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6992,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Lato-Bold.ttf",
+          "family": "Lato",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7062,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Manrope-Bold.ttf",
+          "family": "Manrope",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7321,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Montserrat-Bold.ttf",
+          "family": "Montserrat",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6402,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Mulish-Bold.ttf",
+          "family": "Mulish",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7342,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "PTSans-Bold.ttf",
+          "family": "PT Sans",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7728,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Rubik-Bold.ttf",
+          "family": "Rubik",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6527,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "SourceSans3-Bold.ttf",
+          "family": "Source Sans 3",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.8183,
+          "license": "OFL",
+          "source": "google-fonts"
+        }
+      ]
+    },
+    "id": {
+      "sample": "Rubah cokelat yang cepat melompati anjing yang malas.",
+      "fonts": [
+        {
+          "file": "NotoSans-Bold.ttf",
+          "family": "Noto Sans",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7342,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSans-Regular.ttf",
+          "family": "Noto Sans",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.7342,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "Lato-Black.ttf",
+          "family": "Lato Black",
+          "weight": 900,
+          "recommended": true,
+          "libass_factor": 0.7062,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Inter-ExtraBold.ttf",
+          "family": "Inter ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6992,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Manrope-ExtraBold.ttf",
+          "family": "Manrope ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.7321,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Montserrat-ExtraBold.ttf",
+          "family": "Montserrat ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6402,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Nunito-ExtraBold.ttf",
+          "family": "Nunito ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.7262,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Archivo-Bold.ttf",
+          "family": "Archivo",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6623,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Barlow-Bold.ttf",
+          "family": "Barlow",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7348,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "DMSans-Bold.ttf",
+          "family": "DM Sans 9pt",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7564,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Figtree-Bold.ttf",
+          "family": "Figtree",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.8326,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Heebo-Bold.ttf",
+          "family": "Heebo",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6809,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Inter-Bold.ttf",
+          "family": "Inter",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6992,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Lato-Bold.ttf",
+          "family": "Lato",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7062,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Lexend-Bold.ttf",
+          "family": "Lexend",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6289,
+          "license": "OFL",
+          "source": "google-fonts"
+        }
+      ]
+    },
+    "tr": {
+      "sample": "Hızlı kahverengi tilki tembel köpeğin üzerinden atlar.",
+      "fonts": [
+        {
+          "file": "NotoSans-Bold.ttf",
+          "family": "Noto Sans",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7342,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSans-Regular.ttf",
+          "family": "Noto Sans",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.7342,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "Lato-Black.ttf",
+          "family": "Lato Black",
+          "weight": 900,
+          "recommended": true,
+          "libass_factor": 0.7062,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Inter-ExtraBold.ttf",
+          "family": "Inter ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6992,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Manrope-ExtraBold.ttf",
+          "family": "Manrope ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.7321,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Montserrat-ExtraBold.ttf",
+          "family": "Montserrat ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6402,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Nunito-ExtraBold.ttf",
+          "family": "Nunito ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.7262,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Archivo-Bold.ttf",
+          "family": "Archivo",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6623,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Barlow-Bold.ttf",
+          "family": "Barlow",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7348,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "DMSans-Bold.ttf",
+          "family": "DM Sans 9pt",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7564,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Figtree-Bold.ttf",
+          "family": "Figtree",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.8326,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Heebo-Bold.ttf",
+          "family": "Heebo",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6809,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Inter-Bold.ttf",
+          "family": "Inter",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6992,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Lato-Bold.ttf",
+          "family": "Lato",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7062,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Lexend-Bold.ttf",
+          "family": "Lexend",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6289,
+          "license": "OFL",
+          "source": "google-fonts"
+        }
+      ]
+    },
+    "vi": {
+      "sample": "Con cáo nâu nhanh nhẹn nhảy qua con chó lười biếng.",
+      "fonts": [
+        {
+          "file": "NotoSans-Bold.ttf",
+          "family": "Noto Sans",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7342,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSans-Regular.ttf",
+          "family": "Noto Sans",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.7342,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "Lato-Black.ttf",
+          "family": "Lato Black",
+          "weight": 900,
+          "recommended": true,
+          "libass_factor": 0.7062,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Inter-ExtraBold.ttf",
+          "family": "Inter ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6992,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Manrope-ExtraBold.ttf",
+          "family": "Manrope ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.7321,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Montserrat-ExtraBold.ttf",
+          "family": "Montserrat ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6402,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Nunito-ExtraBold.ttf",
+          "family": "Nunito ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.7262,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Archivo-Bold.ttf",
+          "family": "Archivo",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6623,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Barlow-Bold.ttf",
+          "family": "Barlow",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7348,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Inter-Bold.ttf",
+          "family": "Inter",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6992,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Lato-Bold.ttf",
+          "family": "Lato",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7062,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Lexend-Bold.ttf",
+          "family": "Lexend",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6289,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Manrope-Bold.ttf",
+          "family": "Manrope",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7321,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Montserrat-Bold.ttf",
+          "family": "Montserrat",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6402,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Mulish-Bold.ttf",
+          "family": "Mulish",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7342,
+          "license": "OFL",
+          "source": "google-fonts"
+        }
+      ]
+    },
+    "th": {
+      "sample": "สวัสดีชาวโลก นี่เป็นวันที่สวยงาม",
+      "fonts": [
+        {
+          "file": "NotoSansThai-Bold.ttf",
+          "family": "Noto Sans Thai",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6618,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSansThai-Regular.ttf",
+          "family": "Noto Sans Thai",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.6618,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "Athiti-Bold.ttf",
+          "family": "Athiti",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.625,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "IBMPlexSansThai-Bold.ttf",
+          "family": "IBM Plex Sans Thai",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6061,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Kanit-Bold.ttf",
+          "family": "Kanit",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6329,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Mitr-Bold.ttf",
+          "family": "Mitr",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6369,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "NotoSerifThai-Bold.ttf",
+          "family": "Noto Serif Thai",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6258,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "Prompt-Bold.ttf",
+          "family": "Prompt",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6614,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Athiti-Regular.ttf",
+          "family": "Athiti",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.625,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "IBMPlexSansThai-Regular.ttf",
+          "family": "IBM Plex Sans Thai",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6061,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Kanit-Regular.ttf",
+          "family": "Kanit",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6329,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Mitr-Regular.ttf",
+          "family": "Mitr",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6369,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "NotoSerifThai-Regular.ttf",
+          "family": "Noto Serif Thai",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6258,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "Prompt-Regular.ttf",
+          "family": "Prompt",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6614,
+          "license": "OFL",
+          "source": "google-fonts"
+        }
+      ]
+    },
+    "ml": {
+      "sample": "നമസ്കാരം ലോകം, ഇതൊരു മനോഹരമായ ദിവസമാണ്.",
+      "fonts": [
+        {
+          "file": "NotoSansMalayalam-Bold.ttf",
+          "family": "Noto Sans Malayalam",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.8019,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSansMalayalam-Regular.ttf",
+          "family": "Noto Sans Malayalam",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.8019,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "BalooChettan2-ExtraBold.ttf",
+          "family": "Baloo Chettan 2 ExtraBold",
+          "weight": 800,
+          "recommended": true,
+          "libass_factor": 0.6944,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "AnekMalayalam-Bold.ttf",
+          "family": "Anek Malayalam",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6525,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "BalooChettan2-Bold.ttf",
+          "family": "Baloo Chettan 2",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6944,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Gayathri-Bold.ttf",
+          "family": "Gayathri",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6259,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Manjari-Bold.ttf",
+          "family": "Manjari",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6093,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "NotoSerifMalayalam-Bold.ttf",
+          "family": "Noto Serif Malayalam",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.8019,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "AnekMalayalam-Regular.ttf",
+          "family": "Anek Malayalam",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6525,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "BalooChettan2-Regular.ttf",
+          "family": "Baloo Chettan 2",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6944,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Chilanka-Regular.ttf",
+          "family": "Chilanka",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6408,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Gayathri-Regular.ttf",
+          "family": "Gayathri",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6259,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Manjari-Regular.ttf",
+          "family": "Manjari",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6093,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "NotoSerifMalayalam-Regular.ttf",
+          "family": "Noto Serif Malayalam",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.8019,
+          "license": "OFL",
+          "source": "noto"
+        }
+      ]
+    },
+    "or": {
+      "sample": "ନମସ୍କାର ବିଶ୍ୱ, ଏହା ଏକ ସୁନ୍ଦର ଦିନ।",
+      "fonts": [
+        {
+          "file": "NotoSansOriya-Bold.ttf",
+          "family": "Noto Sans Oriya",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7342,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSansOriya-Regular.ttf",
+          "family": "Noto Sans Oriya",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.7342,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSerifOriya-Bold.ttf",
+          "family": "Noto Serif Oriya",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7097,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSerifOriya-Regular.ttf",
+          "family": "Noto Serif Oriya",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.7097,
+          "license": "OFL",
+          "source": "noto"
+        }
+      ]
+    },
+    "as": {
+      "sample": "নমস্কাৰ বিশ্ব, এইটো এটা ধুনীয়া দিন।",
+      "fonts": [
+        {
+          "file": "NotoSansBengali-Bold.ttf",
+          "family": "Noto Sans Bengali",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7128,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSansBengali-Regular.ttf",
+          "family": "Noto Sans Bengali",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.7128,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "Atma-Bold.ttf",
+          "family": "Atma",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6177,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "HindSiliguri-Bold.ttf",
+          "family": "Hind Siliguri",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6184,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Atma-Regular.ttf",
+          "family": "Atma",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6177,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "Galada-Regular.ttf",
+          "family": "Galada",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6146,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "HindSiliguri-Regular.ttf",
+          "family": "Hind Siliguri",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6184,
+          "license": "OFL",
+          "source": "google-fonts"
+        },
+        {
+          "file": "TiroBangla-Regular.ttf",
+          "family": "Tiro Bangla",
+          "weight": 400,
+          "recommended": false,
+          "libass_factor": 0.6575,
+          "license": "OFL",
+          "source": "google-fonts"
+        }
+      ]
+    },
+    "am": {
+      "sample": "ሰላም ዓለም፣ ይህ ቀን ቆንጆ ነው።",
+      "fonts": [
+        {
+          "file": "NotoSansEthiopic-Bold.ttf",
+          "family": "Noto Sans Ethiopic",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7342,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSansEthiopic-Regular.ttf",
+          "family": "Noto Sans Ethiopic",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.7342,
+          "license": "OFL",
+          "source": "noto"
+        }
+      ]
+    },
+    "he": {
+      "sample": "שלום עולם, זה יום יפה.",
+      "fonts": [
+        {
+          "file": "NotoSansHebrew-Bold.ttf",
+          "family": "Noto Sans Hebrew",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7353,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSansHebrew-Regular.ttf",
+          "family": "Noto Sans Hebrew",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.7353,
+          "license": "OFL",
+          "source": "noto"
+        }
+      ]
+    },
+    "hy": {
+      "sample": "Բարեւ աշխարհ, այս օրը գեղեցիկ է։",
+      "fonts": [
+        {
+          "file": "NotoSansArmenian-Bold.ttf",
+          "family": "Noto Sans Armenian",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7353,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSansArmenian-Regular.ttf",
+          "family": "Noto Sans Armenian",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.7353,
+          "license": "OFL",
+          "source": "noto"
+        }
+      ]
+    },
+    "ka": {
+      "sample": "გამარჯობა მსოფლიო, ეს დღე ლამაზია.",
+      "fonts": [
+        {
+          "file": "NotoSansGeorgian-Bold.ttf",
+          "family": "Noto Sans Georgian",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7257,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSansGeorgian-Regular.ttf",
+          "family": "Noto Sans Georgian",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.7257,
+          "license": "OFL",
+          "source": "noto"
+        }
+      ]
+    },
+    "km": {
+      "sample": "សួស្តីពិភពលោក ថ្ងៃនេះស្អាតណាស់។",
+      "fonts": [
+        {
+          "file": "Battambang-Bold.ttf",
+          "family": "Battambang",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6305,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "Battambang-Regular.ttf",
+          "family": "Battambang",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.6305,
+          "license": "OFL",
+          "source": "noto"
+        }
+      ]
+    },
+    "lo": {
+      "sample": "ສະບາຍດີຊາວໂລກ ມື້ນີ້ງາມຫຼາຍ.",
+      "fonts": [
+        {
+          "file": "NotoSansLao-Bold.ttf",
+          "family": "Noto Sans Lao",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6079,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSansLao-Regular.ttf",
+          "family": "Noto Sans Lao",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.6079,
+          "license": "OFL",
+          "source": "noto"
+        }
+      ]
+    },
+    "my": {
+      "sample": "မင်္ဂလာပါ ကမ္ဘာလောက ယနေ့ဟာ လှပတဲ့နေ့ပါ။",
+      "fonts": [
+        {
+          "file": "Padauk-Bold.ttf",
+          "family": "Padauk",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.6781,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "Padauk-Regular.ttf",
+          "family": "Padauk",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.6781,
+          "license": "OFL",
+          "source": "noto"
+        }
+      ]
+    },
+    "si": {
+      "sample": "ආයුබෝවන් ලෝකය, අද දවස ලස්සනයි.",
+      "fonts": [
+        {
+          "file": "NotoSansSinhala-Bold.ttf",
+          "family": "Noto Sans Sinhala",
+          "weight": 700,
+          "recommended": true,
+          "libass_factor": 0.7669,
+          "license": "OFL",
+          "source": "noto"
+        },
+        {
+          "file": "NotoSansSinhala-Regular.ttf",
+          "family": "Noto Sans Sinhala",
+          "weight": 400,
+          "recommended": true,
+          "libass_factor": 0.7669,
+          "license": "OFL",
+          "source": "noto"
+        }
+      ]
+    }
+  }
+}

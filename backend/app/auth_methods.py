@@ -82,6 +82,21 @@ def email_enabled() -> bool:
     return load_methods()["email_verification_enabled"]
 
 
+def any_verification_required() -> bool:
+    """ONE rule for signup: True when phone verification OR email
+    verification is enabled, False ONLY when BOTH are off. When it
+    returns False the register endpoint guarantees an immediate
+    session — no phone OTP, no "check your email" screen. (Phone flag
+    lives in flags.py; the lazy import avoids a module cycle.)"""
+    from . import flags as flags_mod
+
+    try:
+        phone_on = bool(flags_mod.is_enabled("phone_verification"))
+    except Exception:
+        phone_on = False
+    return phone_on or email_enabled()
+
+
 def pin_enabled() -> bool:
     return load_methods()["pin_enabled"]
 

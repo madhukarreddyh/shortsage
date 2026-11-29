@@ -6,10 +6,10 @@ API (service key) joined with the server-side local records:
   plan     — subscriptions.py (Starter when the user has no record;
              read via list_subscriptions(), never get_subscription(),
              so listing never auto-provisions a record)
-  status   — "banned" when the email is in backend/data/user_bans.json
-             (the Part 6 ban store — read tolerantly, missing file or
-             malformed entry = no ban), else "blocked" while the
-             anticheat temp block is in force for that email, else
+  status   — "banned" when the email has an active ban in Supabase
+             (the anti-cheat store, redesign 2026-11-27), else
+             "blocked" while an active suspension or an active
+             progressive login lock is in force for that email, else
              "active"
   storage  — real on-disk bytes from storage_usage.project_usage,
              summed over the user's projects in a single pass
@@ -39,16 +39,6 @@ from . import referrals as referrals_mod
 from . import storage_usage as storage_usage_mod
 from . import subscriptions as subscriptions_mod
 from . import supabase_auth as supabase_auth_mod
-from . import user_bans as user_bans_mod
-
-# Ban store contract (Part 6 writes this exact file — see user_bans.py):
-#   backend/data/user_bans.json
-#   {"<email>": {"reason": str, "banned_at": ISO string, "banned_by": str}}
-# Env override follows the codebase pattern (tests point it at a temp
-# dir); the default resolves to backend/data/user_bans.json.
-# Re-exported here so existing imports keep working.
-BANS_PATH = user_bans_mod.BANS_PATH
-load_bans = user_bans_mod.load_bans
 
 # Credits store path, read-only here (credits.py owns writes).
 _CREDITS_DIR_ENV = os.environ.get("SHORTSAGE_CREDITS_DATA_DIR")
@@ -124,13 +114,20 @@ def list_users(search: str | None = None, limit: int = DEFAULT_LIMIT,
 
     raw_users = supabase_auth_mod.admin_list_all_users()
 
+    # Bulk security state, fetched ONCE for the whole list: the
+    # per-user calls cost one Supabase round trip each (~1-2 s via
+    # the egress proxy), so a 19-user list did 57 trips and timed
+    # out. Same rules as the single-user calls, joined in memory.
+    bans_by_email = anticheat_mod.get_active_bans_by_email()
+    locks_by_email = anticheat_mod.get_lock_rows_by_email()
+    suspensions_by_email = anticheat_mod.get_active_suspensions_by_email()
+
     # Local joins, read-only, loaded once for the whole list.
     plan_by_email = {}
     for rec in subscriptions_mod.list_subscriptions():
         email = (rec.get("email") or "").strip().lower()
         if email:
             plan_by_email[email] = rec.get("plan_slug") or "starter"
-    bans = load_bans()
     usage_by_email: dict[str, int] = {}
     for project in projects_mod.list_projects():
         email = (project.get("user_email") or "").strip().lower()
@@ -151,8 +148,15 @@ def list_users(search: str | None = None, limit: int = DEFAULT_LIMIT,
             continue
         plan_slug = plan_by_email.get(email) or "starter"
         plan = plans_mod.get_plan(plan_slug) or plans_mod.get_plan("starter")
-        banned = email in bans
-        blocked = (not banned) and anticheat_mod.is_blocked(anticheat_mod.email_key(email))
+        banned = email in bans_by_email
+        # "Blocked" in this dashboard means the account cannot log in
+        # right now for a security reason that is not a ban: an active
+        # suspension, or an active progressive login lock. Temporary
+        # actor blocks (IP/device) are not account states, so they do
+        # not show here.
+        locked = anticheat_mod.lock_status_from_row(locks_by_email.get(email))["locked"]
+        blocked = (not banned) and (
+            email in suspensions_by_email or locked)
         status = "banned" if banned else ("blocked" if blocked else "active")
         joined_at = user.get("created_at")
         rows.append({

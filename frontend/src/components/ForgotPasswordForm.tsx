@@ -196,7 +196,7 @@ export default function ForgotPassword() {
           </div>
         )}
       </div>
-      <p className="mt-4 text-sm text-gray-400"><Link href="/login" className="text-violet-300 underline">Back to log in</Link></p>
+      <p className="mt-4 text-sm text-gray-400"><Link href="/login" className="text-brand underline">Back to log in</Link></p>
     </div>
   );
 }

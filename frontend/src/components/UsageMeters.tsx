@@ -48,7 +48,7 @@ function Meter({ label, window }: { label: string; window: UsageWindow }) {
       </div>
       <div className="mt-2 h-2 w-full overflow-hidden rounded-lg bg-[var(--ss-line)]" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100} aria-label={`${label} processing minutes used`}>
         <div
-          className={`h-full rounded-lg transition-all ${out ? 'bg-red-500' : pct >= 80 ? 'bg-amber-500' : 'bg-[var(--ss-ember)]'}`}
+          className={`h-full rounded-lg transition-all ${out ? 'bg-red-500' : pct >= 80 ? 'bg-amber-500' : 'bg-[var(--ss-accent)]'}`}
           style={{ width: `${pct}%` }}
         />
       </div>
@@ -199,7 +199,7 @@ export default function UsageMeters() {
           </div>
           <div className="mt-2 h-2 w-full overflow-hidden rounded-lg bg-[var(--ss-line)]" role="progressbar" aria-valuenow={Math.round(storagePct)} aria-valuemin={0} aria-valuemax={100} aria-label="Storage used">
             <div
-              className={`h-full rounded-lg transition-all ${storageFull ? 'bg-red-500' : storagePct >= 80 ? 'bg-amber-500' : 'bg-[var(--ss-ember)]'}`}
+              className={`h-full rounded-lg transition-all ${storageFull ? 'bg-red-500' : storagePct >= 80 ? 'bg-amber-500' : 'bg-[var(--ss-accent)]'}`}
               style={{ width: `${storagePct}%` }}
             />
           </div>

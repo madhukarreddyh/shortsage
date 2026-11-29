@@ -38,12 +38,47 @@ uploader so tests can drive the same code path with a stub — the
 production uploader dispatches per platform (YouTube, Instagram
 Graph API, Facebook Reels API, TikTok Content Posting API).
 
-Storage: backend/data/publish_jobs.json + api_quota_usage.json (env
-overrides SHORTSAGE_PUBLISH_JOBS_DATA_DIR / SHORTSAGE_QUOTA_DATA_DIR).
+Storage: publish jobs live in the ``publish_jobs`` table in Supabase
+Postgres (PostgREST over HTTPS, service key — no direct Postgres),
+NOT in backend/data/publish_jobs.json any more. The JSON file is
+kept only as the fallback store: ``SHORTSAGE_PUBLISH_JOBS_STORE``
+selects ``db`` | ``json`` | ``auto`` (default ``auto`` — DB when the
+service key is configured AND the table answers, otherwise JSON
+with a warning; ``db`` fails loudly instead of silently falling
+back). Job rows carry the flat columns of the contract (id,
+project_id, owner_email, clip_id, platform, status, scheduled_for,
+idempotency_key, attempts, heartbeat_at, claimed_by, created_at,
+updated_at) and every other job field inside ``payload`` JSONB.
+``api_quota_usage.json`` is UNCHANGED — quota accounting stays in
+that file.
+
+Per-platform queues: one claimer thread per platform (youtube,
+instagram, facebook, tiktok), each claiming only its own platform
+through the ``claim_publish_job`` RPC (SELECT ... FOR UPDATE SKIP
+LOCKED), so a platform's worker never takes another platform's job
+and two workers for the same platform never run the same job. A
+claim stamps ``claimed_by`` + ``heartbeat_at``; a claim older than
+120 s is stale and may be taken over (a crashed worker's job is
+recovered, never lost). ``process_one_job`` verifies the claim
+before any platform call.
+
+Missed-schedule policy (decided 2026-11-27, W3): CATCH UP, never
+drop. A scheduled post whose time came while the backend was down
+fires on the next start; the job record keeps its original
+``scheduled_for`` and carries ``missed_schedule: true`` so the
+catch-up is visible. A job left ``uploading`` by a crash is
+re-queued the same way (``recovered_from_crash: true``); a job left
+``processing`` is left alone — the platform may already have the
+post, and the re-checker settles it. ``startup_recovery()`` does
+this re-read from the store at boot; it never trusts memory.
 """
+
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
+import logging
 import os
 import tempfile
 import threading
@@ -53,8 +88,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import httpx
+
 from . import publish_settings as settings_mod
 from . import render as render_mod
+
+logger = logging.getLogger("shortsage.publish_jobs")
 
 _DATA_DIR_ENV = os.environ.get("SHORTSAGE_PUBLISH_JOBS_DATA_DIR")
 DATA_DIR = Path(_DATA_DIR_ENV) if _DATA_DIR_ENV else Path(__file__).resolve().parent.parent / "data"
@@ -66,6 +105,35 @@ QUOTA_PATH = QUOTA_DIR / "api_quota_usage.json"
 
 _LOCK = threading.RLock()
 _PT = ZoneInfo("America/Los_Angeles")
+
+
+@contextlib.contextmanager
+def _jobs_file_lock():
+    """Cross-process exclusive lock for JSON-store read-modify-write
+    cycles (create / _update_job / claim). The in-process _LOCK
+    serialises threads, but the server process and a test (or
+    second) process each have their own _LOCK — without this file
+    lock, one process's whole-table _save_jobs overwrites the
+    other's newer state (a finished job reverts to queued, a
+    published job reverts to failed-pending). Found 2026-11-27 in
+    test_phase3 (admin-connections-failures-have-platform): the
+    8 per-platform workers (4 server + 4 test-process) made the
+    pre-existing race bite. The lock is held ONLY across a
+    load->modify->save sequence, never across a platform call;
+    readers (get/list) need no lock — os.replace makes every save
+    atomic, so a reader sees the old or the new file, never a
+    torn one. No-op in DB mode (single-row PATCH is row-atomic).
+    Lock order is always _LOCK first, then this file lock."""
+    if store_backend() != "json":
+        yield
+        return
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with open(DATA_DIR / "publish_jobs.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
 UPLOAD_COST = settings_mod.YOUTUBE_UPLOAD_QUOTA_COST  # 1600 units
 
 PLATFORMS = ("youtube", "instagram", "facebook", "tiktok")
@@ -78,12 +146,421 @@ MAX_ATTEMPTS = 3
 RETRY_BACKOFF_BASE_SEC = 60
 
 STATUSES = ("queued", "uploading", "processing", "published", "failed",
-            "scheduled", "cancelled")
+            "scheduled", "cancelled", "running")
+# "running" is set ONLY by the claim_publish_job RPC (W1 DDL): a
+# claimed job is 'running' with attempts already +1 and claimed_by
+# stamped. process_one_job treats it as claim-held (runnable only
+# by the claiming worker, attempts NOT incremented again) — see
+# _attempts_already_counted there. The JSON store's claim mirrors
+# the RPC exactly (status='running', attempts+1) so both stores
+# behave identically.
 # Terminal states: a job here never runs again (a retry re-queues it).
 TERMINAL_STATUSES = ("published", "failed", "cancelled")
 
 
+# --- durable store ---------------------------------------------------------
+# W3 (2026-11-27): publish-job storage is the ``publish_jobs`` table
+# (contract: backend/migrations/durable_v1_001.sql, written by W1).
+# W2's shared durable_store.py does not exist yet in this staging
+# copy, so this module carries its own minimal PostgREST helper
+# (same httpx/proxy/verify pattern as supabase_auth._client) —
+# NOTE FOR COORDINATOR: dedupe against durable_store.py when W2
+# lands; the row mapping (_row_to_job / _job_to_row) is the part to
+# keep. No direct Postgres (port 5432 is blocked); REST only.
+# Keys come from the environment at runtime only, never from a file
+# and never into logs.
+
+class PublishJobsDbUnavailable(Exception):
+    """The DB store was selected but Supabase/the table did not
+    answer. ``reason`` is safe to show (status code only, no keys).
+    Callers that asked for ``db`` must surface this as BLOCKED, never
+    silently fall back to JSON (a silent fallback would split jobs
+    across two stores)."""
+
+
+class _DbUnavailable(PublishJobsDbUnavailable):
+    pass
+
+
+_STORE_ENV = "SHORTSAGE_PUBLISH_JOBS_STORE"
+# A claim older than this is stale: the worker that held it is
+# presumed dead and another worker may take the job over.
+CLAIM_STALE_SEC = 120
+# Columns that live flat on the row (contract); everything else in
+# the job dict lives inside payload JSONB.
+_ROW_COLUMNS = ("id", "project_id", "owner_email", "clip_id", "platform",
+                "status", "scheduled_for", "idempotency_key", "attempts",
+                "heartbeat_at", "claimed_by", "created_at", "updated_at")
+_PAYLOAD_EXCLUDE = set(_ROW_COLUMNS) | {"user_id"}
+
+
+def _supabase_config() -> tuple[str, str]:
+    """(url, service_key) from the environment, read at call time
+    (tests set env vars before importing/reloading this module)."""
+    url = (os.environ.get("SUPABASE_URL") or "").rstrip("/")
+    key = (os.environ.get("SUPABASE_SERVICE_KEY")
+           or os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or "")
+    return url, key
+
+
+def _db_client() -> httpx.Client:
+    # Same pattern as supabase_auth._client: explicit proxy (this
+    # VM's NO_PROXY list breaks httpx's trust_env parsing), explicit
+    # verify bundle (egress proxy MITMs TLS). Verification stays ON.
+    verify = os.getenv("SSL_CERT_FILE") or True
+    proxy = os.getenv("HTTPS_PROXY") or os.getenv("https_proxy") or None
+    return httpx.Client(timeout=httpx.Timeout(15.0), trust_env=False,
+                        proxy=proxy, verify=verify)
+
+
+def _db_headers(key: str) -> dict[str, str]:
+    return {"apikey": key, "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json"}
+
+
+def _db_request(method: str, path: str, *, params: dict | None = None,
+                json_body: dict | list | None = None,
+                extra_headers: dict | None = None) -> httpx.Response:
+    url, key = _supabase_config()
+    if not url or not key:
+        raise _DbUnavailable("Supabase is not configured (SUPABASE_URL / "
+                             "SUPABASE_SERVICE_KEY are missing).")
+    headers = _db_headers(key)
+    if extra_headers:
+        headers.update(extra_headers)
+    try:
+        with _db_client() as client:
+            return client.request(method, f"{url}{path}", params=params,
+                                  json=json_body, headers=headers)
+    except httpx.RequestError as exc:
+        raise _DbUnavailable(f"Supabase request failed ({type(exc).__name__}).")
+
+
+def _db_raise_for_status(resp: httpx.Response, what: str) -> None:
+    if resp.status_code < 400:
+        return
+    code = ""
+    try:
+        body = resp.json()
+        if isinstance(body, dict):
+            code = str(body.get("code") or body.get("message") or "")[:80]
+    except Exception:
+        pass
+    if resp.status_code == 404 and "PGRST205" in code:
+        raise _DbUnavailable(
+            f"{what}: table public.publish_jobs is missing in the "
+            "Supabase project (DDL not run yet — BLOCKED-ON-DDL).")
+    if resp.status_code == 404 and "PGRST202" in code:
+        raise _DbUnavailable(
+            f"{what}: function claim_publish_job is missing in the "
+            "Supabase project (DDL not run yet — BLOCKED-ON-DDL).")
+    raise _DbUnavailable(f"{what}: Supabase answered {resp.status_code}.")
+
+
+def _row_to_job(row: dict) -> dict:
+    """A publish_jobs row -> the job dict callers know (flat fields,
+    exactly as the JSON store produced them)."""
+    payload = row.get("payload") or {}
+    if not isinstance(payload, dict):
+        payload = {}
+    job = dict(payload)
+    job.update({
+        "id": row.get("id"),
+        "project_id": row.get("project_id"),
+        "user_id": row.get("owner_email"),
+        "clip_id": row.get("clip_id"),
+        "platform": row.get("platform"),
+        "status": row.get("status"),
+        "scheduled_for": row.get("scheduled_for"),
+        "idempotency_key": row.get("idempotency_key"),
+        "attempts": int(row.get("attempts") or 0),
+        "heartbeat_at": row.get("heartbeat_at"),
+        "claimed_by": row.get("claimed_by"),
+        "created_at": row.get("created_at"),
+        "updated_at": row.get("updated_at"),
+    })
+    return job
+
+
+def _job_to_row(job: dict) -> dict:
+    """A job dict -> a publish_jobs row (flat columns + payload)."""
+    payload = {k: v for k, v in job.items() if k not in _PAYLOAD_EXCLUDE}
+    return {
+        "id": job.get("id"),
+        "project_id": job.get("project_id"),
+        "owner_email": job.get("user_id"),
+        "clip_id": job.get("clip_id"),
+        "platform": job.get("platform"),
+        "status": job.get("status"),
+        "scheduled_for": job.get("scheduled_for"),
+        "payload": payload,
+        "idempotency_key": job.get("idempotency_key"),
+        "attempts": int(job.get("attempts") or 0),
+        "heartbeat_at": job.get("heartbeat_at"),
+        "claimed_by": job.get("claimed_by"),
+        "created_at": job.get("created_at"),
+        "updated_at": job.get("updated_at"),
+    }
+
+
+def _db_get_job(job_id: str) -> dict | None:
+    resp = _db_request("GET", "/rest/v1/publish_jobs",
+                       params={"id": f"eq.{job_id}", "select": "*"})
+    _db_raise_for_status(resp, "read publish job")
+    rows = resp.json()
+    return _row_to_job(rows[0]) if rows else None
+
+
+def _db_list_jobs(limit: int = 1000) -> dict:
+    resp = _db_request("GET", "/rest/v1/publish_jobs",
+                       params={"select": "*", "order": "created_at.desc",
+                               "limit": str(limit)})
+    _db_raise_for_status(resp, "list publish jobs")
+    return {row["id"]: _row_to_job(row) for row in resp.json()}
+
+
+def _db_find_by_idempotency(user_email: str, clip_id: str, platform: str,
+                            key: str) -> dict | None:
+    resp = _db_request("GET", "/rest/v1/publish_jobs",
+                       params={"owner_email": f"eq.{user_email}",
+                               "clip_id": f"eq.{clip_id}",
+                               "platform": f"eq.{platform}",
+                               "idempotency_key": f"eq.{key}",
+                               "select": "*"})
+    _db_raise_for_status(resp, "idempotency lookup")
+    rows = resp.json()
+    return _row_to_job(rows[0]) if rows else None
+
+
+def _db_insert_job(job: dict) -> dict:
+    resp = _db_request("POST", "/rest/v1/publish_jobs",
+                       json_body=_job_to_row(job),
+                       extra_headers={"Prefer": "return=representation"})
+    if resp.status_code == 409:
+        # Unique idempotency_key raced us: return the existing job
+        # (a double-tap / retried request never posts twice).
+        existing = _db_find_by_idempotency(
+            job.get("user_id") or "", job.get("clip_id") or "",
+            job.get("platform") or "", job.get("idempotency_key") or "")
+        if existing is not None:
+            return existing
+    _db_raise_for_status(resp, "create publish job")
+    rows = resp.json()
+    return _row_to_job(rows[0]) if rows else dict(job)
+
+
+def _db_update_job(job_id: str, fields: dict) -> dict | None:
+    """Single-row PATCH. ``fields`` are job-dict fields; they are
+    split into flat columns vs payload the same way as an insert.
+    Returns the updated job, or None when the row is gone."""
+    current = _db_get_job(job_id)
+    if current is None:
+        return None
+    merged = dict(current)
+    merged.update(fields)
+    merged["updated_at"] = _now_iso()
+    row = _job_to_row(merged)
+    resp = _db_request("PATCH", "/rest/v1/publish_jobs",
+                       params={"id": f"eq.{job_id}"},
+                       json_body=row,
+                       extra_headers={"Prefer": "return=representation"})
+    _db_raise_for_status(resp, "update publish job")
+    rows = resp.json()
+    return _row_to_job(rows[0]) if rows else merged
+
+
+def _db_claim_job(platform: str, worker: str) -> dict | None:
+    """Claim the oldest due job for ONE platform via the RPC
+    (SELECT ... FOR UPDATE SKIP LOCKED inside). Returns the claimed
+    job dict, or None when nothing is due. The RPC is the only
+    cross-process claim: two workers calling it at once can never
+    receive the same row."""
+    resp = _db_request("POST", "/rest/v1/rpc/claim_publish_job",
+                       json_body={"p_platform": platform, "p_worker": worker})
+    _db_raise_for_status(resp, "claim publish job")
+    rows = resp.json()
+    if not rows:
+        return None
+    return _row_to_job(rows[0])
+
+
+# Store selection. Cached after the first probe so every call does
+# not pay a round-trip; _reset_store_cache() (tests) clears it.
+_STORE_CACHE: str | None = None
+
+
+def _reset_store_cache() -> None:
+    global _STORE_CACHE
+    _STORE_CACHE = None
+
+
+def store_backend() -> str:
+    """'db' or 'json' — which store this process is using."""
+    global _STORE_CACHE
+    if _STORE_CACHE is not None:
+        return _STORE_CACHE
+    wanted = (os.environ.get(_STORE_ENV) or "auto").strip().lower()
+    if wanted == "json":
+        _STORE_CACHE = "json"
+        return _STORE_CACHE
+    if wanted == "db":
+        _STORE_CACHE = "db"
+        return _STORE_CACHE
+    # auto: DB when configured AND the table answers, else JSON.
+    url, key = _supabase_config()
+    if url and key:
+        try:
+            resp = _db_request("GET", "/rest/v1/publish_jobs",
+                               params={"select": "id", "limit": "1"})
+            _db_raise_for_status(resp, "publish_jobs table probe")
+            _STORE_CACHE = "db"
+            return _STORE_CACHE
+        except _DbUnavailable as exc:
+            logger.warning("publish_jobs: DB store unavailable (%s); "
+                           "using the JSON fallback store.", exc)
+    _STORE_CACHE = "json"
+    return _STORE_CACHE
+
+
+def _db_available() -> bool:
+    """True when the DB store is selected and the table answers.
+    Used by tests to report BLOCKED-ON-DDL honestly."""
+    if store_backend() != "db":
+        return False
+    try:
+        resp = _db_request("GET", "/rest/v1/publish_jobs",
+                           params={"select": "id", "limit": "1"})
+        _db_raise_for_status(resp, "publish_jobs table probe")
+        return True
+    except _DbUnavailable:
+        return False
+
+
+def claim_next_job(platform: str, worker: str) -> dict | None:
+    """Claim the oldest due job for ONE platform (concurrency 1 per
+    platform). DB: the claim_publish_job RPC (SKIP LOCKED). JSON:
+    the same semantics under the process lock, with stale-claim
+    takeover (heartbeat older than CLAIM_STALE_SEC). Returns the
+    claimed job (claimed_by == worker) or None."""
+    platform = (platform or "").strip().lower()
+    if platform not in PLATFORMS:
+        raise ValueError(f"Unknown platform: {platform}.")
+    if store_backend() == "db":
+        claimed = _db_claim_job(platform, worker)
+        if claimed is not None:
+            # The RPC claims the row; stamp the claim visibly too so
+            # process_one_job's expected_claim check can verify it
+            # even if the RPC only set claimed_by/heartbeat_at.
+            if claimed.get("claimed_by") != worker:
+                _db_update_job(claimed["id"],
+                               {"claimed_by": worker,
+                                "heartbeat_at": _now_iso()})
+                claimed = _db_get_job(claimed["id"]) or claimed
+        return claimed
+    with _LOCK, _jobs_file_lock():
+        jobs = _load_jobs()
+        now = datetime.now(timezone.utc)
+        candidates = []
+        for job in jobs.values():
+            if job.get("platform") != platform:
+                continue
+            if job.get("status") not in ("queued", "scheduled", "running"):
+                continue
+            if not _is_due(job):
+                continue
+            claimed_by = job.get("claimed_by")
+            heartbeat = _parse_when(job.get("heartbeat_at"))
+            if claimed_by and heartbeat is not None:
+                if (now - heartbeat).total_seconds() < CLAIM_STALE_SEC:
+                    continue  # held by a live worker
+            candidates.append(job)
+        if not candidates:
+            return None
+        candidates.sort(key=lambda j: j.get("scheduled_for")
+                        or j.get("created_at") or "")
+        job = candidates[0]
+        # Mirror the RPC exactly: a claim moves the job to 'running'
+        # and counts the attempt HERE (process_one_job must not count
+        # it again — see _attempts_already_counted).
+        job["status"] = "running"
+        job["attempts"] = int(job.get("attempts") or 0) + 1
+        job["claimed_by"] = worker
+        job["heartbeat_at"] = _now_iso()
+        job["updated_at"] = _now_iso()
+        _save_jobs(jobs)
+        return dict(job)
+
+
+def release_claim(job_id: str, worker: str) -> None:
+    """Give a claim back (worker is giving up without running the
+    job). A no-op when the job is held by someone else."""
+    job = get_job(job_id)
+    if job is None or job.get("claimed_by") != worker:
+        return
+    _update_job(job_id, claimed_by=None, heartbeat_at=None)
+
+
+def startup_recovery() -> dict:
+    """Boot recovery — re-reads scheduled + in-flight jobs from the
+    STORE (never from memory) and settles them. Missed-schedule
+    policy is CATCH UP: a scheduled job whose time came while the
+    backend was down is re-queued to fire now, flagged
+    ``missed_schedule: true`` with its original ``scheduled_for``
+    kept. A job left ``uploading``/``running`` by a crash is
+    re-queued too (``recovered_from_crash: true``, attempts kept) —
+    but ONLY when its heartbeat is stale (>120 s) or missing, so a
+    live worker on another instance is never stolen from. A job left
+    ``processing`` is left alone — the platform may already have
+    the post; the per-platform worker's re-checker settles it.
+    Never raises (a recovery failure is logged, not fatal)."""
+    summary = {"backend": store_backend(), "missed_schedule": 0,
+               "recovered_crash": 0, "left_processing": 0}
+    try:
+        now = datetime.now(timezone.utc)
+        jobs = _load_jobs()
+        for job in list(jobs.values()):
+            status = job.get("status")
+            if status == "scheduled":
+                when = _parse_when(job.get("scheduled_for"))
+                if when is not None and when <= now:
+                    _update_job(job["id"], status="queued",
+                                missed_schedule=True)
+                    summary["missed_schedule"] += 1
+            elif status in ("uploading", "running"):
+                # Re-queue ONLY when the heartbeat is stale (or
+                # missing): a fresh heartbeat means a live worker —
+                # possibly on another instance — still owns this job,
+                # and re-queuing it would post twice. A crashed
+                # worker's heartbeat goes stale, so its job is
+                # recovered here; a fresh one is left alone.
+                heartbeat = _parse_when(job.get("heartbeat_at"))
+                stale = (heartbeat is None
+                         or (now - heartbeat).total_seconds() > CLAIM_STALE_SEC)
+                if stale:
+                    _update_job(job["id"], status="queued",
+                                claimed_by=None, heartbeat_at=None,
+                                recovered_from_crash=True)
+                    summary["recovered_crash"] += 1
+            elif status == "processing":
+                summary["left_processing"] += 1
+        if summary["missed_schedule"] or summary["recovered_crash"]:
+            logger.warning(
+                "publish_jobs: startup recovery (%s): %d missed scheduled "
+                "post(s) re-queued to fire now, %d crashed upload(s) "
+                "re-queued.", summary["backend"],
+                summary["missed_schedule"], summary["recovered_crash"])
+    except Exception as exc:  # noqa: BLE001 — recovery never blocks boot
+        logger.warning("publish_jobs: startup recovery failed (%s).", exc)
+        summary["error"] = str(exc)[:200]
+    return summary
+
+
 def _load_jobs() -> dict:
+    """All jobs, keyed by id — from the active store. DB: one SELECT
+    (the counting/list callers use this; single-row reads use
+    _db_get_job, claims use the RPC). JSON: the file, as before."""
+    if store_backend() == "db":
+        return _db_list_jobs()
     if JOBS_PATH.exists():
         try:
             with open(JOBS_PATH, encoding="utf-8") as f:
@@ -96,6 +573,20 @@ def _load_jobs() -> dict:
 
 
 def _save_jobs(jobs: dict) -> None:
+    """Persist a whole job dict. JSON: the atomic file write, as
+    before. DB: upsert each row (only bulk callers use this path —
+    the mutating functions use single-row _update_job instead, so
+    two writers cannot clobber each other through a whole-table
+    save)."""
+    if store_backend() == "db":
+        for job in jobs.values():
+            existing = _db_get_job(job["id"])
+            if existing is None:
+                _db_insert_job(job)
+            else:
+                _db_update_job(job["id"], {k: v for k, v in job.items()
+                                           if k != "id"})
+        return
     # Unique temp name per write: the publish worker and the API (and
     # a test calling process_one_job in-process) can save concurrently,
     # and a fixed "<name>.tmp" lets one writer's os.replace delete the
@@ -169,21 +660,34 @@ def next_utc_day_reset_iso() -> str:
     return midnight.isoformat()
 
 
-def quota_used_today(platform: str = "youtube") -> int:
+def quota_used_today(platform: str = "youtube", workspace_id: str | None = None) -> int:
+    """Quota units used today. With workspace_id, only the units
+    that workspace used (its own budget, §11.5); without it, the
+    app-wide total."""
     with _LOCK:
-        return int((_load_quota().get(platform) or {}).get(quota_day()) or 0)
+        key = f"ws:{workspace_id}:{platform}" if workspace_id else platform
+        return int((_load_quota().get(key) or {}).get(quota_day()) or 0)
 
 
-def record_quota_use(platform: str, units: int) -> int:
-    """Add units to today's tally. Returns the new total."""
+def record_quota_use(platform: str, units: int, workspace_id: str | None = None) -> int:
+    """Add units to today's tally. Returns the new total. A
+    workspace attempt is also tallied under its own workspace key
+    (ws:<id>:<platform>) so the workspace budget is enforced on
+    the workspace's own use, not the app-wide total."""
     with _LOCK:
         quota = _load_quota()
         day = quota_day()
         per_platform = quota.get(platform) or {}
         per_platform[day] = int(per_platform.get(day) or 0) + int(units)
         quota[platform] = per_platform
+        total = int(per_platform[day])
+        if workspace_id:
+            ws_key = f"ws:{workspace_id}:{platform}"
+            per_ws = quota.get(ws_key) or {}
+            per_ws[day] = int(per_ws.get(day) or 0) + int(units)
+            quota[ws_key] = per_ws
         _save_quota(quota)
-        return int(per_platform[day])
+        return total
 
 
 def _parse_when(value: str | None) -> datetime | None:
@@ -211,7 +715,9 @@ def create_job(user_email: str, project_id: str, clip_id: str, title: str,
                page_id: str | None = None,
                commercial_content: bool = False,
                music_consent: bool = True,
-               is_aigc: bool = False) -> dict:
+               is_aigc: bool = False,
+               workspace_id: str | None = None,
+               connection_account: str = "") -> dict:
     """Insert a publish job. The caller has already validated flags,
     plan, ownership and connection.
 
@@ -227,7 +733,7 @@ def create_job(user_email: str, project_id: str, clip_id: str, title: str,
     if platform not in PLATFORMS:
         raise ValueError(f"Unknown platform: {platform}.")
     key = (idempotency_key or "").strip() or f"key_{uuid.uuid4().hex}"
-    with _LOCK:
+    with _LOCK, _jobs_file_lock():
         jobs = _load_jobs()
         for existing in jobs.values():
             if (existing.get("user_id") == (user_email or "").strip().lower()
@@ -265,6 +771,10 @@ def create_job(user_email: str, project_id: str, clip_id: str, title: str,
             "deferred_reason": deferred_reason,
             "next_attempt_at": next_attempt_at,
             "attempts": 0,
+            "claimed_by": None,
+            "heartbeat_at": None,
+            "missed_schedule": False,
+            "recovered_from_crash": False,
             "last_error": None,
             "scheduled_for": scheduled_dt.isoformat() if scheduled_dt else None,
             "timezone": (timezone_name or "UTC").strip() or "UTC",
@@ -273,11 +783,23 @@ def create_job(user_email: str, project_id: str, clip_id: str, title: str,
             "commercial_content": bool(commercial_content),
             "music_consent": bool(music_consent),
             "is_aigc": bool(is_aigc),
+            # Phase 7: a workspace post carries its workspace id; the
+            # daily publish caps are keyed by it, not by the member.
+            # connection_account names the account the post goes to
+            # (§5.6: the job records the acting member — user_id —
+            # and the workspace connection used).
+            "workspace_id": workspace_id,
+            "connection_account": (connection_account or "").strip(),
             "created_at": _now_iso(),
             "updated_at": _now_iso(),
         }
         jobs[job["id"]] = job
-        _save_jobs(jobs)
+        if store_backend() == "db":
+            # Single-row insert (unique idempotency_key: a 409 returns
+            # the existing job — a retried request never posts twice).
+            job = _db_insert_job(job)
+        else:
+            _save_jobs(jobs)
     _ensure_worker()
     return dict(job)
 
@@ -346,6 +868,38 @@ def scheduled_count_for_user(user_email: str) -> int:
                    if j.get("user_id") == email and j.get("status") == "scheduled")
 
 
+def scheduled_count_for_workspace(workspace_id: str) -> int:
+    """How many future posts a workspace has queued (plan cap,
+    keyed by workspace — Phase 7)."""
+    with _LOCK:
+        return sum(1 for j in _load_jobs().values()
+                   if j.get("workspace_id") == workspace_id
+                   and j.get("status") == "scheduled")
+
+
+def uploads_today_for_workspace(workspace_id: str, platform: str | None = None) -> int:
+    """Jobs a workspace started today (UTC day) that are queued,
+    uploading, processing or already published — the daily cap
+    counts attempts, not just successes. Filtered to one platform
+    when given. Phase 7: the workspace's daily publish budget is
+    keyed by workspace_id, with the OWNER's plan values."""
+    platform = (platform or "").strip().lower() or None
+    today = datetime.now(timezone.utc).date().isoformat()
+    with _LOCK:
+        count = 0
+        for job in _load_jobs().values():
+            if job.get("workspace_id") != workspace_id:
+                continue
+            if platform and job.get("platform") != platform:
+                continue
+            if job.get("status") not in ("queued", "uploading", "running", "processing", "published"):
+                continue
+            created = str(job.get("created_at") or "")[:10]
+            if created == today:
+                count += 1
+    return count
+
+
 def posts_today(platform: str) -> int:
     """Posts started today (UTC day) on one platform, across all
     users — the central daily budget counts attempts, not just
@@ -357,7 +911,30 @@ def posts_today(platform: str) -> int:
         for job in _load_jobs().values():
             if job.get("platform") != platform:
                 continue
-            if job.get("status") not in ("queued", "uploading", "processing",
+            if job.get("status") not in ("queued", "uploading", "running", "processing",
+                                         "published", "scheduled"):
+                continue
+            if str(job.get("created_at") or "")[:10] == today:
+                count += 1
+    return count
+
+
+def posts_today_for_workspace(workspace_id: str, platform: str) -> int:
+    """Posts started today (UTC day) on one platform BY one
+    workspace — the central daily budget, keyed by workspace_id
+    (§5.6 / §11.5: one member cannot spend another member's
+    budget). Same statuses as posts_today (attempts, not just
+    successes, scheduled included)."""
+    platform = (platform or "").strip().lower()
+    today = datetime.now(timezone.utc).date().isoformat()
+    with _LOCK:
+        count = 0
+        for job in _load_jobs().values():
+            if job.get("workspace_id") != workspace_id:
+                continue
+            if job.get("platform") != platform:
+                continue
+            if job.get("status") not in ("queued", "uploading", "running", "processing",
                                          "published", "scheduled"):
                 continue
             if str(job.get("created_at") or "")[:10] == today:
@@ -384,19 +961,33 @@ def has_pending_jobs_for_project(project_id: str) -> bool:
 def cancel_job(job_id: str, user_email: str) -> dict:
     """Cancel a scheduled or queued job (owner only). A job already
     uploading cannot be cancelled — it is already on its way."""
+    job = get_job(job_id)
+    if job is None:
+        raise ValueError(f"Publish job not found: {job_id}.")
+    if job.get("user_id") != (user_email or "").strip().lower():
+        raise ValueError("This publish job belongs to another account.")
+    if job.get("status") not in ("scheduled", "queued"):
+        raise ValueError(f"This job is {job.get('status')} — only a scheduled or queued job can be cancelled.")
+    updated = _update_job(job_id, status="cancelled",
+                          claimed_by=None, heartbeat_at=None)
+    return dict(updated or job)
+
+
+def cancel_scheduled_for_user(user_email: str) -> int:
+    """Cancel every scheduled/queued publish job of one account (ban
+    effect). Returns how many jobs were cancelled."""
+    email = (user_email or "").strip().lower()
+    count = 0
     with _LOCK:
         jobs = _load_jobs()
-        job = jobs.get(job_id)
-        if job is None:
-            raise ValueError(f"Publish job not found: {job_id}.")
-        if job.get("user_id") != (user_email or "").strip().lower():
-            raise ValueError("This publish job belongs to another account.")
-        if job.get("status") not in ("scheduled", "queued"):
-            raise ValueError(f"This job is {job.get('status')} — only a scheduled or queued job can be cancelled.")
-        job["status"] = "cancelled"
-        job["updated_at"] = _now_iso()
-        _save_jobs(jobs)
-    return dict(job)
+        for job in jobs.values():
+            if job.get("user_id") == email and job.get("status") in ("scheduled", "queued"):
+                job["status"] = "cancelled"
+                job["updated_at"] = _now_iso()
+                count += 1
+        if count:
+            _save_jobs(jobs)
+    return count
 
 
 def reschedule_job(job_id: str, user_email: str, scheduled_for: str,
@@ -410,35 +1001,32 @@ def reschedule_job(job_id: str, user_email: str, scheduled_for: str,
         raise ValueError("Give a valid date and time to schedule the post for.")
     if target <= datetime.now(timezone.utc):
         raise ValueError("The scheduled time must be in the future.")
-    with _LOCK:
-        jobs = _load_jobs()
-        job = jobs.get(job_id)
-        if job is None:
-            raise ValueError(f"Publish job not found: {job_id}.")
-        if job.get("user_id") != (user_email or "").strip().lower():
-            raise ValueError("This publish job belongs to another account.")
-        if job.get("status") != "scheduled":
-            raise ValueError(f"This job is {job.get('status')} — only a scheduled job can be rescheduled.")
-        try:
-            from . import projects as projects_mod
+    job = get_job(job_id)
+    if job is None:
+        raise ValueError(f"Publish job not found: {job_id}.")
+    if job.get("user_id") != (user_email or "").strip().lower():
+        raise ValueError("This publish job belongs to another account.")
+    if job.get("status") != "scheduled":
+        raise ValueError(f"This job is {job.get('status')} — only a scheduled job can be rescheduled.")
+    try:
+        from . import projects as projects_mod
 
-            project = projects_mod.get_project(job.get("project_id") or "")
-            expires_at = (project or {}).get("expires_at") if isinstance(project, dict) else None
-            if expires_at:
-                expiry = _parse_when(str(expires_at))
-                if expiry is not None and target > expiry:
-                    raise ValueError(
-                        f"This clip is kept only until {expiry.strftime('%Y-%m-%d %H:%M UTC')} — "
-                        "it would be deleted before the new time. Pick an earlier time or extend the project's retention.")
-        except ValueError:
-            raise
-        except Exception:  # noqa: BLE001 — a missing project record never blocks a reschedule
-            pass
-        job["scheduled_for"] = target.isoformat()
-        job["timezone"] = (timezone_name or job.get("timezone") or "UTC").strip() or "UTC"
-        job["updated_at"] = _now_iso()
-        _save_jobs(jobs)
-    return dict(job)
+        project = projects_mod.get_project(job.get("project_id") or "")
+        expires_at = (project or {}).get("expires_at") if isinstance(project, dict) else None
+        if expires_at:
+            expiry = _parse_when(str(expires_at))
+            if expiry is not None and target > expiry:
+                raise ValueError(
+                    f"This clip is kept only until {expiry.strftime('%Y-%m-%d %H:%M UTC')} — "
+                    "it would be deleted before the new time. Pick an earlier time or extend the project's retention.")
+    except ValueError:
+        raise
+    except Exception:  # noqa: BLE001 — a missing project record never blocks a reschedule
+        pass
+    updated = _update_job(
+        job_id, scheduled_for=target.isoformat(),
+        timezone=(timezone_name or job.get("timezone") or "UTC").strip() or "UTC")
+    return dict(updated or job)
 
 
 def uploads_today(user_email: str, platform: str | None = None) -> int:
@@ -456,7 +1044,7 @@ def uploads_today(user_email: str, platform: str | None = None) -> int:
                 continue
             if platform and job.get("platform") != platform:
                 continue
-            if job.get("status") not in ("queued", "uploading", "processing", "published"):
+            if job.get("status") not in ("queued", "uploading", "running", "processing", "published"):
                 continue
             created = str(job.get("created_at") or "")[:10]
             if created == today:
@@ -467,30 +1055,29 @@ def uploads_today(user_email: str, platform: str | None = None) -> int:
 def retry_job(job_id: str, user_email: str) -> dict:
     """Re-queue a failed job (owner only). Raises ValueError when
     the job is missing, not theirs, or not in a retryable state."""
-    with _LOCK:
-        jobs = _load_jobs()
-        job = jobs.get(job_id)
-        if job is None:
-            raise ValueError(f"Publish job not found: {job_id}.")
-        if job.get("user_id") != (user_email or "").strip().lower():
-            raise ValueError("This publish job belongs to another account.")
-        if job.get("status") not in ("failed", "queued"):
-            raise ValueError(f"This job is {job.get('status')} — only a failed job can be retried.")
-        job["status"] = "queued"
-        job["error_code"] = None
-        job["error_message"] = None
-        job["last_error"] = None
-        job["deferred_reason"] = None
-        job["next_attempt_at"] = None
-        job["attempts"] = 0
-        job["updated_at"] = _now_iso()
-        _save_jobs(jobs)
+    job = get_job(job_id)
+    if job is None:
+        raise ValueError(f"Publish job not found: {job_id}.")
+    if job.get("user_id") != (user_email or "").strip().lower():
+        raise ValueError("This publish job belongs to another account.")
+    if job.get("status") not in ("failed", "queued"):
+        raise ValueError(f"This job is {job.get('status')} — only a failed job can be retried.")
+    updated = _update_job(
+        job_id, status="queued", error_code=None, error_message=None,
+        last_error=None, deferred_reason=None, next_attempt_at=None,
+        attempts=0, claimed_by=None, heartbeat_at=None)
     _ensure_worker()
-    return dict(job)
+    return dict(updated or job)
 
 
 def _update_job(job_id: str, **fields) -> dict | None:
-    with _LOCK:
+    """Single-row update. DB: one PATCH (atomic per row — two
+    workers updating different jobs never clobber each other).
+    JSON: the load-modify-save under the process lock, as before."""
+    if store_backend() == "db":
+        with _LOCK:
+            return _db_update_job(job_id, fields)
+    with _LOCK, _jobs_file_lock():
         jobs = _load_jobs()
         job = jobs.get(job_id)
         if job is None:
@@ -524,16 +1111,24 @@ def _refresh_connection(job: dict) -> None:
     scheduled post does not die on an expired token. Best effort —
     a failed refresh never stops the attempt (the upload itself
     reports the expired token honestly). TikTok refreshes inside
-    its own uploader."""
+    its own uploader. A workspace job refreshes the WORKSPACE
+    connection (§11.5) — never a member's personal token."""
     platform = job.get("platform") or "youtube"
     user = job.get("user_id") or ""
+    ws_id = job.get("workspace_id")
     try:
         if platform == "instagram":
             from . import instagram_graph as instagram_graph_mod
-            instagram_graph_mod.refresh_token_for_user(user)
+            if ws_id:
+                instagram_graph_mod.refresh_token_for_workspace(ws_id)
+            else:
+                instagram_graph_mod.refresh_token_for_user(user)
         elif platform == "facebook":
             from . import facebook_graph as facebook_graph_mod
-            facebook_graph_mod.refresh_page_token_for_user(user)
+            if ws_id:
+                facebook_graph_mod.refresh_page_token_for_workspace(ws_id)
+            else:
+                facebook_graph_mod.refresh_page_token_for_user(user)
     except Exception:  # noqa: BLE001 - refresh is best effort
         pass
 
@@ -550,6 +1145,54 @@ def _default_uploader(job: dict) -> dict:
     path = render_mod.CLIPS_DIR / project_id / f"{job['clip_id']}.mp4"
     if not path.is_file():
         raise ValueError("The clip file is missing — render it again first.")
+    # Phase 7 (§11.5): a workspace job uploads through the WORKSPACE
+    # connection only — never through the acting member's personal
+    # account. The per-platform workspace uploaders resolve tokens
+    # from the workspace record (connections/ws_<hash>.json).
+    if job.get("connection_id") == "workspace":
+        ws_id = str(job.get("workspace_id") or "")
+        if not ws_id:
+            raise ValueError(
+                "This publish job is marked for a workspace, but no workspace is recorded on it — re-queue the clip from the workspace project.")
+        if platform == "youtube":
+            from . import youtube_publish as youtube_publish_mod
+
+            return youtube_publish_mod.upload_video_as_workspace(
+                ws_id, str(path), job["title"], job.get("description") or "",
+                job.get("privacy") or "private", job.get("tags") or [])
+        if platform == "instagram":
+            from . import instagram_graph as instagram_graph_mod
+
+            ttl = int(settings_mod.get("signed_url_ttl_minutes") or 60)
+            return instagram_graph_mod.publish_reel_as_workspace(
+                ws_id, str(path), _instagram_caption(job), _app_base_url(), ttl)
+        if platform == "facebook":
+            from . import facebook_graph as facebook_graph_mod
+
+            return facebook_graph_mod.publish_reel_as_workspace(
+                ws_id, str(path), _facebook_caption(job),
+                page_id=job.get("page_id"))
+        if platform == "tiktok":
+            from . import tiktok_publish as tiktok_publish_mod
+
+            result = tiktok_publish_mod.publish_video_as_workspace(
+                ws_id, str(path), job["title"], _tiktok_privacy(job))
+            requested_tt = _tiktok_privacy(job)
+            actual_tt = str(result.get("privacy") or "SELF_ONLY")
+            if (settings_mod.get("tiktok_audit_status") == "pending"
+                    and requested_tt != "SELF_ONLY"):
+                actual_tt = "SELF_ONLY"
+            if result.get("status") == "processing":
+                return {"video_id": str(result.get("publish_id") or ""),
+                        "url": str(result.get("url") or ""),
+                        "privacy": requested_tt,
+                        "actual_privacy": actual_tt,
+                        "processing": True}
+            return {"video_id": str(result.get("post_id") or result.get("publish_id") or ""),
+                    "url": str(result.get("url") or ""),
+                    "privacy": requested_tt,
+                    "actual_privacy": actual_tt}
+        raise ValueError(f"Unknown platform: {platform}.")
     if platform == "youtube":
         from . import youtube_publish as youtube_publish_mod
 
@@ -663,7 +1306,7 @@ def _fail_or_retry(job_id: str, job: dict, message: str) -> dict | None:
         return _update_job(
             job_id, status="queued", next_attempt_at=when,
             error_code=_error_code(message), error_message=message,
-            last_error=message)
+            last_error=message, claimed_by=None, heartbeat_at=None)
     updated = _update_job(job_id, status="failed",
                           error_code=_error_code(message), error_message=message,
                           last_error=message)
@@ -671,17 +1314,41 @@ def _fail_or_retry(job_id: str, job: dict, message: str) -> dict | None:
     return updated
 
 
-def process_one_job(job_id: str, uploader=None) -> dict | None:
+def process_one_job(job_id: str, uploader=None,
+                    expected_claim: str | None = None) -> dict | None:
     """Run one queued/scheduled job to completion (or back to queued
     when the quota is out / an attempt failed and retries remain).
     Returns the final job record, or None when the job is missing,
     not runnable, or still deferred. ``uploader`` is a test seam: a
     function taking the job dict and returning the upload result
     {video_id, url, privacy, actual_privacy} (and "processing": True
-    when the platform is still working on it)."""
+    when the platform is still working on it). ``expected_claim`` is
+    the worker id that claimed this job: when given, the job is only
+    run when its stored ``claimed_by`` still matches — a second
+    worker that somehow picked up the same job id stands down
+    instead of posting twice. Idempotency at the claim: a job that
+    already carries a platform_video_id is never uploaded again."""
     job = get_job(job_id)
-    if job is None or job.get("status") not in ("queued", "scheduled"):
+    if job is None or job.get("status") not in ("queued", "scheduled", "running"):
         return None
+    if job.get("status") == "running":
+        # Claimed via claim_publish_job (DB RPC) or the JSON claim:
+        # the claim already counted this attempt (attempts +1).
+        # When expected_claim is given (the per-platform worker
+        # loop), only the claiming worker may run it — that is the
+        # double-post guard. A direct call (expected_claim None —
+        # tests driving the job in-process, the module's historical
+        # contract) runs it too: no production path calls
+        # process_one_job without a claim (the only production
+        # caller is the worker loop), so the bypass cannot post
+        # twice in production.
+        if expected_claim is not None and job.get("claimed_by") != expected_claim:
+            return None
+        attempts_already_counted = True
+    else:
+        if expected_claim is not None and job.get("claimed_by") != expected_claim:
+            return None
+        attempts_already_counted = False
     if not _is_due(job):
         return None
     platform = job.get("platform") or "youtube"
@@ -693,12 +1360,35 @@ def process_one_job(job_id: str, uploader=None) -> dict | None:
     # die on an expired token.
     _refresh_connection(job)
     upload = uploader or _default_uploader
-    attempts = int(job.get("attempts") or 0) + 1
-    _update_job(job_id, status="uploading", attempts=attempts)
+    attempts = int(job.get("attempts") or 0) + (0 if attempts_already_counted else 1)
+    _update_job(job_id, status="uploading", attempts=attempts,
+                heartbeat_at=_now_iso())
     job = get_job(job_id) or job
+    # Idempotency at the claim, before any platform call: if another
+    # job with this same key already published (a create-time race
+    # that slipped past dedupe), this one stands down instead of
+    # posting twice. The DB unique constraint makes this unreachable
+    # in DB mode; it is defence-in-depth for the JSON store.
+    key = job.get("idempotency_key") or ""
+    if key:
+        for other in _load_jobs().values():
+            if (other.get("id") != job_id
+                    and other.get("idempotency_key") == key
+                    and other.get("user_id") == job.get("user_id")
+                    and other.get("clip_id") == job.get("clip_id")
+                    and other.get("platform") == platform
+                    and other.get("status") == "published"):
+                return _update_job(
+                    job_id, status="failed", error_code="DUPLICATE",
+                    error_message=f"This post already went out as job {other.get('id')} — not posted twice.",
+                    last_error="duplicate idempotency key",
+                    claimed_by=None, heartbeat_at=None)
     # The attempt itself consumes the quota — record it before the
-    # call so the budget can never be overspent by a race.
-    record_quota_use(platform, UPLOAD_COSTS.get(platform, 1))
+    # call so the budget can never be overspent by a race. A
+    # workspace attempt is also tallied under the workspace's own
+    # key (§11.5).
+    record_quota_use(platform, UPLOAD_COSTS.get(platform, 1),
+                     workspace_id=job.get("workspace_id"))
     try:
         result = upload(job)
     except Exception as e:  # noqa: BLE001 — any upload failure is a job failure, never a crash
@@ -733,10 +1423,16 @@ def process_one_job(job_id: str, uploader=None) -> dict | None:
         forced_private = bool(requested != "SELF_ONLY" and actual == "SELF_ONLY")
     else:
         forced_private = bool(requested != "private" and actual == "private")
+    # Record the platform's returned media/video id on the row FIRST,
+    # while still uploading — then mark published. A crash between
+    # the two leaves an uploading job that already carries its id
+    # (startup recovery re-queues it, and the idempotency check at
+    # claim time means it is never posted twice).
+    _update_job(
+        job_id, platform_video_id=video_id,
+        platform_url=str((result or {}).get("url") or _platform_fallback_url(platform, video_id)))
     updated = _update_job(
         job_id, status="published",
-        platform_video_id=video_id,
-        platform_url=str((result or {}).get("url") or _platform_fallback_url(platform, video_id)),
         actual_privacy=actual, forced_private=forced_private,
         error_code=None, error_message=None, last_error=None,
         deferred_reason=None, next_attempt_at=None)
@@ -874,25 +1570,37 @@ def recheck_processing_job(job_id: str) -> dict | None:
     return None
 
 
-# --- worker thread ---------------------------------------------------------
+# --- per-platform worker threads -------------------------------------------
+# W3 (2026-11-27): one claimer thread per platform (concurrency 1
+# each), replacing the old single sequential worker. Each thread
+# claims ONLY its own platform through claim_next_job (RPC SKIP
+# LOCKED in DB mode), then runs the claimed job with its worker id
+# as expected_claim. A platform's worker never takes another
+# platform's job; two workers for the same platform never run the
+# same job (the claim is the mutex). ``_ensure_worker`` is kept as
+# the old entry point (create/retry call it) and now starts all four
+# claimers. Disabled with SHORTSAGE_PUBLISH_JOBS_WORKERS_ENABLED=0
+# (test suites that drive process_one_job themselves).
 
-_WORKER_STARTED = False
+_WORKER_STARTED: dict[str, bool] = {}
 _WORKER_LOCK = threading.Lock()
 
 
-def _worker_loop() -> None:
+def _worker_id(platform: str) -> str:
+    return f"publish-{platform}-{os.getpid()}"
+
+
+def _platform_worker_loop(platform: str) -> None:
+    worker = _worker_id(platform)
     while True:
         try:
-            with _LOCK:
-                jobs = _load_jobs()
-                due = [j for j in jobs.values()
-                       if j.get("status") in ("queued", "scheduled")
-                       and _is_due(j)]
-                processing = [j for j in jobs.values()
-                              if j.get("status") == "processing"]
-            due.sort(key=lambda j: j.get("scheduled_for") or j.get("created_at") or "")
-            for job in due:
-                process_one_job(job["id"])
+            claimed = claim_next_job(platform, worker)
+            if claimed is not None:
+                process_one_job(claimed["id"], expected_claim=worker)
+            jobs = _load_jobs()
+            processing = [j for j in jobs.values()
+                          if j.get("platform") == platform
+                          and j.get("status") == "processing"]
             for job in processing:
                 recheck_processing_job(job["id"])
         except Exception:  # noqa: BLE001 — the worker thread must never die
@@ -900,11 +1608,29 @@ def _worker_loop() -> None:
         time.sleep(5)
 
 
-def _ensure_worker() -> None:
-    global _WORKER_STARTED
+def ensure_workers() -> dict[str, bool]:
+    """Start one claimer thread per platform (idempotent). Returns
+    which platforms have a running claimer. A no-op when
+    SHORTSAGE_PUBLISH_JOBS_WORKERS_ENABLED=0."""
+    if os.environ.get("SHORTSAGE_PUBLISH_JOBS_WORKERS_ENABLED",
+                      "1").strip() == "0":
+        return dict(_WORKER_STARTED)
     with _WORKER_LOCK:
-        if _WORKER_STARTED:
-            return
-        _WORKER_STARTED = True
-        thread = threading.Thread(target=_worker_loop, daemon=True, name="publish-jobs-worker")
-        thread.start()
+        for platform in PLATFORMS:
+            if _WORKER_STARTED.get(platform):
+                continue
+            _WORKER_STARTED[platform] = True
+            thread = threading.Thread(
+                target=_platform_worker_loop, args=(platform,),
+                daemon=True, name=f"publish-jobs-worker-{platform}")
+            thread.start()
+    return dict(_WORKER_STARTED)
+
+
+def _ensure_worker() -> None:
+    ensure_workers()
+
+
+def workers_enabled() -> bool:
+    return os.environ.get("SHORTSAGE_PUBLISH_JOBS_WORKERS_ENABLED",
+                          "1").strip() != "0"

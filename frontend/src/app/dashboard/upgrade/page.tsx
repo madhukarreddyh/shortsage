@@ -13,6 +13,7 @@ import StickyPayBar from '@/components/pricing/StickyPayBar';
 import CompareTable from '@/components/pricing/CompareTable';
 import FaqAccordion from '@/components/pricing/FaqAccordion';
 import PricingCta from '@/components/pricing/PricingCta';
+import { FlashSaleBanner, salePriceFor, useFlashSale } from '@/components/FlashSaleBanner';
 import { formatMoney, isFreePlan, planTotal, type Billing, type Currency } from '@/components/pricing/pricing-utils';
 
 /** Upgrade / pay for a plan — SERVER-ONLY pricing. The page only
@@ -48,6 +49,9 @@ export default function UpgradePage() {
   const [subscribeBusy, setSubscribeBusy] = useState(false);
   const [subscribeStatus, setSubscribeStatus] = useState<'idle' | 'checkout' | 'activating' | 'active' | 'failed'>('idle');
   const [subscribeMsg, setSubscribeMsg] = useState('');
+  // The live flash sale (server-computed prices). Called here, at
+  // the top, before any early return — hooks must run every render.
+  const flashSale = useFlashSale();
 
   // Launch offer: the order summary shows the "first month free"
   // hint while the server says an offer is active. The offer itself
@@ -303,8 +307,15 @@ export default function UpgradePage() {
   const isCurrent = selected !== null && sub.plan_slug === selected.slug && sub.billing === billing;
   const canPay = selected !== null && !isFree && !isContact && !isCurrent && selected.is_active
     && availableGateways.length > 0 && gateway !== '';
+  // The live flash sale: the summary and the sticky bar show the
+  // server's sale price for the selected plan + billing; the
+  // checkout charges the same server price.
+  const selectedSale = selected ? salePriceFor(flashSale, selected.slug, billing, currency) : null;
+  const selectedSaleTotal = selectedSale
+    ? (billing === 'yearly' ? selectedSale.sale_total_minor : selectedSale.sale_minor)
+    : null;
   const totalLabel = selected
-    ? (isContact ? 'Custom pricing' : isFree ? 'Free' : formatMoney(planTotal(selected, billing, currency), currency))
+    ? (isContact ? 'Custom pricing' : isFree ? 'Free' : formatMoney(planTotal(selected, billing, currency, selectedSaleTotal), currency))
     : '';
 
   return (
@@ -384,14 +395,14 @@ export default function UpgradePage() {
           ) : (
             <div className="mt-3 space-y-2" role="radiogroup" aria-label="Payment gateway">
               {availableGateways.map((g) => (
-                <label key={g.gateway} className="flex cursor-pointer items-start gap-3 rounded-[10px] border border-[color:var(--ss-line)] p-3 text-sm hover:border-[color:var(--ss-ember)]">
+                <label key={g.gateway} className="flex cursor-pointer items-start gap-3 rounded-[10px] border border-[color:var(--ss-line)] p-3 text-sm hover:border-[color:var(--ss-accent)]">
                   <input
                     type="radio"
                     name="gateway"
                     value={g.gateway}
                     checked={gateway === g.gateway}
                     onChange={() => pickGateway(g.gateway)}
-                    className="mt-1 accent-[color:var(--ss-ember)]"
+                    className="mt-1 accent-[color:var(--ss-accent)]"
                   />
                   <span>
                     <strong>{g.name}</strong>
@@ -419,7 +430,7 @@ export default function UpgradePage() {
           )}
 
           <div className="mt-5">
-            <OrderSummary plan={selected} billing={billing} currency={currency} order={order} offerActive={offerActive} />
+            <OrderSummary plan={selected} billing={billing} currency={currency} order={order} offerActive={offerActive} saleMinor={selectedSale?.sale_minor ?? null} saleTotalMinor={selectedSaleTotal} />
           </div>
 
           {currency === 'INR' && billingMe?.razorpay_configured && selected && !isFree && !isContact && !isCurrent && (

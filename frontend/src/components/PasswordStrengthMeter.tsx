@@ -80,7 +80,7 @@ export default function PasswordStrengthMeter({ password, identity }: { password
         <span className="text-gray-400">Password strength</span>
         <span className={`font-semibold capitalize ${labelColor}`}>{label} ({score}/6)</span>
       </div>
-      <div className="h-2 overflow-hidden rounded-full bg-[#2a2a3d]" role="progressbar" aria-valuenow={score} aria-valuemin={0} aria-valuemax={6}>
+      <div className="h-2 overflow-hidden rounded-full bg-[var(--ss-raised)]" role="progressbar" aria-valuenow={score} aria-valuemin={0} aria-valuemax={6}>
         <div className={`h-full rounded-full ${barColor} transition-all`} style={{ width: `${(score / 6) * 100}%` }} />
       </div>
       <ul className="space-y-1 text-xs">

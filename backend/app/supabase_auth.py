@@ -25,8 +25,11 @@ Rules:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
+import threading
+import time
 
 import httpx
 from dotenv import load_dotenv
@@ -63,12 +66,17 @@ def _client() -> httpx.Client:
 
 class SupabaseAuthError(Exception):
     """An error from Supabase Auth. `status` is the HTTP status to
-    return to the client; `detail` is safe to show (no secrets)."""
+    return to the client; `detail` is safe to show (no secrets).
+    `error_code` is GoTrue's machine-readable code when present
+    (e.g. "user_banned") — callers use it to tell a banned user
+    apart from a wrong password, since BOTH come back as HTTP 400
+    on the password-grant endpoint."""
 
-    def __init__(self, status: int, detail: str):
+    def __init__(self, status: int, detail: str, error_code: str | None = None):
         super().__init__(detail)
         self.status = status
         self.detail = detail
+        self.error_code = error_code
 
 
 def configured() -> bool:
@@ -176,19 +184,32 @@ def _post(path: str, payload: dict, headers: dict[str, str]) -> dict:
         logger.warning("Supabase Auth request failed: %s", type(exc).__name__)
         raise SupabaseAuthError(502, "Could not reach the auth service. Try again.") from exc
     if resp.status_code >= 400:
-        raise SupabaseAuthError(_map_status(resp), _error_detail(resp))
+        try:
+            _code = (resp.json() or {}).get("error_code") or ""
+        except Exception:  # noqa: BLE001 - unreadable body means no code
+            _code = ""
+        raise SupabaseAuthError(_map_status(resp), _error_detail(resp),
+                                error_code=_code or None)
     try:
         return resp.json()
     except Exception as exc:
         raise SupabaseAuthError(502, "Auth service returned an unreadable response.") from exc
 
 
-def sign_up(email: str, password: str, name: str | None = None) -> dict:
+def sign_up(email: str, password: str, name: str | None = None, auto_confirm: bool = False) -> dict:
     """Create a Supabase Auth user. Returns the public session shape;
-    when email confirmation is enabled there is no access token yet."""
+    when email confirmation is enabled there is no access token yet.
+    auto_confirm=True sends "email_confirm": True in the signup
+    payload — GoTrue accepts it on the public endpoint and creates a
+    confirmed user (verified live 2026-11-24: token issued at once,
+    email_confirmed_at set). Used when the app's email verification
+    is OFF, so the app setting — not Supabase's project "Confirm
+    email" setting — decides whether a session is issued."""
     payload: dict = {"email": email, "password": password}
     if name:
         payload["data"] = {"name": name}
+    if auto_confirm:
+        payload["email_confirm"] = True
     data = _post("/auth/v1/signup", payload, _anon_headers())
     session = _public_session(data)
     if session["user"]:
@@ -197,6 +218,41 @@ def sign_up(email: str, password: str, name: str | None = None) -> dict:
             if not session["access_token"]
             else "Account created. Welcome to ShortSage."
         )
+    return session
+
+
+def sign_up_auto_confirmed(email: str, password: str, name: str | None = None) -> dict:
+    """Signup with the email auto-confirmed, whatever the Supabase
+    project's own "Confirm email" setting says — the app's
+    email_verification_enabled=OFF is authoritative, so the caller
+    always gets an immediate session.
+
+    Approach A: "email_confirm": True in the signup payload (GoTrue
+    accepts it on the public endpoint — verified live 2026-11-24).
+    Approach B (fallback): if GoTrue still issues no access token,
+    confirm the user with the service key and sign in with the
+    password to mint the session (verified live 2026-11-24: an
+    unconfirmed user is refused 400 "Email not confirmed", and after
+    confirm_user_email the same password signs in with a token).
+    Raises SupabaseAuthError when no session can be issued — the
+    caller must fail loudly, never show a "check your email" screen
+    for an account that needs no verification."""
+    session = sign_up(email, password, name=name, auto_confirm=True)
+    if session.get("access_token"):
+        return session
+    user_id = (session.get("user") or {}).get("id")
+    if not user_id:
+        raise SupabaseAuthError(502, "Signup did not return a user.")
+    if not service_configured():
+        raise SupabaseAuthError(
+            502, "Email verification is off but the auth service did not issue a session "
+            "and the service key is not configured to confirm the account.")
+    logger.warning(
+        "Signup issued no session with email verification off; confirming via admin API")
+    confirm_user_email(user_id)
+    session = sign_in(email, password)
+    if not session.get("access_token"):
+        raise SupabaseAuthError(502, "Signup could not issue a session. Try signing in.")
     return session
 
 
@@ -259,6 +315,23 @@ def get_user(access_token: str) -> dict:
     except httpx.RequestError as exc:
         logger.warning("Supabase Auth request failed: %s", type(exc).__name__)
         raise SupabaseAuthError(502, "Could not reach the auth service. Try again.") from exc
+    if resp.status_code == 403:
+        # GoTrue 403 has TWO meanings: "user_banned" (the token is
+        # authentic but the user is banned — the GoTrue-level ban
+        # revoke_sessions sets) and "bad_jwt" (malformed/forged
+        # token). Only user_banned preserves the 403 — _resolve_identity
+        # turns it into the app's ban gate (403 + ban message) instead
+        # of a misleading 401, and the allow-banned endpoints can still
+        # resolve the identity from the JWT payload. A bad_jwt is a
+        # 401 like any other invalid token (and must NEVER reach the
+        # JWT-payload fallback — its payload is attacker-controlled).
+        try:
+            error_code = (resp.json() or {}).get("error_code") or ""
+        except Exception:  # noqa: BLE001 - unreadable body means "not banned"
+            error_code = ""
+        if error_code == "user_banned":
+            raise SupabaseAuthError(403, "This account is banned.")
+        raise SupabaseAuthError(401, "Invalid or expired session. Sign in again.")
     if resp.status_code >= 400:
         raise SupabaseAuthError(401, "Invalid or expired session. Sign in again.")
     try:
@@ -268,6 +341,78 @@ def get_user(access_token: str) -> dict:
     if not user or not user.get("id"):
         raise SupabaseAuthError(401, "Invalid or expired session. Sign in again.")
     return user
+
+
+# --- Verified-token cache -------------------------------------------------
+# A verified Bearer <redacted> is expensive: every get_user() call is a
+# synchronous HTTP round-trip to Supabase (GET /auth/v1/user), typically
+# 0.9–1.5 s from this VM. A page load fires a dozen authenticated API
+# calls, so without a cache the user pays that cost on every request.
+#
+# SECURITY TRADEOFF (user-approved 2026-11-27): a SUCCESSFUL
+# verification is cached for 60 s, keyed by SHA-256 of the token. A
+# token revoked at Supabase inside that window is still accepted
+# until its entry expires (at most 60 s). That is the tradeoff for
+# making login fast. Only successful verifications are cached — a
+# 401/502 is never cached, so a bad token fails again immediately on
+# the next request. The cache holds token -> PUBLIC USER only (id,
+# email, name); it never decides bans — _enforce_not_banned runs on
+# every request regardless of the cache, so a ban issued mid-TTL
+# takes effect at once.
+#
+# Raw tokens are NEVER stored or logged — only their SHA-256 hash is
+# the key. Bounded (2000 entries); when full the whole cache is
+# cleared (simple, safe: the next requests just re-verify). All
+# access is under one lock. This is the single source of truth for
+# the verification TTL: the rate-limits middleware uses this cache
+# too, instead of keeping its own.
+_TOKEN_CACHE_TTL_SECONDS = 60.0
+_TOKEN_CACHE_MAX = 2000
+_token_cache: dict[str, tuple[dict, float]] = {}
+_token_cache_lock = threading.Lock()
+
+
+def get_cached_user(access_token: str) -> dict | None:
+    """The cached public user for this token, or None on a miss or an
+    expired entry. Pure lookup: never touches the network, never
+    raises. Returns a copy so callers cannot mutate the cached entry."""
+    if not access_token:
+        return None
+    key = hashlib.sha256(access_token.encode("utf-8")).hexdigest()
+    now = time.time()
+    with _token_cache_lock:
+        hit = _token_cache.get(key)
+        if hit is None:
+            return None
+        if hit[1] <= now:
+            del _token_cache[key]
+            return None
+        return dict(hit[0])
+
+
+def get_user_cached(access_token: str) -> dict:
+    """Like get_user(), but a successful verification is cached for
+    _TOKEN_CACHE_TTL_SECONDS. Failures are NOT cached and raise
+    exactly as get_user() does. Every identity resolver calls this,
+    so one page load costs one Supabase round-trip per TTL window,
+    not one per request."""
+    cached = get_cached_user(access_token)
+    if cached is not None:
+        return cached
+    user = get_user(access_token)  # raises on failure; never cached
+    key = hashlib.sha256(access_token.encode("utf-8")).hexdigest()
+    with _token_cache_lock:
+        if len(_token_cache) >= _TOKEN_CACHE_MAX:
+            _token_cache.clear()
+        _token_cache[key] = (dict(user), time.time() + _TOKEN_CACHE_TTL_SECONDS)
+    return user
+
+
+def clear_token_cache() -> None:
+    """Drop every cached verification. Used by tests (and by nothing
+    in production code)."""
+    with _token_cache_lock:
+        _token_cache.clear()
 
 
 def update_user_password(user_id: str, new_password: str) -> bool:
@@ -398,7 +543,8 @@ def delete_user(user_id: str) -> bool:
 
 def confirm_user_email(user_id: str) -> bool:
     """Admin confirm (service key): marks the user's email confirmed.
-    Used ONLY by tests — real users confirm via the email link."""
+    Used by sign_up_auto_confirmed (email verification OFF) and by
+    tests — real users confirm via the email link."""
     if not service_configured():
         raise SupabaseAuthError(501, "Service key is not configured.")
     try:

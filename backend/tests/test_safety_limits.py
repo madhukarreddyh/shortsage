@@ -238,7 +238,18 @@ def ready_project(email: str, video_path: Path) -> str:
 
 def analyze(email: str, project_id: str):
     reset_rate_limits()
-    return req("POST", f"/api/projects/{project_id}/analyze", headers=user_headers(email))
+    # Force language "en" + Standard quality on purpose: the suite's
+    # test videos are ffmpeg testsrc + a 440 Hz sine tone — NO SPEECH —
+    # so Whisper detects "en" at ~0.27 confidence and the benchmark3
+    # language-confidence guard (analysis.py) honestly fails the job
+    # with needs_language_choice. Forcing a language bypasses detection
+    # entirely ("A forced language never triggers this"). Standard
+    # avoids the waiting_for_pro pause for paid-plan users on this
+    # keyless test server. This suite tests safety limits (concurrency
+    # / quotas), not language detection or transcription quality.
+    return req("POST", f"/api/projects/{project_id}/analyze",
+               body={"language": "en", "transcription_quality": "standard"},
+               headers=user_headers(email))
 
 
 def analyze_and_wait(email: str, project_id: str, timeout: int = 240):

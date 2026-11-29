@@ -44,8 +44,8 @@ export default function AdminAuditLog() {
 
   return (
     <AdminShell active="audit" title="Audit log" description="Every admin action, payment, credit and plan change — newest first.">
-      <div className="mt-2 flex gap-3 rounded-xl border border-[var(--ss-ember)] bg-[var(--ss-ember-soft)] p-4">
-        <ScrollText size={20} className="mt-0.5 shrink-0 text-[var(--ss-ember)]" />
+      <div className="mt-2 flex gap-3 rounded-xl border border-[var(--ss-accent)] bg-[var(--ss-accent-soft)] p-4">
+        <ScrollText size={20} className="mt-0.5 shrink-0 text-[var(--ss-accent-text)]" />
         <p className="text-sm leading-relaxed text-[var(--ss-text)]">
           Read-only: there is no way to edit or delete audit entries from the admin panel or the API.
           Admin actions record who did it (the signed-in admin&apos;s email, or &ldquo;admin&rdquo; when no email was recorded),
@@ -60,7 +60,7 @@ export default function AdminAuditLog() {
             key={s.value}
             type="button"
             onClick={() => setSource(s.value)}
-            className={`rounded-[10px] border px-3 py-1 text-sm ${source === s.value ? 'border-[var(--ss-ember)] bg-[var(--ss-ember-soft)] font-semibold text-[var(--ss-ember)]' : 'border-[var(--ss-line)] text-[var(--ss-text)]'}`}
+            className={`rounded-[10px] border px-3 py-1 text-sm ${source === s.value ? 'border-[var(--ss-accent)] bg-[var(--ss-accent-soft)] font-semibold text-[var(--ss-accent-text)]' : 'border-[var(--ss-line)] text-[var(--ss-text)]'}`}
           >
             {s.label}
           </button>

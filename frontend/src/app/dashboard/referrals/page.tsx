@@ -131,7 +131,7 @@ export default function ReferralsPage() {
               Extra minutes on the dashboard — with top-up minutes. */}
           <p className="mt-3 text-sm text-[var(--ss-muted)]">Your spendable referral minutes live in <Link href="/dashboard#credits" className="font-semibold text-brand">Extra minutes on your dashboard</Link>, together with any top-up minutes. They expire 90 days after they are earned.</p>
           <div className="mt-4 h-3 overflow-hidden rounded-lg bg-[var(--ss-raised)]" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label="Referral progress">
-            <div className="h-full bg-[var(--ss-ember)]" style={{ width: `${pct}%` }} />
+            <div className="h-full bg-[var(--ss-accent)]" style={{ width: `${pct}%` }} />
           </div>
 
           <div className="surface mt-6 p-5">

@@ -911,9 +911,21 @@ def process_live_cut_job(job_id: str) -> None:
     out_path = str(out_dir / f"{clip_id}.mp4")
     ass_path = str(out_dir / f"{clip_id}.ass")
     try:
+        # Phase 7 (§5.6): a cut into an attached workspace project
+        # applies the WORKSPACE brand kit, never the acting member's
+        # personal kit. A missing project (or a session-id project)
+        # means the personal kit, exactly as before.
+        _lw_project = None
+        try:
+            from . import projects as _projects_mod
+
+            _lw_project = _projects_mod.get_project(project_id)
+        except Exception:  # noqa: BLE001 — a missing project means personal kit
+            _lw_project = None
         facts = render_mod.render_clip(source_path, clip, ratio, plan_slug,
                                        caption_code, segments, out_path, ass_path,
-                                       user_email=user_email)
+                                       user_email=user_email,
+                                       workspace_id=(_lw_project or {}).get("workspace_id"))
     except Exception as e:  # noqa: BLE001 - a failed cut settles 0 clips
         for p in (out_path, ass_path):
             try:

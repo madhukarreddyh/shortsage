@@ -77,10 +77,12 @@ import json
 import os
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
 from . import credits as credits_mod
+from . import invoices as invoices_mod
 from . import notifications as notifications_mod
 from . import plans as plans_mod
 from . import subscriptions as subscriptions_mod
@@ -436,12 +438,25 @@ def create_subscription(email: str, plan_slug: str, period: str, currency: str =
     rzp_plan_id = _rzp_plan_id(plan_slug, period, currency)
     if not rzp_plan_id:
         raise RazorpayError("This plan is not synced to Razorpay yet — the admin needs to run 'Sync plans to Razorpay' first.")
-    data = _rzp_request("POST", "/subscriptions", {
-        "plan_id": rzp_plan_id,
-        "total_count": TOTAL_COUNT[period],
-        "customer_notify": 1,
-        "notes": {"user_id": email, "plan_id": plan_slug},
-    })
+    try:
+        data = _rzp_request("POST", "/subscriptions", {
+            "plan_id": rzp_plan_id,
+            "total_count": TOTAL_COUNT[period],
+            "customer_notify": 1,
+            "notes": {"user_id": email, "plan_id": plan_slug},
+        })
+    except RazorpayError as e:
+        # The gateway refused the order (e.g. a 502) — the user only
+        # sees a checkout error, so alert the admin inbox too: without
+        # this, a failing gateway is invisible until someone complains.
+        _audit("subscription_create_failed", email,
+               f"{plan_slug}/{period}/{currency}: {str(e)[:200]}")
+        notifications_mod.notify_admin(
+            "gateway_error", "Payment gateway failed at checkout",
+            f"Razorpay refused a subscription for {email} "
+            f"({plan_slug}/{period}/{currency}): {str(e)[:200]} — the user "
+            "saw a checkout error. Check /handrika/payments.")
+        raise
     rzp_id = str(data.get("id") or "")
     if not rzp_id:
         raise RazorpayError("Razorpay returned no subscription id.")
@@ -486,6 +501,85 @@ def verify_webhook_signature(raw_body: bytes, signature: str) -> bool:
 
 
 # --- Webhook handling ---------------------------------------------------------
+
+def _plan_price_minor(plan, billing_period: str, currency: str) -> int:
+    """Server-side plan price in minor units, for the invoice
+    fallback when the webhook carries no payment entity."""
+    if plan is None:
+        return 0
+    if (billing_period or "monthly") == "yearly":
+        if currency == "USD":
+            return int(plan.price_yearly_total_usd_cents or 0)
+        return int(plan.price_yearly_total_inr_paise or 0)
+    if currency == "USD":
+        return int(plan.price_monthly_usd_cents or 0)
+    return int(plan.price_monthly_inr_paise or 0)
+
+
+def _create_invoice_for_period(sub: dict, current_start: int, current_end: int,
+                               payment: dict | None, event: str) -> None:
+    """W4 hook: after a VERIFIED webhook grants a period, create the
+    invoice (purchase for subscription.activated, renewal for
+    subscription.charged). Best-effort and never raising: a failed
+    invoice must never undo a paid grant — the failure is audited
+    so it can be backfilled later. Idempotency lives in
+    invoices.create_invoice (transaction_id) plus the grant guard
+    in _grant_period, so a replayed webhook never invoices twice."""
+    try:
+        plan = plans_mod.get_plan(sub.get("plan_id"))
+        currency = str((payment or {}).get("currency") or sub.get("currency") or "INR").upper()
+        amount_minor = int((payment or {}).get("amount") or 0)
+        if amount_minor <= 0:
+            amount_minor = _plan_price_minor(plan, sub.get("billing_period"), currency)
+        txn = str((payment or {}).get("razorpay_payment_id") or "")
+        if not txn:
+            # No payment entity in the webhook: the period itself is
+            # the unique key (one invoice per subscription period).
+            txn = f"{sub.get('razorpay_subscription_id')}:{current_start}"
+        invoices_mod.create_invoice(
+            user_email=str(sub.get("user_id") or ""),
+            transaction_id=txn,
+            plan_slug=str(sub.get("plan_id") or ""),
+            plan_name=str(plan.name) if plan else str(sub.get("plan_id") or ""),
+            billing_period=str(sub.get("billing_period") or "monthly"),
+            amount_major=amount_minor / 100,
+            currency=currency,
+            start_date=invoices_mod.epoch_to_date(current_start),
+            expiry_date=invoices_mod.epoch_to_date(current_end),
+            kind="purchase" if event == "subscription.activated" else "renewal",
+        )
+    except Exception as e:  # noqa: BLE001 — audited, never breaks the grant
+        _audit("invoice_failed", str(sub.get("user_id") or ""),
+               f"{event} {sub.get('razorpay_subscription_id')}: {str(e)[:200]}")
+
+
+def _create_invoice_for_topup(pending: dict, pack, valid_days: int) -> None:
+    """W4 hook: after a VERIFIED top-up webhook grants the minutes,
+    create the invoice. Same best-effort rule as above: never raises,
+    failure is audited. The invoice goes to the paying user (the
+    workspace owner receives the minutes for a workspace top-up;
+    the payer holds the receipt)."""
+    try:
+        currency = str(pending.get("currency") or "INR").upper()
+        amount_minor = int(pending.get("amount_minor") or pending.get("amount_paise") or 0)
+        txn = str(pending.get("razorpay_payment_id") or pending.get("razorpay_order_id") or "")
+        today = datetime.now(timezone.utc).date()
+        invoices_mod.create_invoice(
+            user_email=str(pending.get("user_id") or ""),
+            transaction_id=txn,
+            plan_slug=str(getattr(pack, "id", None) or "topup-60"),
+            plan_name=str(getattr(pack, "name", None) or "Top-up 60 minutes"),
+            billing_period="one-time",
+            amount_major=amount_minor / 100,
+            currency=currency,
+            start_date=today.isoformat(),
+            expiry_date=(today + timedelta(days=int(valid_days or 180))).isoformat(),
+            kind="topup",
+        )
+    except Exception as e:  # noqa: BLE001 — audited, never breaks the grant
+        _audit("invoice_failed", str(pending.get("user_id") or ""),
+               f"top-up order {pending.get('razorpay_order_id')}: {str(e)[:200]}")
+
 
 def _grant_period(sub: dict, current_start: int, current_end: int, payment: dict | None) -> bool:
     """Grant the plan's processing minutes for one period. Returns
@@ -579,6 +673,16 @@ def handle_webhook(raw_body: bytes, headers: dict) -> dict:
                 ev["error"] = str(e)[:300]
         _save(EVENTS_PATH, events)
         _audit("webhook_error", None, f"{event} {event_id}: {str(e)[:200]}")
+        # The event row + audit log record the failure, but nobody
+        # watches those — alert the admin inbox too, so a grant that
+        # never lands (paid user, no plan) is noticed. Razorpay
+        # retries a failed delivery, so a persistent failure adds one
+        # row per retry (bounded by the notification store's prune).
+        notifications_mod.notify_admin(
+            "webhook_error", "Payment webhook failed",
+            f"Razorpay {event} {event_id} failed to process: "
+            f"{str(e)[:200]} — the event is logged in /handrika/payments; "
+            "Razorpay will retry delivery.")
         raise
     events = _load_events()
     for ev in events["events"]:
@@ -666,6 +770,12 @@ def _dispatch_webhook(event: str, payload: dict) -> dict:
         granted = False
         if current_start:
             granted = _grant_period(sub, current_start, current_end, payment)
+        if granted:
+            # W4: invoice only after the verified webhook granted the
+            # period — never from a client callback, never before
+            # verification. A replayed webhook grants nothing twice,
+            # so it invoices nothing twice either.
+            _create_invoice_for_period(sub, current_start, current_end, payment, event)
         return {"subscription": rzp_id, "status": "active", "minutes_granted": granted}
 
     if event == "payment.failed":
@@ -802,7 +912,20 @@ def _grant_topup_for_order(pending: dict) -> bool:
         return False
     receipt = str((order_row or {}).get("id") or order_id or "")
     email = str(pending.get("user_id") or "")
-    eligible, _code, _message = topups_mod.check_eligible(email)
+    # Phase 7: a workspace top-up grants against the OWNER's plan
+    # and lands in the ws: bucket, never on the buyer.
+    ws_id = (order_row or {}).get("workspace_id")
+    grant_owner_email = email
+    if ws_id:
+        try:
+            from . import workspaces as workspaces_mod
+
+            _ws = workspaces_mod.get_workspace(ws_id)
+            if _ws is not None:
+                grant_owner_email = _ws["owner_email"]
+        except Exception:
+            pass
+    eligible, _code, _message = topups_mod.check_eligible(grant_owner_email)
     if not eligible:
         topups_mod.mark_order_refund_pending(str(order_id or ""))
         store = _load_payments()
@@ -821,9 +944,18 @@ def _grant_topup_for_order(pending: dict) -> bool:
     minutes = int(pack.minutes) if pack else 60
     valid_days = int(pack.valid_days) if pack else 180
     expires_at = _now() + valid_days * 24 * 60 * 60
-    credits_mod.grant_topup(email, float(minutes), "Razorpay top-up",
-                            ref=receipt, expires_at=expires_at,
-                            pack_id=str(pack.id) if pack else None)
+    if ws_id:
+        # Workspace purchase: one ws: bucket, deduped by the order
+        # receipt — a duplicate webhook never grants twice.
+        topups_mod.create_bucket(f"ws:{ws_id}", "topup", float(minutes),
+                                 expires_at, pack_id=str(pack.id) if pack else None,
+                                 reason="Razorpay top-up", ref=receipt)
+        _audit("workspace_topup_purchased", grant_owner_email,
+               f"workspace {ws_id} top-up {minutes} minutes (order {order_id})")
+    else:
+        credits_mod.grant_topup(email, float(minutes), "Razorpay top-up",
+                                ref=receipt, expires_at=expires_at,
+                                pack_id=str(pack.id) if pack else None)
     _record_credit_tx(email, "topup", float(minutes), None, None,
                       pending.get("razorpay_payment_id"), order_id)
     payment_id = str(pending.get("razorpay_payment_id") or "")
@@ -835,6 +967,10 @@ def _grant_topup_for_order(pending: dict) -> bool:
         if p.get("razorpay_order_id") == order_id:
             p["status"] = "granted"
     _save(PAYMENTS_PATH, store)
+    # W4: invoice only after the verified webhook granted the top-up
+    # minutes — never from a client callback, never before the
+    # payment.captured / order.paid verification above.
+    _create_invoice_for_topup(pending, pack, valid_days)
     return True
 
 
@@ -945,7 +1081,7 @@ def change_plan(email: str, new_plan_slug: str, new_period: str) -> dict:
 
 # --- Top-up -------------------------------------------------------------------
 
-def create_topup(email: str, pack_id: str = "topup-60") -> dict:
+def create_topup(email: str, pack_id: str = "topup-60", workspace_id: str | None = None) -> dict:
     """Create a Razorpay Order for a top-up pack. The pack (price,
     minutes, validity) comes from the topup_packs store; the price
     is in the user's currency. Eligibility is enforced server-side
@@ -954,15 +1090,26 @@ def create_topup(email: str, pack_id: str = "topup-60") -> dict:
     get TOPUP_NOT_ALLOWED. The receipt is our topup_orders row id.
     Returns the order id + the public key id for Checkout. The
     minutes are added only after the payment.captured / order.paid
-    webhook (see _grant_topup_for_order)."""
+    webhook (see _grant_topup_for_order). With workspace_id the
+    eligibility check runs against the workspace OWNER's plan and
+    the minutes are granted to the workspace bucket (ws: key), never
+    to the buyer — the buyer may be any Owner/Admin member."""
     email = (email or "").strip().lower()
     if not is_configured():
         raise NotConfigured("Payments are opening soon — Razorpay is not configured yet.")
     pack = topup_packs_mod.get_pack(pack_id) or topup_packs_mod.get_pack("topup-60")
     if pack is None:
         raise RazorpayError(f"Unknown top-up pack: {pack_id}.")
+    eligibility_email = email
+    if workspace_id:
+        from . import workspaces as workspaces_mod
+
+        ws = workspaces_mod.get_workspace(workspace_id)
+        if ws is None:
+            raise RazorpayError("WORKSPACE_NOT_FOUND: No workspace with that id.")
+        eligibility_email = ws["owner_email"]
     if pack.paid_plans_only:
-        eligible, code, message = topups_mod.check_eligible(email)
+        eligible, code, message = topups_mod.check_eligible(eligibility_email)
         if not eligible:
             raise RazorpayError(f"{code or 'TOPUP_NOT_ALLOWED'}: {message or topups_mod.TOPUP_NOT_ALLOWED_MSG}")
     from . import country as country_mod
@@ -970,10 +1117,23 @@ def create_topup(email: str, pack_id: str = "topup-60") -> dict:
     currency = country_mod.currency_for_country(record["country"]) if record else "INR"
     amount = pack.price_minor(currency)
     receipt = f"topup_{uuid.uuid4().hex[:12]}"
-    data = _rzp_request("POST", "/orders", {
-        "amount": amount, "currency": currency, "receipt": receipt,
-        "notes": {"user_id": email, "pack_id": pack.id},
-    })
+    try:
+        data = _rzp_request("POST", "/orders", {
+            "amount": amount, "currency": currency, "receipt": receipt,
+            "notes": {"user_id": email, "pack_id": pack.id,
+                      **({"workspace_id": workspace_id} if workspace_id else {})},
+        })
+    except RazorpayError as e:
+        # Same gap as subscription creation: a gateway refusal at
+        # top-up order time is user-visible only without this alert.
+        _audit("topup_order_create_failed", email,
+               f"{pack.id} ({amount} {currency}): {str(e)[:200]}")
+        notifications_mod.notify_admin(
+            "gateway_error", "Payment gateway failed at checkout",
+            f"Razorpay refused a top-up order for {email} "
+            f"({pack.id}, {amount} {currency}): {str(e)[:200]} — the user "
+            "saw a checkout error. Check /handrika/payments.")
+        raise
     order_id = str(data.get("id") or "")
     if not order_id:
         raise RazorpayError("Razorpay returned no order id.")
@@ -984,10 +1144,13 @@ def create_topup(email: str, pack_id: str = "topup-60") -> dict:
         "amount_paise": amount if currency == "INR" else amount,
         "amount_minor": amount, "currency": currency, "status": "created",
         "method": None, "failure_reason": None, "created_at": _now(),
+        "workspace_id": workspace_id,
     })
     _save(PAYMENTS_PATH, store)
-    topups_mod.create_order(receipt, email, pack.id, order_id, amount, currency)
-    _audit("topup_order_created", email, f"{pack.id} {order_id} ({amount} {currency})")
+    topups_mod.create_order(receipt, email, pack.id, order_id, amount, currency,
+                            workspace_id=workspace_id)
+    _audit("topup_order_created", email, f"{pack.id} {order_id} ({amount} {currency})"
+           + (f" workspace {workspace_id}" if workspace_id else ""))
     return {"order_id": receipt, "razorpay_order_id": order_id, "key_id": key_id(),
             "amount_minor": amount, "currency": currency, "pack_id": pack.id,
             "minutes": pack.minutes, "valid_days": pack.valid_days}

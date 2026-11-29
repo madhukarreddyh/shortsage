@@ -107,6 +107,38 @@ def issue_state(user_email: str) -> str:
     return state
 
 
+def issue_state_for_workspace(user_email: str, workspace_id: str) -> str:
+    """One-time OAuth state for a WORKSPACE connect (§11.5): the
+    state binds the (member, workspace) pair, so the Meta code
+    exchange can only ever bind the account to that workspace — an
+    attacker cannot replay a state issued for one workspace to
+    connect an account to another workspace (or to the member's
+    personal account). Same 10-minute, single-use rules as the
+    per-user state."""
+    import time as _time
+
+    state = new_state()
+    key = f"{user_email.lower()}|ws:{workspace_id}"
+    _STATES[key] = (state, _time.time() + _STATE_TTL_SEC)
+    return state
+
+
+def consume_state_for_workspace(user_email: str, workspace_id: str, state: str) -> bool:
+    """True only when the state matches the one issued to this
+    member for this workspace and has not expired; consumes it
+    either way."""
+    import time as _time
+
+    key = f"{user_email.lower()}|ws:{workspace_id}"
+    issued = _STATES.pop(key, None)
+    if not issued:
+        return False
+    expected, expires_at = issued
+    if _time.time() > expires_at:
+        return False
+    return bool(state) and secrets.compare_digest(str(state), str(expected))
+
+
 def consume_state(user_email: str, state: str) -> bool:
     """True only when the state matches the one issued to this user
     and has not expired; consumes it either way."""

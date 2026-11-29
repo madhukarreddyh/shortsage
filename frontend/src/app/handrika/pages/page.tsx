@@ -160,7 +160,7 @@ export default function AdminPages() {
               <tbody>
                 {filteredPages.map((p) => (
                   <tr key={p.slug} className="border-b border-white/5 align-top">
-                    <td className="py-3 pr-3 font-mono text-xs text-[var(--ss-ember)]">/{p.slug}</td>
+                    <td className="py-3 pr-3 font-mono text-xs text-[var(--ss-accent-text)]">/{p.slug}</td>
                     <td className="py-3 pr-3 text-[var(--ss-text)]">{p.title}</td>
                     <td className="py-3 pr-3">{p.visible ? 'Yes' : 'Hidden'}</td>
                     <td className="py-3 pr-3 text-[var(--ss-muted)]">{new Date(p.updated_at).toLocaleString()}</td>

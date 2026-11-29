@@ -17,15 +17,21 @@ import { formatMoney, isFreePlan, planTotal, type Billing, type Currency } from 
  *  the admin-set value (months_free, or percent for a percent-off
  *  offer), never a hardcoded "first month free". Before the order
  *  exists, a hint says the first yearly purchase gets the discount
- *  (offerActive comes from the public offers endpoint). */
+ *  (offerActive comes from the public offers endpoint). A live
+ *  flash sale is the same shape: saleMinor / saleTotalMinor are the
+ *  server-computed sale prices for this plan + billing + currency,
+ *  shown before the order exists; once the order exists its own
+ *  amount rules. */
 export default function OrderSummary({
-  plan, billing, currency, order, offerActive = false,
+  plan, billing, currency, order, offerActive = false, saleMinor = null, saleTotalMinor = null,
 }: {
   plan: Plan | null;
   billing: Billing;
   currency: Currency;
   order: PaymentOrderResult | null;
   offerActive?: boolean;
+  saleMinor?: number | null;
+  saleTotalMinor?: number | null;
 }) {
   const [gstText, setGstText] = useState<string | null>(null);
   useEffect(() => {
@@ -36,16 +42,18 @@ export default function OrderSummary({
   const offer = order?.order.offer ?? null;
   const total = order
     ? `${order.order.amount_major} ${order.order.currency}`
-    : formatMoney(planTotal(plan, billing, currency), currency);
+    : formatMoney(planTotal(plan, billing, currency, saleTotalMinor), currency);
   // Prices are stored in minor units (paise / cents) — divide by
   // 100 for display.
   const priceLine = billing === 'yearly' && plan.yearly_enabled
-    ? `${formatMoney(((currency === 'INR' ? plan.price_yearly_monthly_equiv_inr_paise : plan.price_yearly_monthly_equiv_usd_cents) ?? 0) / 100, currency)} / month`
-    : `${formatMoney(((currency === 'INR' ? plan.price_monthly_inr_paise : plan.price_monthly_usd_cents) ?? 0) / 100, currency)} / month`;
+    ? `${formatMoney((saleMinor ?? ((currency === 'INR' ? plan.price_yearly_monthly_equiv_inr_paise : plan.price_yearly_monthly_equiv_usd_cents) ?? 0)) / 100, currency)} / month`
+    : `${formatMoney((saleMinor ?? ((currency === 'INR' ? plan.price_monthly_inr_paise : plan.price_monthly_usd_cents) ?? 0)) / 100, currency)} / month`;
   const offerLabel = offer
-    ? offer.kind === 'first_yearly_percent_off'
-      ? `Launch offer — ${offer.percent}% off the first year`
-      : `Launch offer — first ${offer.months_free ?? 1} month${(offer.months_free ?? 1) > 1 ? 's' : ''} free`
+    ? offer.kind === 'flash_sale'
+      ? `Flash sale — ${offer.percent}% off`
+      : offer.kind === 'first_yearly_percent_off'
+        ? `Launch offer — ${offer.percent}% off the first year`
+        : `Launch offer — first ${offer.months_free ?? 1} month${(offer.months_free ?? 1) > 1 ? 's' : ''} free`
     : null;
   return (
     <div className="surface p-5">

@@ -1,5 +1,6 @@
 'use client';
 import AdminShell from '@/components/AdminShell';
+import CaptionFontPicker from '@/components/CaptionFontPicker';
 import { useEffect, useState } from 'react';
 import { adminAddCaptionLanguage, adminDeleteCaptionLanguage, adminFetchCaptionLanguages, adminUpdateCaptionLanguage, type CaptionLanguage } from '@/lib/api';
 
@@ -10,6 +11,7 @@ export default function AdminCaptionLanguages() {
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
+  const [expandedCode, setExpandedCode] = useState<string | null>(null);
   const [form, setForm] = useState({ code: '', name: '', native_name: '', direction: 'ltr', font_family: 'Noto Sans', font_file: '', supports_transcription: true, supports_translation: true });
 
   async function load() {
@@ -76,13 +78,21 @@ export default function AdminCaptionLanguages() {
             <h2 className="section-title">Languages ({langs.length})</h2>
             <ul className="mt-3 space-y-2 text-sm">
               {langs.map((l) => (
-                <li key={l.code} className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--ss-raised)] px-3 py-2">
-                  <span><strong>{l.native_name}</strong> — {l.name} <span className="text-[var(--ss-faint)]">({l.code}, {l.direction}, {l.font_family})</span>{l.is_default ? ' · default' : ''}</span>
-                  <span className="flex flex-wrap gap-2">
-                    <button className="btn-ghost" onClick={() => patch(l.code, { is_active: !l.is_active })} disabled={busy}>{l.is_active ? 'Disable' : 'Enable'}</button>
-                    {!l.is_default && <button className="btn-ghost" onClick={() => patch(l.code, { is_default: true })} disabled={busy}>Set default</button>}
-                    <button className="btn-ghost" onClick={() => remove(l.code)} disabled={busy || CORE.has(l.code)} title={CORE.has(l.code) ? 'Core language — cannot be deleted' : 'Delete language'}>{CORE.has(l.code) ? 'Core — locked' : 'Delete'}</button>
-                  </span>
+                <li key={l.code} className="rounded-lg bg-[var(--ss-raised)] px-3 py-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span><strong>{l.native_name}</strong> — {l.name} <span className="text-[var(--ss-faint)]">({l.code}, {l.direction}, {l.font_family})</span>{l.is_default ? ' · default' : ''}</span>
+                    <span className="flex flex-wrap gap-2">
+                      <button className="btn-ghost" onClick={() => setExpandedCode(expandedCode === l.code ? null : l.code)} disabled={busy}>{expandedCode === l.code ? 'Hide fonts' : 'Fonts'}</button>
+                      <button className="btn-ghost" onClick={() => patch(l.code, { is_active: !l.is_active })} disabled={busy}>{l.is_active ? 'Disable' : 'Enable'}</button>
+                      {!l.is_default && <button className="btn-ghost" onClick={() => patch(l.code, { is_default: true })} disabled={busy}>Set default</button>}
+                      <button className="btn-ghost" onClick={() => remove(l.code)} disabled={busy || CORE.has(l.code)} title={CORE.has(l.code) ? 'Core language — cannot be deleted' : 'Delete language'}>{CORE.has(l.code) ? 'Core — locked' : 'Delete'}</button>
+                    </span>
+                  </div>
+                  {expandedCode === l.code && (
+                    <div className="mt-3">
+                      <CaptionFontPicker code={l.code} currentFontFile={l.font_file} mode="admin" onFontChanged={() => load()} />
+                    </div>
+                  )}
                 </li>
               ))}
             </ul>

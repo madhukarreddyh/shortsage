@@ -9,8 +9,11 @@ How it works:
 - A FastAPI middleware (``RateLimitMiddleware``) maps each request to
   one rule (auth endpoints get their own rule, everything else under
   /api/ gets the per-plan "general" rule). The bucket is a sliding
-  window of request timestamps, keyed per IP + per user (the
-  X-User-Email header locally; the Supabase JWT subject in production).
+  window of request timestamps, keyed per IP + per verified user (the
+  Bearer token's Supabase identity; the X-User-Email header only as a
+  local-dev fallback when Supabase is unconfigured). The general
+  rule's limit comes from the server-owned subscription — the
+  X-Plan-Slug header is never read.
 - Over the limit -> HTTP 429 with a ``Retry-After`` header (seconds)
   and ``X-RateLimit-Limit`` / ``X-RateLimit-Remaining`` /
   ``X-RateLimit-Reset`` headers, plus a plain JSON error. Never a crash.
@@ -61,7 +64,7 @@ different clients), then the socket address.
 """
 from __future__ import annotations
 
-import hashlib
+import asyncio
 import json
 import logging
 import os
@@ -77,6 +80,8 @@ from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from . import anticheat as anticheat_mod
+from . import subscriptions as subscriptions_mod
+from . import supabase_auth as supabase_auth_mod
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +138,8 @@ _SEED: dict = {
                        "description": "PIN guesses: 5 per 10 minutes, then locked 10 minutes. (The PIN itself also locks for 10 minutes after 5 wrong guesses.)"},
         "verify-email-resend": {"limit": 3, "window_seconds": 3600, "lock_seconds": 0, "enabled": True,
                                 "description": "Verification-email resends: 3 per hour per email/IP."},
+        "phone-otp-send": {"limit": 3, "window_seconds": 3600, "lock_seconds": 0, "enabled": True,
+                           "description": "Phone OTP sends: 3 per hour per phone number and per IP (phone_verification.py)."},
         "password-strength": {"limit": 30, "window_seconds": 60, "lock_seconds": 0, "enabled": True,
                               "description": "Password-strength checks: 30 per minute per IP."},
         "upload": {"limit": 5, "window_seconds": 3600, "lock_seconds": 0, "enabled": True,
@@ -145,6 +152,10 @@ _SEED: dict = {
                        "description": "Re-analysis / regenerate starts: 60 per hour per user AND per IP (fair-use safety limits, 2026-11-23)."},
         "contact": {"limit": 5, "window_seconds": 3600, "lock_seconds": 0, "enabled": True,
                     "description": "Contact-form submissions: 5 per hour per IP."},
+        "support": {"limit": 10, "window_seconds": 3600, "lock_seconds": 0, "enabled": True,
+                    "description": "Support-ticket + Business-contact creations: 10 per hour per IP."},
+        "security-report": {"limit": 5, "window_seconds": 3600, "lock_seconds": 0, "enabled": True,
+                            "description": "Security reports: 5 per hour per IP."},
         "admin": {"limit": 30, "window_seconds": 60, "lock_seconds": 0, "enabled": True,
                   "description": "Admin endpoints: 30 per minute per IP."},
         "general": {"limit": 60, "window_seconds": 60, "lock_seconds": 0, "enabled": True,
@@ -483,6 +494,84 @@ def check(rule_key: str, identity: str, rule: RateLimitRule, plan_slug: str | No
     return _check_bucket(f"{rule_key}:{identity}", effective, time.time())
 
 
+# --- Verified identity + server-side plan (2026-11-27) -------------------
+# The general rule used to trust the X-Plan-Slug header — and the browser
+# sends no plan header at all, so every paid user was capped at the
+# Starter 60/min. The plan now comes from the server-owned subscription
+# and the identity from the verified Bearer token. The X-Plan-Slug
+# header is never read anywhere in this module.
+#
+# Identity rule (exactly main._signed_in_email):
+# - Bearer token + Supabase configured -> verify with Supabase; the
+#   email comes from Supabase, never from a client header.
+# - No Bearer token + Supabase NOT configured -> local-dev fallback:
+#   the X-User-Email header is the identity (the endpoints treat it
+#   the same way in local dev / test servers).
+# - No Bearer token + Supabase configured -> no verified identity:
+#   anonymous (IP bucket, Starter limit).
+# A failed verification (invalid/expired token, Supabase down) is also
+# anonymous — the endpoint still returns its own 401/501/502, so the
+# limiter never turns an auth failure into a pass, and never into a
+# 500 either.
+#
+# Token verification is cached in supabase_auth (SHA-256 of the
+# token -> public user, 60 s TTL) so a page load's dozen API calls
+# cost one Supabase round-trip per minute, not one per request. The
+# cache lives in ONE place (supabase_auth.get_user_cached) and the
+# middleware shares it with the endpoints — the middleware's own
+# private cache was removed 2026-11-27 so the TTL has a single
+# source of truth. The cache only affects BUCKETING: a revoked
+# token is still accepted here for up to the TTL window (the
+# tradeoff, user-approved 2026-11-27), while the endpoint's own
+# resolver re-checks through the same cache. Raw tokens are never
+# stored or logged — only their hash.
+async def _verified_email(request: Request) -> str | None:
+    """Best-effort verified identity email for rate limiting. Never
+    raises — any failure means 'anonymous'."""
+    authorization = request.headers.get("Authorization") or ""
+    if authorization.startswith("Bearer "):
+        token = authorization[len("Bearer "):].strip()
+        if not token:
+            return None
+        if not supabase_auth_mod.configured():
+            # A Bearer token with no auth backend cannot be verified.
+            return None
+        # Sync fast path: a cached verification needs no thread and no
+        # Supabase round-trip.
+        cached = supabase_auth_mod.get_cached_user(token)
+        if cached is not None:
+            email = (cached.get("email") or "").strip().lower()
+            return email if "@" in email else None
+        try:
+            # Sync httpx call — run off the event loop so one slow
+            # Supabase round-trip never stalls other requests.
+            # The shared cache is populated on success, so the
+            # endpoint's own resolver hits it right after.
+            user = await asyncio.to_thread(supabase_auth_mod.get_user_cached, token)
+        except Exception:  # noqa: BLE001 - invalid token / Supabase down
+            return None
+        email = (user.get("email") or "").strip().lower()
+        if not email or "@" not in email:
+            return None
+        return email
+    if supabase_auth_mod.configured():
+        return None
+    email = (request.headers.get("X-User-Email") or "").strip().lower()
+    return email if "@" in email else None
+
+
+def _server_plan_slug(email: str | None) -> str:
+    """The caller's server-owned plan slug. Starter when unknown, or
+    when the subscription store cannot be read — fail closed to the
+    lowest limit, never open."""
+    if not email:
+        return DEFAULT_PLAN_SLUG
+    try:
+        return str(subscriptions_mod.effective_plan(email).slug)
+    except Exception:  # noqa: BLE001 - unreadable store means Starter
+        return DEFAULT_PLAN_SLUG
+
+
 def _rule_for(request: Request) -> str | None:
     """Which rule governs this request, or None for exempt paths."""
     if request.method == "OPTIONS":
@@ -502,6 +591,8 @@ def _rule_for(request: Request) -> str | None:
         return None
     if request.method == "POST" and path == "/api/auth/login":
         return "login"
+    if request.method == "POST" and path == "/api/staff/login":
+        return "login"
     if request.method == "POST" and path == "/api/auth/google":
         return "login"
     if request.method == "POST" and path == "/api/auth/register":
@@ -510,6 +601,10 @@ def _rule_for(request: Request) -> str | None:
         return "forgot-password"
     if request.method == "POST" and path == "/api/contact":
         return "contact"
+    if request.method == "POST" and path in ("/api/support/tickets", "/api/support/business-contact"):
+        return "support"
+    if request.method == "POST" and path == "/api/security/reports":
+        return "security-report"
     if request.method == "POST" and path == "/api/auth/verify-reset-code":
         return "verify-reset-code"
     if request.method == "POST" and path == "/api/auth/verify-pin":
@@ -591,15 +686,12 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         burst = check("global", f"ip:{ip}", RateLimitRule(
             limit=GLOBAL_BURST_LIMIT, window_seconds=GLOBAL_BURST_WINDOW_SECONDS))
         if not burst.allowed:
-            anticheat_mod.record_event(
-                "rate_limit_burst", anticheat_mod.ip_key(ip), "Global burst limit")
+            anticheat_mod.record_event("rate_limit_burst", ip=ip, evidence="Global burst limit")
             return _blocked_response("global", burst)
         config = load_config()
         rule = config["rules"].get(rule_key)
         if rule is None or not rule.enabled:
             return await call_next(request)
-
-        plan_slug = request.headers.get("X-Plan-Slug") or DEFAULT_PLAN_SLUG
 
         if rule_key in ("login", "register", "forgot-password", "verify-reset-code", "verify-pin", "verify-email-resend"):
             # Pre-auth: key on the IP, and (when the body carries one)
@@ -608,49 +700,51 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             # trips its own bucket + lock.
             result = check(rule_key, f"ip:{ip}", rule)
             if not result.allowed:
-                anticheat_mod.record_event(
-                    "rate_limit_burst", anticheat_mod.ip_key(ip), f"Rate limit: {rule_key}")
+                anticheat_mod.record_event("rate_limit_burst", ip=ip, evidence=f"Rate limit: {rule_key}")
                 return _blocked_response(rule_key, result)
             email = await _body_email(request)
             if email:
                 result_email = check(rule_key, f"email:{email}", rule)
                 if not result_email.allowed:
-                    anticheat_mod.record_event(
-                        "rate_limit_burst", anticheat_mod.ip_key(ip), f"Rate limit: {rule_key}")
+                    anticheat_mod.record_event("rate_limit_burst", ip=ip, evidence=f"Rate limit: {rule_key}")
                     return _blocked_response(rule_key, result_email)
                 result = result_email
         elif rule_key == "general":
-            user = (request.headers.get("X-User-Email") or "").strip().lower()
-            identity = f"user:{user}" if user else f"ip:{ip}"
+            # Identity from the verified Bearer token (local-dev
+            # X-User-Email fallback only when Supabase is unconfigured);
+            # the limit from the server-owned subscription — the
+            # X-Plan-Slug header is never trusted. Anonymous requests
+            # (no verified identity) get the IP bucket + Starter limit.
+            email = await _verified_email(request)
+            plan_slug = _server_plan_slug(email)
+            identity = f"user:{email}" if email else f"ip:{ip}"
             result = check(rule_key, identity, rule, plan_slug=plan_slug)
             if not result.allowed:
-                anticheat_mod.record_event(
-                    "rate_limit_burst", anticheat_mod.ip_key(ip), "Rate limit: general")
+                anticheat_mod.record_event("rate_limit_burst", ip=ip, evidence="Rate limit: general")
                 return _blocked_response(rule_key, result)
         elif rule_key in ("upload", "render", "rerender", "regenerate"):
             # Fair-use endpoints are limited per user AND per IP: both
             # buckets must allow the request (a bot rotating accounts
             # from one IP still trips the IP bucket; one account
             # hammering from many IPs still trips its own bucket).
+            # The user bucket keys on the verified identity, never on
+            # a client-sent header.
             result = check(rule_key, f"ip:{ip}", rule)
             if not result.allowed:
-                anticheat_mod.record_event(
-                    "rate_limit_burst", anticheat_mod.ip_key(ip), f"Rate limit: {rule_key}")
+                anticheat_mod.record_event("rate_limit_burst", ip=ip, evidence=f"Rate limit: {rule_key}")
                 return _blocked_response(rule_key, result)
-            user = (request.headers.get("X-User-Email") or "").strip().lower()
+            user = await _verified_email(request)
             if user:
                 result_user = check(rule_key, f"user:{user}", rule)
                 if not result_user.allowed:
-                    anticheat_mod.record_event(
-                        "rate_limit_burst", anticheat_mod.ip_key(ip), f"Rate limit: {rule_key}")
+                    anticheat_mod.record_event("rate_limit_burst", ip=ip, evidence=f"Rate limit: {rule_key}")
                     return _blocked_response(rule_key, result_user)
                 result = result_user
         else:
             identity = f"ip:{ip}"
             result = check(rule_key, identity, rule)
             if not result.allowed:
-                anticheat_mod.record_event(
-                    "rate_limit_burst", anticheat_mod.ip_key(ip), f"Rate limit: {rule_key}")
+                anticheat_mod.record_event("rate_limit_burst", ip=ip, evidence=f"Rate limit: {rule_key}")
                 return _blocked_response(rule_key, result)
 
         response = await call_next(request)

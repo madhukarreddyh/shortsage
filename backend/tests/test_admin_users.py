@@ -4,8 +4,9 @@ run with the backend venv).
 Starts a fresh uvicorn on port 8172 with ADMIN_TOKEN=test123 and ALL
 SHORTSAGE_*_DATA_DIR overrides pointed at a throwaway temp dir, so the
 live backend/data/ files are never touched. Supabase keys come from
-backend/.env (never blanked in the server env — an empty SUPABASE_*
-var would shadow .env). Creates TWO real test users via the Supabase
+backend/.env — unless TEST-project vars are exported in the
+environment (regression runner), which win over .env
+(load_dotenv override=False). Creates TWO real test users via the Supabase
 Admin API (the exact pattern from test_supabase_auth_live.py:
 admin_create_user / admin_list_all_users / delete_user) and deletes
 them afterwards, verifying they are gone.
@@ -19,13 +20,16 @@ Covers:
   (c) search filters by email server-side;
   (d) stat counts are consistent with the user list (total = vip +
       free + banned + blocked; vip = exactly the paid-plan users;
-      banned = 0 before Part 6; blocked = 0 with an empty anticheat
-      state);
+      banned/blocked/free match the listed users' statuses — the TEST
+      project is shared, so earlier suites' suspensions/locks are a
+      baseline, not assumed zero);
   (e) every returned email exists in Supabase — no invented users;
   (f) unauthenticated request -> 401 (and a wrong token -> 401).
-  Extra: seeding a temp anticheat block flips one user to "blocked",
-  seeding a temp user_bans.json entry flips another to "banned"
-  (stats follow); removing both seeds flips them back to "active".
+  Extra: a real temp suspension flips one user to "blocked", a real
+  temp ban flips another to "banned" (stats follow); lifting both
+  through the API flips them back to "active". (Redesign 2026-11-27:
+  the dashboard reads status only from Supabase, so the old
+  anticheat_state.json / user_bans.json file seeds no longer work.)
   A seeded temp subscriptions.json proves the plan join (one test
   user on Creator -> vip = 1, minutes_total 150).
 
@@ -50,7 +54,7 @@ sys.path.insert(0, str(ROOT))
 
 from dotenv import load_dotenv
 
-load_dotenv(ROOT / ".env", override=True)
+load_dotenv(ROOT / ".env", override=False)
 
 PORTS = (8172, 18172, 18173, 18174, 18175)
 BASE = ["http://127.0.0.1:8172"]
@@ -300,9 +304,21 @@ def main() -> int:
         paid_in_list = sum(1 for u in users if u.get("plan") in ("creator", "studio-pro", "enterprise"))
         check("vip = exactly the paid-plan users", stats.get("vip") == paid_in_list,
               f"vip={stats.get('vip')} paid_in_list={paid_in_list}")
-        check("banned = 0 before Part 6", stats.get("banned") == 0, str(stats))
-        check("blocked = 0 with an empty anticheat state", stats.get("blocked") == 0, str(stats))
-        check("free = Free-plan users", stats.get("free") == sum(1 for u in users if u.get("plan") == "starter"),
+        # The TEST project is shared: earlier suites (B-runs) leave
+        # real suspensions/locks behind (anticheat-test-401 suspended,
+        # anticheat-test-202 account-locked). Assert list-vs-stats
+        # agreement instead of assuming a pristine project, and
+        # capture the baseline for the flip checks below.
+        base_banned = stats.get("banned", 0)
+        base_blocked = stats.get("blocked", 0)
+        check("banned matches the users listed as banned",
+              stats.get("banned") == sum(1 for u in users if u.get("status") == "banned"),
+              str(stats))
+        check("blocked matches the users listed as blocked",
+              stats.get("blocked") == sum(1 for u in users if u.get("status") == "blocked"),
+              str(stats))
+        check("free = active Free-plan users",
+              stats.get("free") == sum(1 for u in users if u.get("plan") == "starter" and u.get("status") == "active"),
               str(stats))
 
         # --- (b) pagination ------------------------------------------
@@ -383,17 +399,24 @@ def main() -> int:
         check("stats.vip becomes 1 after the Creator seed",
               data2.get("stats", {}).get("vip") == 1, str(data2.get("stats")))
 
-        # --- status flips: anticheat block + ban store ---------------
-        print("== status flips (temp anticheat block + temp ban) ==")
-        (tmpdir / "anticheat_state.json").write_text(json.dumps({
-            "identities": {f"email:{EMAIL_A}": {
-                "score": 100, "flags": ["failed_login"],
-                "blocked_until": int(time.time()) + 3600, "reasons": ["failed_login"],
-            }},
-        }, indent=2), encoding="utf-8")
-        (tmpdir / "user_bans.json").write_text(json.dumps({
-            EMAIL_B: {"reason": "test ban", "banned_at": now_iso, "banned_by": "test"},
-        }, indent=2), encoding="utf-8")
+        # --- status flips: real suspension + real ban ------------------
+        # Redesign 2026-11-27: the dashboard reads status ONLY from
+        # Supabase (bans / suspensions / login locks). The old suite
+        # seeded anticheat_state.json / user_bans.json files, which the
+        # redesigned code never reads — so the seeds must be real rows
+        # made through the admin API (TEST project, this server).
+        print("== status flips (temp suspension + temp ban) ==")
+        s_susp, t_susp = req("POST", "/api/admin/anticheat/suspend",
+                             {"email": EMAIL_A, "reason": "test suspension"},
+                             headers=ADMIN)
+        susp_id = body_json(t_susp).get("suspension", {}).get("id")
+        check("suspend call records a suspension",
+              s_susp == 200 and isinstance(susp_id, int),
+              f"{s_susp} {t_susp[:200]}")
+        s_ban, t_ban = req("POST", f"/api/admin/users/{EMAIL_B}/ban",
+                           {"reason": "test ban"}, headers=ADMIN)
+        check("ban call records a ban",
+              s_ban == 200, f"{s_ban} {t_ban[:200]}")
         status, data3 = list_users_admin(limit=100, search=TAG)
         by_email3 = {u.get("email"): u for u in data3.get("users", [])}
         check("anticheat-blocked user reads status blocked",
@@ -402,16 +425,24 @@ def main() -> int:
         check("banned user reads status banned",
               by_email3.get(EMAIL_B, {}).get("status") == "banned",
               str(by_email3.get(EMAIL_B)))
-        check("stats follow the flips (banned 1, blocked 1)",
-              data3.get("stats", {}).get("banned") == 1
-              and data3.get("stats", {}).get("blocked") == 1, str(data3.get("stats")))
+        check("stats follow the flips (banned +1, blocked +1)",
+              data3.get("stats", {}).get("banned") == base_banned + 1
+              and data3.get("stats", {}).get("blocked") == base_blocked + 1, str(data3.get("stats")))
         check("stats identity still holds with flips",
               data3.get("stats", {}).get("total") == data3.get("stats", {}).get("vip", -1)
               + data3.get("stats", {}).get("free", -1)
               + data3.get("stats", {}).get("banned", -1)
               + data3.get("stats", {}).get("blocked", -1), str(data3.get("stats")))
-        (tmpdir / "anticheat_state.json").unlink()
-        (tmpdir / "user_bans.json").unlink()
+        # Lift both through the API — both must read active again.
+        s_uns, t_uns = req("POST", "/api/admin/anticheat/unsuspend",
+                           {"suspension_id": susp_id, "decision": "lift"},
+                           headers=ADMIN)
+        check("unsuspend call lifts the suspension",
+              s_uns == 200, f"{s_uns} {t_uns[:200]}")
+        s_unb, t_unb = req("POST", f"/api/admin/users/{EMAIL_B}/unban",
+                           headers=ADMIN)
+        check("unban call lifts the ban",
+              s_unb == 200, f"{s_unb} {t_unb[:200]}")
         status, data4 = list_users_admin(limit=100, search=TAG)
         by_email4 = {u.get("email"): u for u in data4.get("users", [])}
         check("removing the seeds flips both users back to active",

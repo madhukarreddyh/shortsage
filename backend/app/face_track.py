@@ -18,6 +18,11 @@ faces (like the Ramayana episodes) are detected only sometimes. It
 tracks ONE face (the largest) — a two-person scene centres on the
 bigger face. v1 uses ONE centre per clip (the median), not a
 frame-by-frame track — the crop does not swing around mid-clip.
+NOTE (Step 3b): this static median is now only the fallback path.
+Entitled plans (Studio Pro / Business) get the frame-by-frame
+Kalman-tracked crop from ``tracking.py`` / ``reframe.analyze_framing``
+wired into the default render (``render.tracked_reframe_spec``);
+plans without the entitlement keep exactly this static render.
 """
 import statistics
 

@@ -139,6 +139,39 @@ def audit_snapshot():
     return refresh_audit()
 
 
+def seed_device_block(device_id="audit-test-device"):
+    """Seed one ACTIVE device_blocks row in the TEST Supabase project
+    (the server's anticheat store), so the unblock endpoint below has
+    a real block to lift. Returns True when the row exists. Uses the
+    TEST-project service key from the process env — never the live
+    project. Any stale row for the same device is deleted first."""
+    import datetime
+    url = os.environ.get("SUPABASE_URL", "")
+    key = os.environ.get("SUPABASE_SERVICE_KEY", "")
+    if not url or not key:
+        return False
+    headers = {"apikey": key, "Authorization": f"Bearer {key}",
+               "Content-Type": "application/json",
+               "Prefer": "return=minimal"}
+    try:
+        d = urllib.request.Request(
+            f"{url}/rest/v1/device_blocks?actor_device_id=eq.{device_id}",
+            method="DELETE", headers=headers)
+        urllib.request.urlopen(d, timeout=20).read()
+        until = (datetime.datetime.now(datetime.timezone.utc)
+                 + datetime.timedelta(hours=1)).isoformat()
+        body = json.dumps({"actor_device_id": device_id,
+                           "blocked_until": until,
+                           "reason": "audit test seed",
+                           "created_by": "audit-test"}).encode()
+        r = urllib.request.Request(f"{url}/rest/v1/device_blocks",
+                                   data=body, method="POST", headers=headers)
+        with urllib.request.urlopen(r, timeout=20) as resp:
+            return resp.status in (200, 201, 204)
+    except Exception:
+        return False
+
+
 def main():
     global passed, failed
     tmp = Path(tempfile.mkdtemp(prefix="shortsage-audit-test-"))
@@ -200,9 +233,15 @@ def main():
     kill_stale_server(PORT)
     env = dict(os.environ)
     env["ADMIN_TOKEN"] = "test123"
-    env["SUPABASE_URL"] = ""
-    env["SUPABASE_ANON_KEY"] = ""
-    env["SUPABASE_SERVICE_KEY"] = ""
+    # Redesign 2026-11-27: the anticheat store lives in Supabase, so
+    # the unblock check below needs a configured store. The old suite
+    # blanked these three vars (local-only mode) — that made
+    # unblock_actor fail open and answer 404 for every identity.
+    # The runner exports the TEST project values for this suite; the
+    # server never touches the LIVE project.
+    for var in ("SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_SERVICE_KEY"):
+        if not env.get(var):
+            env.pop(var, None)
     for var in ("CREDITS", "SUBSCRIPTIONS", "FLAGS", "VERSIONS", "PAYMENTS",
                 "CONNECTIONS", "YOUTUBE", "TIKTOK", "ADMIN_AUDIT", "ADMIN",
                 "WATERMARK", "RATIOS", "CAPTIONS", "EMAIL", "RATE_LIMITS",
@@ -469,8 +508,14 @@ def main():
         check("page-patch-200", code == 200, f"got {code}")
         code, _ = req("DELETE", "/api/admin/pages/audit-test-page", headers=ADMIN)
         check("page-delete-200", code == 200, f"got {code}")
+        # Redesign 2026-11-27: unblock only lifts a REAL active block
+        # ("ip:"/"device:" identity); unblocking a never-blocked
+        # identity is a 404 by design (same as unban). Seed one active
+        # device block first, then unblock it.
+        seeded = seed_device_block()
+        check("anticheat-seed-block", seeded, "store not configured or seed failed")
         code, _ = req("POST", "/api/admin/anticheat/unblock",
-                      {"identity": "email:admin@test.com"}, headers=ADMIN)
+                      {"identity": "device:audit-test-device"}, headers=ADMIN)
         check("anticheat-unblock-200", code == 200, f"got {code}")
         code, _ = req("PATCH", "/api/admin/flags",
                       {"flags": {"uploads": True}}, headers=ADMIN)

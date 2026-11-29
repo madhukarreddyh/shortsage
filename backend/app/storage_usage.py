@@ -43,6 +43,34 @@ from . import projects as projects_mod
 
 GB = 1024 ** 3
 
+# Storage warning threshold (plans-spec §3): at 80% of the plan
+# limit the server warns (flag + message in the usage dict) — the
+# dashboard meter turns amber and the upload response carries the
+# warning. At 100% uploads/renders are BLOCKED (check_upload_allowed
+# below); the warning is the band before that, so a user is never
+# surprised by the block.
+STORAGE_WARNING_THRESHOLD = 0.80
+
+
+def _warning_fields(usage_bytes: int, limit_bytes: int, plan_name: str) -> dict:
+    """The 80% warning for a usage dict: True at/over 80% of the
+    plan limit (and not over quota — over quota has its own block
+    message, never a warning)."""
+    if not limit_bytes:
+        return {"storage_warning": False, "storage_warning_message": None}
+    percent = 100.0 * usage_bytes / limit_bytes
+    if usage_bytes > limit_bytes or percent < STORAGE_WARNING_THRESHOLD * 100:
+        return {"storage_warning": False, "storage_warning_message": None}
+    return {
+        "storage_warning": True,
+        "storage_warning_message": (
+            f"You are using {human_bytes(usage_bytes)} of "
+            f"{human_bytes(limit_bytes)} ({percent:.0f}%) of storage on the "
+            f"{plan_name} plan. Delete old projects to free space, or "
+            "upgrade your plan before you run out."
+        ),
+    }
+
 # Project ids are server-generated uuids (or the "demo" seed). Anything
 # else is rejected before it can steer a filesystem path.
 _PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
@@ -66,12 +94,14 @@ def _default_roots() -> dict:
     from . import combine as combine_mod
     from . import render as render_mod
     from . import storage as storage_mod
+    from . import thumbnails as thumbnails_mod
 
     return {
         "uploads": Path(storage_mod.LOCAL_ROOT),
         "clips": Path(render_mod.CLIPS_DIR),
         "combined": Path(combine_mod.COMBINED_DIR),
         "analysis": Path(analysis_mod.ANALYSIS_DIR),
+        "thumbnails": Path(thumbnails_mod.THUMBNAILS_DIR),
     }
 
 
@@ -156,6 +186,15 @@ def compute_usage(user_email: str, plan=None, roots: dict | None = None) -> dict
     subscription). The limit comes from the plan as it stands right
     now — an admin storage_gb edit takes effect immediately, with no
     server restart.
+
+    Team-workspace projects are NOT counted here: their bytes live
+    in the workspace total (compute_workspace_usage, against the
+    workspace owner's plan). Counting them here too double-counted
+    them in the creator's personal total. Personal-workspace
+    projects ARE the user's own storage and stay in this total, as
+    do legacy projects (workspace_id null). A project whose
+    workspace no longer exists is treated as personal (included),
+    so its bytes never vanish from the meter.
     """
     email = (user_email or "").strip().lower()
     if plan is None:
@@ -163,10 +202,24 @@ def compute_usage(user_email: str, plan=None, roots: dict | None = None) -> dict
 
         plan = subscriptions_mod.effective_plan(email)
     limit_bytes = int(plan.storage_gb) * GB
+    all_projects = projects_mod.list_projects()
+    # Distinct workspace ids in this list, with their kinds — one
+    # store read per workspace, not per project.
+    team_ws_ids: set[str] = set()
+    ws_ids = {p.get("workspace_id") for p in all_projects if p.get("workspace_id")}
+    if ws_ids:
+        from . import workspaces as workspaces_mod
+
+        for wid in ws_ids:
+            ws = workspaces_mod.get_workspace(wid)
+            if ws is not None and ws.get("kind") != "personal":
+                team_ws_ids.add(wid)
     projects = []
     total = 0
-    for p in projects_mod.list_projects():
+    for p in all_projects:
         if (p.get("user_email") or "") != email:
+            continue
+        if p.get("workspace_id") in team_ws_ids:
             continue
         usage = project_usage(p, roots)
         total += usage["total_bytes"]
@@ -177,6 +230,17 @@ def compute_usage(user_email: str, plan=None, roots: dict | None = None) -> dict
             **usage,
         })
     projects.sort(key=lambda x: x["total_bytes"], reverse=True)
+    # Brand kit (Phase 6): logos, fonts and intro/outro clips live
+    # outside projects, so they are added separately — project_usage
+    # must not count them.
+    brand_bytes = 0
+    try:
+        from . import brandkit as brandkit_mod
+
+        brand_bytes = int(brandkit_mod.brandkit_usage(email))
+    except Exception:
+        brand_bytes = 0
+    total += brand_bytes
     return {
         "email": email,
         "plan_slug": plan.slug,
@@ -187,6 +251,67 @@ def compute_usage(user_email: str, plan=None, roots: dict | None = None) -> dict
         "limit_gb": int(plan.storage_gb),
         "percent_used": round(100.0 * total / limit_bytes, 2) if limit_bytes else (100.0 if total else 0.0),
         "over_quota": total > limit_bytes,
+        **_warning_fields(total, limit_bytes, plan.name),
+        "brandkit_bytes": brand_bytes,
+        "projects": projects,
+    }
+
+
+def compute_workspace_usage(workspace_id: str, plan=None, roots: dict | None = None) -> dict:
+    """A workspace's storage usage against the OWNER's plan limit.
+
+    used_bytes is the live sum of stored files for all projects
+    whose workspace_id is this workspace (source videos + clips +
+    combined outputs + analysis), plus the workspace brand-kit
+    files under brandkit/ws_<hash>/. Computed live from disk, never
+    a cached counter — the same rule as compute_usage(). The admin
+    storage overview is deliberately NOT changed here (OPEN §11.6):
+    this helper never double-counts workspace files under both the
+    creator and the owner."""
+    from . import workspaces as workspaces_mod
+
+    ws = workspaces_mod.get_workspace(workspace_id)
+    owner = (ws or {}).get("owner_email") or ""
+    if plan is None:
+        from . import subscriptions as subscriptions_mod
+
+        plan = subscriptions_mod.effective_plan(owner)
+    limit_bytes = int(plan.storage_gb) * GB
+    projects = []
+    total = 0
+    for p in projects_mod.list_projects():
+        if p.get("workspace_id") != workspace_id:
+            continue
+        usage = project_usage(p, roots)
+        total += usage["total_bytes"]
+        projects.append({
+            "project_id": p.get("id"),
+            "name": p.get("name"),
+            "expires_at": p.get("expires_at"),
+            **usage,
+        })
+    projects.sort(key=lambda x: x["total_bytes"], reverse=True)
+    brand_bytes = 0
+    try:
+        from . import brandkit as brandkit_mod
+
+        brand_bytes = int(brandkit_mod.workspace_brandkit_usage(workspace_id))
+    except Exception:
+        brand_bytes = 0
+    total += brand_bytes
+    return {
+        "workspace_id": workspace_id,
+        "email": owner,
+        "plan_slug": plan.slug,
+        "plan_name": plan.name,
+        "usage_bytes": total,
+        "limit_bytes": limit_bytes,
+        "usage_gb": round(total / GB, 4),
+        "limit_gb": int(plan.storage_gb),
+        "percent_used": round(100.0 * total / limit_bytes, 2) if limit_bytes else (100.0 if total else 0.0),
+        "over_quota": total > limit_bytes,
+        **_warning_fields(total, limit_bytes, plan.name),
+        "brandkit_bytes": brand_bytes,
         "projects": projects,
     }
 
@@ -291,6 +416,26 @@ def delete_project_files(project_id: str, project: dict | None = None,
             shutil.rmtree(clip_dir)
         except OSError:
             missing.append(f"clipdir:{project_id}")
+
+    # Cached thumbnails for this project (thumbnails/<project_id>/).
+    # Same containment check as the clips directory above. Callers
+    # that supply their own roots (unit tests) may not include a
+    # thumbnails root — then there is nothing to clean here.
+    thumbs_root_raw = roots.get("thumbnails")
+    if thumbs_root_raw:
+        thumbs_root = Path(thumbs_root_raw).resolve()
+        thumb_dir = (thumbs_root / project_id).resolve()
+        if thumb_dir == thumbs_root or thumbs_root not in thumb_dir.parents:
+            raise ValueError(f"Refusing to delete outside the thumbnails directory: {thumb_dir}.")
+        if thumb_dir.is_dir():
+            freed += _dir_size(thumb_dir)
+            for p in sorted(thumb_dir.rglob("*")):
+                if p.is_file():
+                    deleted.append(f"thumbnail:{p.name}")
+            try:
+                shutil.rmtree(thumb_dir)
+            except OSError:
+                missing.append(f"thumbdir:{project_id}")
 
     # Per-project record files (tiny JSONs, but they are the project's).
     for label, path in (

@@ -15,10 +15,11 @@ A notification is one row:
   each user has their own read state. A user who registers after a
   broadcast does not get the old announcement (documented limit).
 - type is one of: task, payment, refund, referral, plan, update,
-  terms, beta, admin.
+  terms, beta, admin, expiry (2-day auto-deletion warning), support
+  (support tickets + Business contact: created / replied / resolved).
 - email_status is honest, always: "sent" | "skipped-no-smtp" |
   "failed" | "not-applicable". Email is attempted ONLY for types in
-  EMAIL_TYPES (update, terms, refund, payment, beta) — a task or
+  EMAIL_TYPES (update, terms, refund, payment, beta, expiry) — a task or
   referral notice is in-app only and records "not-applicable".
   Admin rows are in-app only too (no admin email is stored
   server-side): "not-applicable".
@@ -67,7 +68,9 @@ DATA_DIR = Path(_DATA_DIR_ENV) if _DATA_DIR_ENV else Path(__file__).resolve().pa
 STORE_PATH = DATA_DIR / "notifications.json"
 
 # Notification types that also attempt an email (when SMTP is set).
-EMAIL_TYPES = {"update", "terms", "refund", "payment", "beta"}
+# "expiry" is the 2-day auto-deletion warning (expiry_notice.py):
+# in-app bell row + email where the owner has email configured.
+EMAIL_TYPES = {"update", "terms", "refund", "payment", "beta", "expiry"}
 
 # email_status values (see module docstring — always honest).
 EMAIL_SENT = "sent"

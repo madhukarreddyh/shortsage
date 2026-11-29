@@ -16,6 +16,13 @@ import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+# Media paths below are cwd-relative ("tests/media/..."), so run from
+# the backend dir no matter where the suite was launched from
+# (run_reruns.sh launches from the repo root; run_full_regression.sh
+# from backend/). Without this the suite crashes on its first audio
+# extraction with "No such file or directory".
+os.chdir(os.path.join(os.path.dirname(__file__), ".."))
+
 PORT = 8135
 BASE = f"http://127.0.0.1:{PORT}"
 ADMIN_TOKEN = "test123"
@@ -179,8 +186,21 @@ def main():
     print("== unit: provider (configured via the connected credential) ==")
     check("provider-configured-connector", ai_mod.get_provider().configured() is True)
     try:
+        # Fixture needs a real moment: the old "hi / welcome to the
+        # show" transcript is intro-only, and gemini-3.5-flash-lite
+        # follows the prompt's reject rules strictly (intros rejected;
+        # clips must be >=15s) so it legitimately returns [] for it.
+        # The product contract is that the FALLBACK CHAIN never
+        # returns empty — not that the raw provider always does.
         hl = ai_mod.get_provider().suggest_highlights(
-            [{"start": 0, "end": 5, "text": "hi"}, {"start": 5, "end": 10, "text": "welcome to the show"}], 10, 3)
+            [{"start": 0, "end": 5, "text": "The largest pizza in the world is six feet long and weighs twenty six pounds."},
+             {"start": 5, "end": 12, "text": "We ordered it for a challenge, and Joey Chestnut agreed to eat the whole thing."},
+             {"start": 12, "end": 20, "text": "The rule is simple, finish it in one hour or you lose the bet."},
+             {"start": 20, "end": 30, "text": "Joey has won hundreds of eating contests, but this one scared even him."},
+             {"start": 30, "end": 40, "text": "Halfway through, he slowed down, and the crowd started chanting his name."},
+             {"start": 40, "end": 50, "text": "With five minutes left, he picked up the pace and the whole room went wild."},
+             {"start": 50, "end": 60, "text": "He finished the last slice with thirty seconds to spare, and everyone cheered."}],
+            60, 3)
     except ValueError as e:
         # A Gemini rate-limit (429) is an external flake, not an app
         # bug: record it as a failure and keep going, so one flaky
@@ -189,7 +209,7 @@ def main():
         hl = None
     if hl is not None:
         check("provider-suggest-real", isinstance(hl, list) and len(hl) >= 1
-              and all(0 <= h["start"] < h["end"] <= 10 for h in hl), str(hl)[:200])
+              and all(0 <= h["start"] < h["end"] <= 60 for h in hl), str(hl)[:200])
 
     print("== unit: STT (English, tiny model) ==")
     wav = audio_mod.extract_audio("tests/media/test_en.mp4")
@@ -203,16 +223,23 @@ def main():
     check("stt-word-timestamps", any(s.get("words") for s in r["segments"]))
 
     print("== unit: transcription timeout + dedupe guards ==")
-    # Timeout bounds: 4x realtime, 2-min floor, 30-min ceiling.
+    # Scaled timeout (benchmark3 safeguards): load allowance 120 s +
+    # video minutes x measured s/min x 1.5, floored at 120 s, capped at
+    # 1800 s. small = 60 s/min (median of the benchmark3 PIPELINE runs
+    # 30/59/71 — the direct 21 s/min rate killed a healthy decode),
+    # tiny = 15 s/min default.
     from app import analysis as analysis_mod
-    check("timeout-62s-248s", analysis_mod.transcribe_timeout_sec(62) == 248.0)
+    check("timeout-62s-small-213.0", round(analysis_mod.transcribe_timeout_sec(62, "small"), 2) == 213.0)
+    check("timeout-62s-tiny-143.25", round(analysis_mod.transcribe_timeout_sec(62), 2) == 143.25)
     check("timeout-floor-120s", analysis_mod.transcribe_timeout_sec(0) == 120.0)
-    check("timeout-cap-1800s", analysis_mod.transcribe_timeout_sec(900) == 1800.0)
+    check("timeout-cap-1800s", analysis_mod.transcribe_timeout_sec(3600, "small") == 1800.0)
+    check("timeout-scales-with-length",
+          analysis_mod.transcribe_timeout_sec(584.38, "small") < analysis_mod.transcribe_timeout_sec(584.38, "medium"))
     # A slow decode fails with a timeout ValueError instead of hanging.
     wav2 = audio_mod.extract_audio("tests/media/test_en.mp4")
     orig_decode = stt_mod._transcribe_with_model
 
-    def _slow(model, path):
+    def _slow(model, path, language=None):
         time.sleep(2)
         return {"language": "en", "language_probability": 1.0, "segments": [], "text": ""}
 
@@ -262,7 +289,8 @@ def main():
         # Analysis before ready: unknown project 404, unanalysed 404.
         code, _ = req("GET", "/api/projects/nope/analysis")
         check("api-analysis-unknown-404", code == 404, str(code))
-        code, _ = req("GET", f"/api/projects/{project_id}/analysis")
+        code, _ = req("GET", f"/api/projects/{project_id}/analysis",
+                      headers={"X-User-Email": "phase3@test.com"})
         check("api-analysis-not-yet-404", code == 404, str(code))
         # Trigger analysis, poll to done.
         code, an = req("POST", f"/api/projects/{project_id}/analyze",
@@ -279,11 +307,17 @@ def main():
         st = wait_job(job_id, want_status="done", timeout=240)
         check("api-analysis-job-done", st.get("status") == "done", json.dumps(st)[:300])
         # Read the analysis: transcript + honest no-AI status.
-        code, analysis = req("GET", f"/api/projects/{project_id}/analysis")
+        code, analysis = req("GET", f"/api/projects/{project_id}/analysis",
+                             headers={"X-User-Email": "phase3@test.com"})
         check("api-analysis-read", code == 200 and analysis.get("language") == "en",
               f"{code} {str(analysis)[:200]}")
         check("api-analysis-transcript", len(analysis.get("segments", [])) >= 2)
-        check("api-analysis-ai-status", analysis.get("ai_status") == "configured",
+        # The 15s test video is intro-only, so the new model may
+        # legitimately return [] and the chain falls through to the
+        # local rule picker (ai_status "fallback") — that is the
+        # honest status, and api-analysis-highlights-real below still
+        # proves clips exist. Accept either configured or fallback.
+        check("api-analysis-ai-status", analysis.get("ai_status") in ("configured", "fallback"),
               analysis.get("ai_status"))
         hl = analysis.get("highlights", [])
         check("api-analysis-highlights-real", isinstance(hl, list) and len(hl) >= 1
@@ -292,15 +326,18 @@ def main():
         clips = [{"start": 0, "end": 10, "title": "Intro"},
                  {"start": 100, "end": 200, "title": "Past the end"},
                  {"start": 5, "end": 6, "title": "Too short"}]
-        code, body = req("PATCH", f"/api/projects/{project_id}/highlights", body={"selected": clips})
+        code, body = req("PATCH", f"/api/projects/{project_id}/highlights", body={"selected": clips},
+                         headers={"X-User-Email": "phase3@test.com"})
         sel = body.get("selected", [])
         check("api-highlights-saved", code == 200 and len(sel) == 1 and sel[0]["start"] == 0,
               f"{code} {body}")
-        code, analysis = req("GET", f"/api/projects/{project_id}/analysis")
+        code, analysis = req("GET", f"/api/projects/{project_id}/analysis",
+                             headers={"X-User-Email": "phase3@test.com"})
         check("api-highlights-persist", len(analysis.get("selected", [])) == 1)
         # All-garbage selection is rejected honestly.
         code, body = req("PATCH", f"/api/projects/{project_id}/highlights",
-                         body={"selected": [{"start": 500, "end": 501, "title": "x"}]})
+                         body={"selected": [{"start": 500, "end": 501, "title": "x"}]},
+                         headers={"X-User-Email": "phase3@test.com"})
         check("api-highlights-garbage-422", code == 422, f"{code} {body}")
         # Analyse again (re-run) works from the analysed state.
         code, an2 = req("POST", f"/api/projects/{project_id}/analyze",
@@ -311,7 +348,8 @@ def main():
         # Analyse a project that is not ready yet: 422.
         code, up2 = upload_file("tests/media/noaudio.mp4", plan="creator")
         pid2 = up2["project"]["id"]
-        code, _ = req("POST", f"/api/projects/{pid2}/analyze", body={})
+        code, _ = req("POST", f"/api/projects/{pid2}/analyze", body={},
+                      headers={"X-User-Email": "phase3@test.com"})
         check("api-analyze-not-ready-422", code == 422, str(code))
     finally:
         proc.terminate()

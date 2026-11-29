@@ -123,12 +123,26 @@ def upload_file(path, plan="creator"):
 def wait_job(job_id, want_status=None, timeout=240):
     deadline = time.time() + timeout
     last = {}
+    resolved_wait = False
     while time.time() < deadline:
         code, last = req_json("GET", f"/api/jobs/{job_id}/progress")
         if code == 200 and (want_status is None or last.get("status") == want_status):
             return last
         if code == 200 and last.get("status") == "failed":
             return last
+        # Paid-fallback (2026-11-26): on a keyless test server a Pro
+        # analysis pauses as waiting_for_pro instead of silently
+        # falling back to Lite. Resolve it the way the product
+        # intends — the user picks "Use ShortSage Lite now" — and
+        # keep waiting for the job to finish. (Before the
+        # paid-fallback build this test passed because the job fell
+        # back to Lite on its own.)
+        if code == 200 and last.get("status") == "waiting_for_pro" and not resolved_wait:
+            resolved_wait = True
+            pid = last.get("project_id")
+            if pid:
+                req_json("POST", f"/api/projects/{pid}/pro-wait/use-lite",
+                         body={}, headers={"X-User-Email": "combine@test.com"})
         time.sleep(2)
     return last
 
@@ -136,7 +150,9 @@ def wait_job(job_id, want_status=None, timeout=240):
 def wait_project_ready(project_id, timeout=120):
     deadline = time.time() + timeout
     while time.time() < deadline:
-        code, proj = req_json("GET", f"/api/projects/{project_id}")
+        # Poll as the uploader: project reads are owner-checked.
+        code, proj = req_json("GET", f"/api/projects/{project_id}",
+                              headers={"X-User-Email": "combine@test.com"})
         if code == 200 and proj.get("status") == "ready":
             return proj
         time.sleep(2)
@@ -150,7 +166,8 @@ def analyze_and_select(project_id, clips):
     st = wait_job(an["job"]["id"], want_status="done")
     assert st.get("status") == "done", f"analysis job {st}"
     code, body = req_json("PATCH", f"/api/projects/{project_id}/highlights",
-                          body={"selected": clips})
+                          body={"selected": clips},
+                          headers={"X-User-Email": "combine@test.com"})
     assert code == 200, f"highlights {code} {body}"
     return body
 
@@ -234,7 +251,8 @@ def main():
         check("api-render-202", code == 202, f"{code} {rn}")
         st = wait_job(rn["job"]["id"], want_status="done")
         check("api-render-done", st.get("status") == "done", json.dumps(st)[:300])
-        code, clips_body = req_json("GET", f"/api/projects/{pid}/clips")
+        code, clips_body = req_json("GET", f"/api/projects/{pid}/clips",
+                                    headers={"X-User-Email": "combine@test.com"})
         clips = clips_body.get("clips", [])
         check("api-two-clips", code == 200 and len(clips) == 2, f"{code} {clips_body}")
         clip1, clip2 = clips[0], clips[1]
@@ -244,27 +262,33 @@ def main():
                               body={"clip_ids": [clip1["id"], clip2["id"]]})
         check("api-combine-unknown-404", code == 404, f"{code} {body}")
         code, body = req_json("POST", f"/api/projects/{pid}/combine",
-                              body={"clip_ids": [clip1["id"]]})
+                              body={"clip_ids": [clip1["id"]]},
+                              headers={"X-User-Email": "combine@test.com"})
         check("api-combine-one-422", code == 422, f"{code} {body}")
         code, body = req_json("POST", f"/api/projects/{pid}/combine",
-                              body={"clip_ids": [clip1["id"], clip1["id"]]})
+                              body={"clip_ids": [clip1["id"], clip1["id"]]},
+                              headers={"X-User-Email": "combine@test.com"})
         check("api-combine-duplicate-422", code == 422, f"{code} {body}")
         code, body = req_json("POST", f"/api/projects/{pid}/combine",
-                              body={"clip_ids": [clip1["id"], "nope"]})
+                              body={"clip_ids": [clip1["id"], "nope"]},
+                              headers={"X-User-Email": "combine@test.com"})
         check("api-combine-foreign-422", code == 422, f"{code} {body}")
         code, body = req_json("POST", f"/api/projects/{pid}/combine",
-                              body={"clip_ids": []})
+                              body={"clip_ids": []},
+                              headers={"X-User-Email": "combine@test.com"})
         check("api-combine-empty-422", code == 422, f"{code} {body}")
 
         # --- Combine both clips, in order, with a title. ---
         code, cb = req_json("POST", f"/api/projects/{pid}/combine",
                             body={"clip_ids": [clip1["id"], clip2["id"]],
-                                  "title": "Best moments"})
+                                  "title": "Best moments"},
+                            headers={"X-User-Email": "combine@test.com"})
         check("api-combine-202", code == 202 and cb.get("job", {}).get("kind") == "combine",
               f"{code} {cb}")
         st = wait_job(cb["job"]["id"], want_status="done")
         check("api-combine-job-done", st.get("status") == "done", json.dumps(st)[:300])
-        code, listed = req_json("GET", f"/api/projects/{pid}/combined")
+        code, listed = req_json("GET", f"/api/projects/{pid}/combined",
+                                headers={"X-User-Email": "combine@test.com"})
         items = listed.get("combined", [])
         check("api-combined-listed", code == 200 and len(items) == 1, f"{code} {listed}")
         v = items[0]
@@ -276,7 +300,8 @@ def main():
               and v.get("width") == clip1.get("width")
               and v.get("height") == clip1.get("height")
               and v.get("status") == "done", json.dumps(v))
-        code, raw = req("GET", f"/api/combined/{v['id']}/download")
+        code, raw = req("GET", f"/api/combined/{v['id']}/download",
+                        headers={"X-User-Email": "combine@test.com"})
         check("api-combined-download-200", code == 200 and len(raw) == v.get("size_bytes"),
               f"{code} len={len(raw)} size={v.get('size_bytes')}")
         tmp = f"/tmp/cmb_{v['id']}.mp4"
@@ -288,7 +313,8 @@ def main():
               abs(float(fmt.get("duration", 0)) - 13.0) < 1.0
               and len(probe.get("streams", [])) >= 1, json.dumps(fmt))
         os.unlink(tmp)
-        code, srt_raw = req("GET", f"/api/combined/{v['id']}/srt")
+        code, srt_raw = req("GET", f"/api/combined/{v['id']}/srt",
+                            headers={"X-User-Email": "combine@test.com"})
         srt_text = srt_raw.decode("utf-8", "replace")
         check("api-combined-srt-both-clips",
               code == 200
@@ -305,7 +331,8 @@ def main():
         check("api-combined-unknown-404", code == 404, f"{code} {body}")
 
         # --- Original clips are untouched by the combine. ---
-        code, after = req_json("GET", f"/api/projects/{pid}/clips")
+        code, after = req_json("GET", f"/api/projects/{pid}/clips",
+                               headers={"X-User-Email": "combine@test.com"})
         check("api-clips-unchanged-after-combine",
               len(after["clips"]) == 2
               and after["clips"][0].get("start") == 2
@@ -313,11 +340,13 @@ def main():
 
         # --- Combine again, reversed, no title (defaults). ---
         code, cb2 = req_json("POST", f"/api/projects/{pid}/combine",
-                             body={"clip_ids": [clip2["id"], clip1["id"]]})
+                             body={"clip_ids": [clip2["id"], clip1["id"]]},
+                             headers={"X-User-Email": "combine@test.com"})
         check("api-combine2-202", code == 202, f"{code} {cb2}")
         st = wait_job(cb2["job"]["id"], want_status="done")
         check("api-combine2-done", st.get("status") == "done", json.dumps(st)[:300])
-        code, listed2 = req_json("GET", f"/api/projects/{pid}/combined")
+        code, listed2 = req_json("GET", f"/api/projects/{pid}/combined",
+                                 headers={"X-User-Email": "combine@test.com"})
         items2 = listed2.get("combined", [])
         check("api-combined-two-listed", len(items2) == 2, json.dumps(listed2))
         newest = items2[0]

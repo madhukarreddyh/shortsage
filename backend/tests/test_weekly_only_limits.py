@@ -280,7 +280,17 @@ def ready_project(email: str, video_path: Path) -> str:
 
 def analyze(email: str, project_id: str):
     reset_rate_limits()
-    return req("POST", f"/api/projects/{project_id}/analyze", headers=user_headers(email))
+    # Force language "en" + Standard quality on purpose: the suite's
+    # test videos are ffmpeg testsrc + a 440 Hz sine tone — NO SPEECH —
+    # so Whisper detects "en" at ~0.27 confidence and the benchmark3
+    # language-confidence guard honestly fails the job with
+    # needs_language_choice (same as test_safety_limits). Forcing a
+    # language bypasses detection entirely, and Standard avoids the
+    # waiting_for_pro pause for paid-plan users on this keyless test
+    # server. This suite tests weekly limits, not transcription.
+    return req("POST", f"/api/projects/{project_id}/analyze",
+               body={"language": "en", "transcription_quality": "standard"},
+               headers=user_headers(email))
 
 
 def analyze_and_wait(email: str, project_id: str, timeout: int = 240):
@@ -543,11 +553,31 @@ def main() -> int:
               usage_d.get("weekly", {}).get("limit") == 90, str(usage_d.get("weekly")))
         resets_d = usage_d.get("weekly", {}).get("resets_at") or ""
         resets_dt = datetime.fromisoformat(resets_d) if resets_d else None
-        check("billing-anchored reset is Thu 26 Nov (not Monday)",
+        # Expected reset, computed from the seeded billing period
+        # (ANCHOR_START 5 Nov, ANCHOR_END 1 Dec) the same way the app
+        # computes it (usage_limits.billing_week_window): 7-day weeks
+        # from the anchor's local date, truncated at period_end when
+        # it falls inside the week. The old check hard-coded
+        # "Thu 26 Nov" — true only while the run date fell inside the
+        # 19-26 Nov week; once "now" passed 26 Nov 00:00 IST the
+        # current week is the truncated 26 Nov-1 Dec week and the
+        # reset is 1 Dec 00:00 UTC (30 Nov 18:30 UTC). The product
+        # was right; the hard-coded date went stale.
+        anchor_local = datetime.fromisoformat(ANCHOR_START).astimezone(ist).replace(
+            hour=0, minute=0, second=0, microsecond=0)
+        pend_local = datetime.fromisoformat(ANCHOR_END).astimezone(ist).replace(
+            hour=0, minute=0, second=0, microsecond=0)
+        today_ist = datetime.now(timezone.utc).astimezone(ist).date()
+        _days = (today_ist - anchor_local.date()).days
+        _k = 0 if _days < 0 else _days // 7
+        _week_start = anchor_local + timedelta(days=7 * _k)
+        _week_end = _week_start + timedelta(days=7)
+        expected_end = min(_week_end, pend_local).astimezone(timezone.utc)
+        check("billing-anchored reset (not Monday)",
               resets_dt is not None
-              and resets_dt.astimezone(ist).date().isoformat() == "2026-11-26"
-              and resets_dt.astimezone(ist).weekday() == 3,
-              f"resets_at={resets_d}")
+              and resets_dt == expected_end
+              and resets_dt.astimezone(ist).weekday() != 0,
+              f"resets_at={resets_d} expected={expected_end.isoformat()}")
         check("usage carries top-up minutes with expiry dates and storage",
               "topup_minutes" in usage_d and "extra_minutes" in usage_d
               and "buckets" in usage_d and "storage" in usage_d,

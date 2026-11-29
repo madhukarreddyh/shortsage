@@ -5,6 +5,7 @@ import {
   CreditCard, Stamp, Captions, RectangleHorizontal, FileText, Share2,
   Sparkles, Users, Wrench, ShieldCheck, Flag, Ban, Music2,
   Wallet, Receipt, History, Bell, FlaskConical, ScrollText, HardDrive,
+  RotateCcw,
 } from 'lucide-react';
 import AdminShell from '@/components/AdminShell';
 import {
@@ -30,6 +31,7 @@ const TOOL_ICONS: Record<string, ReactNode> = {
   '/handrika/notifications': <Bell size={18} />,
   '/handrika/beta-features': <FlaskConical size={18} />,
   '/handrika/versions': <History size={18} />,
+  '/handrika/releases': <RotateCcw size={18} />,
   '/handrika/storage': <HardDrive size={18} />,
   '/handrika/users': <Users size={18} />,
   '/handrika/live-watch': <FlaskConical size={18} />,
@@ -50,6 +52,7 @@ const SECTIONS: {
       { href: '/handrika/pages', title: 'Pages', desc: 'Add, edit, hide and delete pages — policy pages and any other pages on the site.' },
       { href: '/handrika/storage', title: 'Storage', desc: 'Total storage used, per-user usage and the auto-delete sweeper.' },
       { href: '/handrika/versions', title: 'Versions & rollback', desc: 'Build history and settings snapshots — roll back plans and flags (never user data).' },
+      { href: '/handrika/releases', title: 'Releases & rollback', desc: 'Deployed code versions — roll back to a previous release (code only, never data).' },
     ],
   },
   {
@@ -148,9 +151,9 @@ export default function Handrika() {
     <AdminShell active="dashboard" title="Dashboard" description="Everything here changes the live app for all users — change settings carefully.">
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         {statCards.map((c) => (
-          <a key={c.label} href={c.href} className="card block p-5 transition hover:border-[var(--ss-ember)]">
+          <a key={c.label} href={c.href} className="card block p-5 transition hover:border-[var(--ss-accent)]">
             <div className="flex items-center justify-between">
-              <span className="flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--ss-ember)] bg-[var(--ss-ember-soft)] text-[var(--ss-ember)]">{c.icon}</span>
+              <span className="flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--ss-accent)] bg-[var(--ss-accent-soft)] text-[var(--ss-accent-text)]">{c.icon}</span>
             </div>
             <p className="mt-4 stat-num tabular-nums">{c.value}</p>
             <p className="mt-1 text-xs font-medium uppercase tracking-wide text-[var(--ss-muted)]">{c.label}</p>
@@ -174,7 +177,7 @@ export default function Handrika() {
               </span>
             </p>
           </div>
-          <a href="/handrika/ai" className="text-sm font-semibold text-[var(--ss-ember)]">Manage →</a>
+          <a href="/handrika/ai" className="text-sm font-semibold text-[var(--ss-accent-text)]">Manage →</a>
         </div>
         <div className="card flex flex-wrap items-center justify-between gap-3 p-5">
           <div>
@@ -194,7 +197,7 @@ export default function Handrika() {
               </span>
             </p>
           </div>
-          <a href="/handrika/publish/tiktok" className="text-sm font-semibold text-[var(--ss-ember)]">TikTok publishing →</a>
+          <a href="/handrika/publish/tiktok" className="text-sm font-semibold text-[var(--ss-accent-text)]">TikTok publishing →</a>
         </div>
       </div>
 
@@ -203,11 +206,11 @@ export default function Handrika() {
           <h2 className="section-title">{section.title}</h2>
           <div className="mt-4 grid gap-4 md:grid-cols-2 lg:grid-cols-3">
             {section.tools.map((tool) => (
-              <a key={tool.href} href={tool.href} className="card group block p-5 transition hover:border-[var(--ss-ember)]">
-                <span className="flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--ss-ember)] bg-[var(--ss-ember-soft)] text-[var(--ss-ember)]">{TOOL_ICONS[tool.href]}</span>
+              <a key={tool.href} href={tool.href} className="card group block p-5 transition hover:border-[var(--ss-accent)]">
+                <span className="flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--ss-accent)] bg-[var(--ss-accent-soft)] text-[var(--ss-accent-text)]">{TOOL_ICONS[tool.href]}</span>
                 <p className="mt-3 font-semibold text-[var(--ss-text)]">{tool.title}</p>
                 <p className="mt-1.5 text-sm leading-relaxed text-[var(--ss-muted)]">{tool.desc}</p>
-                <p className="mt-4 text-sm font-semibold text-[var(--ss-ember)]">
+                <p className="mt-4 text-sm font-semibold text-[var(--ss-accent-text)]">
                   Open <span className="inline-block transition-transform group-hover:translate-x-1" aria-hidden="true">→</span>
                 </p>
               </a>

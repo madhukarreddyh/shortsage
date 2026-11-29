@@ -138,10 +138,11 @@ def wait_job(job_id, want="done", timeout=300):
     return {}
 
 
-def wait_project_ready(pid, timeout=180):
+def wait_project_ready(pid, timeout=180, user="test@shortsage.dev"):
     t0 = time.time()
     while time.time() - t0 < timeout:
-        code, body = req("GET", f"/api/projects/{pid}")
+        code, body = req("GET", f"/api/projects/{pid}",
+                         headers={"X-User-Email": user})
         if body.get("status") == "ready":
             return True
         time.sleep(2)
@@ -306,12 +307,14 @@ def main():
                             headers={"X-User-Email": "fallback@test.com"})
         check("api-upload-202", code == 202, f"{code} {up}")
         pid = (up.get("project") or {}).get("id", "")
-        check("api-project-ready", wait_project_ready(pid), pid)
+        # Poll + read as the uploader: project reads are owner-checked.
+        check("api-project-ready", wait_project_ready(pid, user="fallback@test.com"), pid)
         code, an = req("POST", f"/api/projects/{pid}/analyze", headers={"X-User-Email": "fallback@test.com"})
         check("api-analyze-202", code == 202, f"{code} {an}")
         job = wait_job((an.get("job") or {}).get("id", ""))
         check("api-analyze-done", job.get("status") == "done", json.dumps(job)[:200])
-        code, analysis = req("GET", f"/api/projects/{pid}/analysis")
+        code, analysis = req("GET", f"/api/projects/{pid}/analysis",
+                             headers={"X-User-Email": "fallback@test.com"})
         highlights = analysis.get("highlights", [])
         status = analysis.get("ai_status")
         check("api-highlights-never-empty",

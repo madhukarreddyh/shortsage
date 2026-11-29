@@ -310,6 +310,43 @@ def _credentials_for_user(user_email: str):
     return creds
 
 
+def _credentials_for_workspace(workspace_id: str):
+    """google-auth Credentials for a WORKSPACE's stored YouTube
+    tokens (refreshes from the workspace's refresh token). Raises
+    ValueError when the workspace has no YouTube account connected.
+    The refreshed access token is saved back to the workspace
+    record — never to any member's personal record."""
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+
+    from . import connections as connections_mod
+
+    tokens = connections_mod.get_workspace_connection(workspace_id, "youtube")
+    if not tokens or not tokens.get("refresh_token"):
+        raise ValueError("YouTube is not connected for this workspace yet — connect the workspace's YouTube account first.")
+    client = get_client()
+    if not client["client_id"] or not client["client_secret"]:
+        raise ValueError("YouTube publishing is not set up yet — the admin needs to add the OAuth client first.")
+    creds = Credentials(
+        token=tokens.get("access_token") or None,
+        refresh_token=tokens["refresh_token"],
+        token_uri=TOKEN_URL,
+        client_id=client["client_id"],
+        client_secret=client["client_secret"],
+        scopes=SCOPES,
+    )
+    if not creds.valid:
+        try:
+            creds.refresh(Request())
+        except Exception as e:  # noqa: BLE001 - revoked/expired refresh token
+            raise ValueError("The workspace's YouTube connection expired or was revoked — disconnect and connect it again from the workspace page.") from e
+        connections_mod.update_workspace_connection(workspace_id, "youtube", {
+            "access_token": creds.token or "",
+            "expires_at": int(time.time()) + 3600,
+        })
+    return creds
+
+
 def exchange_code_for_user(user_email: str, code: str) -> dict:
     """Per-user version of exchange_code: the pasted auth code is
     exchanged and the refresh token is stored under THIS user's
@@ -347,6 +384,52 @@ def exchange_code_for_user(user_email: str, code: str) -> dict:
     if info.get("title"):
         connections_mod.save_youtube(user_email, tokens, account_name=info["title"],
                                      account_id=info.get("id") or "")
+    return {"channel_title": info.get("title") or ""}
+
+
+def exchange_code_for_workspace(workspace_id: str, code: str, shared_by: str = "") -> dict:
+    """Workspace version of exchange_code_for_user (§11.5): the
+    pasted auth code is exchanged and the refresh token is stored
+    under the WORKSPACE's connection only (0600, encrypted), with
+    shared_by recording who connected it. The member's personal
+    YouTube record is never touched. Returns {channel_title}
+    (best effort)."""
+    from . import connections as connections_mod
+
+    clean = (code or "").strip()
+    if not clean:
+        raise ValueError("The sign-in code is required.")
+    client = get_client()
+    if not client["client_id"] or not client["client_secret"]:
+        raise ValueError("YouTube publishing is not set up yet — the admin needs to add the OAuth client first.")
+    data = _post_token({
+        "code": clean,
+        "client_id": client["client_id"],
+        "client_secret": client["client_secret"],
+        "redirect_uri": REDIRECT_URI,
+        "grant_type": "authorization_code",
+    })
+    refresh = str(data.get("refresh_token") or "")
+    if not refresh:
+        raise ValueError("Google did not return a refresh token — sign in again and approve the access.")
+    tokens = {
+        "refresh_token": refresh,
+        "access_token": str(data.get("access_token") or ""),
+        "expires_at": int(time.time()) + int(data.get("expires_in") or 3600),
+        "scope": str(data.get("scope") or SCOPE),
+    }
+    connections_mod.save_workspace_connection(workspace_id, "youtube", tokens,
+                                              shared_by=shared_by)
+    info = {"id": "", "title": ""}
+    try:
+        info = get_channel_info_for_workspace(workspace_id)
+    except Exception:  # noqa: BLE001 - channel lookup is best effort
+        info = {"id": "", "title": ""}
+    if info.get("title"):
+        connections_mod.save_workspace_connection(
+            workspace_id, "youtube", tokens,
+            account_name=info["title"], account_id=info.get("id") or "",
+            shared_by=shared_by)
     return {"channel_title": info.get("title") or ""}
 
 
@@ -432,6 +515,30 @@ def get_channel_info_for_user(user_email: str) -> dict:
         return {"id": "", "title": ""}
 
 
+def get_channel_info_for_workspace(workspace_id: str) -> dict:
+    """Best-effort channel id + title for a workspace's connected
+    YouTube account ({'id': '', 'title': ''} when the lookup fails —
+    never raises)."""
+    try:
+        youtube = _youtube_service(_credentials_for_workspace(workspace_id))
+        resp = youtube.channels().list(part="snippet", mine=True).execute()
+        items = resp.get("items") or []
+        if not items:
+            return {"id": "", "title": ""}
+        return {
+            "id": str(items[0].get("id") or ""),
+            "title": str((items[0].get("snippet") or {}).get("title") or ""),
+        }
+    except Exception:  # noqa: BLE001 - channel lookup is best effort
+        return {"id": "", "title": ""}
+
+
+def get_channel_title_for_workspace(workspace_id: str) -> str:
+    """Best-effort channel title for a workspace's connected YouTube
+    account ('' when the lookup fails — never raises)."""
+    return get_channel_info_for_workspace(workspace_id).get("title") or ""
+
+
 def get_channel_title_for_user(user_email: str) -> str:
     """Best-effort channel title for one user's connected YouTube
     account ('' when the lookup fails — never raises)."""
@@ -448,6 +555,15 @@ def get_channel_title() -> str:
         return str((items[0].get("snippet") or {}).get("title") or "")
     except Exception:  # noqa: BLE001 - channel lookup is best effort
         return ""
+
+
+def upload_video_as_workspace(workspace_id: str, file_path: str, title: str, description: str = "",
+                              privacy: str = "private", tags: list | None = None) -> dict:
+    """Upload a rendered MP4 to the WORKSPACE's YouTube account (its
+    stored tokens), as a Short. Same rules as upload_video_as_user:
+    privacy defaults to private. The upload never touches any
+    member's personal account."""
+    return _upload_with_credentials(_credentials_for_workspace(workspace_id), file_path, title, description, privacy, tags)
 
 
 def upload_video_as_user(user_email: str, file_path: str, title: str, description: str = "",

@@ -3,14 +3,18 @@
 import type { ReactNode } from 'react';
 import { Check } from 'lucide-react';
 import type { Plan } from '@/lib/api';
-import { isMostPopular, planChecklist, planDisplayPrice, planTagline, type Billing, type Currency } from './pricing-utils';
+import { formatMoney, isFreePlan, isMostPopular, planChecklist, planDisplayPrice, planTagline, type Billing, type Currency } from './pricing-utils';
 
 /** One plan card. The recommended ("Most popular") card gets a 2px
- *  ember border; every other card is the plain warm surface. A
- *  selected card gets an ember ring. Body text is 14px minimum
- *  throughout; prices use the display face. */
+ *  lime border; every other card is the plain warm surface. A
+ *  selected card gets an lime ring. Body text is 14px minimum
+ *  throughout; prices use the display face. When a flash sale
+ *  covers this plan + billing, salePrice carries the server-computed
+ *  sale price (per-month figure, plus the yearly total when yearly)
+ *  and the card shows it big with the standard price struck through
+ *  — the page never discounts a price itself. */
 export default function PlanCard({
-  plan, currency, billing, isCurrent, isSelected, cta,
+  plan, currency, billing, isCurrent, isSelected, cta, salePrice,
 }: {
   plan: Plan;
   currency: Currency;
@@ -18,8 +22,10 @@ export default function PlanCard({
   isCurrent?: boolean;
   isSelected?: boolean;
   cta: ReactNode;
+  salePrice?: { saleMinor: number; saleTotalMinor: number | null; percent: number } | null;
 }) {
   const price = planDisplayPrice(plan, billing, currency);
+  const sale = salePrice && plan.pricing_mode !== 'contact' && !isFreePlan(plan) ? salePrice : null;
   const popular = isMostPopular(plan) && plan.is_active;
   const items = planChecklist(plan);
   return (
@@ -36,16 +42,30 @@ export default function PlanCard({
         {popular && (
           <span className="chip chip-brand">Most popular</span>
         )}
+        {sale && (
+          <span className="chip chip-brand">Flash sale −{sale.percent}%</span>
+        )}
         {!plan.is_active && (
           <span className="chip">Disabled</span>
         )}
       </div>
 
       <p className="mt-3">
-        <span className={`font-display font-semibold tabular-nums ${plan.pricing_mode === 'contact' ? 'text-2xl' : 'text-3xl'}`}>{price.big}</span>
-        {price.bigSuffix && <span className="text-muted ml-1 text-base font-normal">{price.bigSuffix}</span>}
+        <span className={`font-display font-semibold tabular-nums ${plan.pricing_mode === 'contact' ? 'text-2xl' : 'text-3xl'}`}>{sale ? formatMoney(sale.saleMinor / 100, currency) : price.big}</span>
+        <span className="text-muted ml-1 text-base font-normal">{sale ? '/mo' : price.bigSuffix}</span>
+        {sale && (
+          <span className="text-muted ml-2 text-base font-normal"><s>{price.big}{price.bigSuffix}</s></span>
+        )}
       </p>
-      {price.small && <p className="text-muted mt-1 text-sm">{price.small}</p>}
+      {sale ? (
+        <p className="text-muted mt-1 text-sm">
+          {billing === 'yearly' && sale.saleTotalMinor !== null
+            ? `${formatMoney(sale.saleTotalMinor / 100, currency)} billed yearly — sale price`
+            : 'Billed monthly — sale price'}
+        </p>
+      ) : (
+        price.small && <p className="text-muted mt-1 text-sm">{price.small}</p>
+      )}
       <p className="text-muted mt-2 text-sm">{planTagline(plan)}</p>
 
       <ul className="mt-4 flex-1 space-y-2.5 text-sm">

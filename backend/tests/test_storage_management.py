@@ -263,6 +263,7 @@ def main():
     # Env BEFORE importing app modules (module-level DATA_DIRs).
     os.environ["SHORTSAGE_STORAGE_SWEEP_DATA_DIR"] = str(tmp)
     os.environ["SHORTSAGE_ADMIN_AUDIT_DATA_DIR"] = str(tmp)
+    os.environ["SHORTSAGE_WORKSPACES_DATA_DIR"] = str(tmp)
     os.environ["SHORTSAGE_UPLOADS_DIR"] = str(tmp / "unit-uploads")
     os.environ["SHORTSAGE_PLANS_FILE"] = str(tmp / "plans.json")
     os.environ["SHORTSAGE_CREDITS_DATA_DIR"] = str(tmp)
@@ -276,6 +277,7 @@ def main():
     from app import projects as projects_mod  # noqa: E402
     from app import storage_sweep as sweep_mod  # noqa: E402
     from app import storage_usage as usage_mod  # noqa: E402
+    from app import workspaces as workspaces_mod  # noqa: E402
 
     unit_roots = {
         "uploads": tmp / "unit-uploads",
@@ -325,6 +327,45 @@ def main():
     check("usage-other-user-excluded", got["usage_bytes"] == 3950
           and got["limit_bytes"] == 10 * 1024 ** 3 and len(got["projects"]) == 1, str(got))
     check("usage-demo-never-counted", got["usage_bytes"] == 3950)
+
+    # --- workspace projects: personal total vs workspace total ------
+    # A team-workspace project must NOT count in its creator's
+    # personal total (it lives in the workspace total, against the
+    # owner's plan). A personal-workspace project IS the user's own
+    # storage and stays; so do legacy (null) projects and projects
+    # whose workspace no longer exists (treated as personal).
+    u3 = "u3@test.com"
+    ws_team = workspaces_mod.create_workspace("Team ws", "owner@test.com", kind="team")
+    ws_pers = workspaces_mod.create_workspace("Personal ws", u3, kind="personal")
+    def _ws_project(pid, email, ws_id, size):
+        p = projects_mod.create_project(pid, pid, "creator",
+                                        user_email=email, workspace_id=ws_id)
+        write_file(tmp / "unit-uploads" / "projects" / pid / "source.mp4", size)
+        projects_mod.attach_source(pid, storage_key=f"projects/{pid}/source.mp4")
+        return p
+    _ws_project("p-ws-team", u3, ws_team["id"], 2000)
+    _ws_project("p-ws-pers", u3, ws_pers["id"], 3000)
+    _ws_project("p-ws-leg", u3, None, 1000)
+    _ws_project("p-ws-ghost", u3, "ws_does_not_exist", 500)
+    got3 = usage_mod.compute_usage(u3, creator, unit_roots)
+    check("usage-team-ws-excluded", got3["usage_bytes"] == 4500
+          and {p["project_id"] for p in got3["projects"]}
+          == {"p-ws-pers", "p-ws-leg", "p-ws-ghost"}, str(got3))
+    ws_got = usage_mod.compute_workspace_usage(ws_team["id"], creator, unit_roots)
+    check("usage-team-ws-still-counted", ws_got["usage_bytes"] == 2000
+          and [p["project_id"] for p in ws_got["projects"]] == ["p-ws-team"],
+          str(ws_got))
+    ws_pers_got = usage_mod.compute_workspace_usage(ws_pers["id"], creator, unit_roots)
+    check("usage-personal-ws-counted-both", ws_pers_got["usage_bytes"] == 3000,
+          str(ws_pers_got))
+    # Enforcement unchanged: the personal gate uses the same
+    # (corrected) personal total.
+    zero = plans_mod.get_plan("zero")
+    ok, msg, usg = usage_mod.check_upload_allowed(u3, zero, 100, unit_roots)
+    check("usage-team-ws-enforcement", ok is False and "Storage full" in msg
+          and usg["usage_bytes"] == 4500, msg[:200])
+    ok, msg, _ = usage_mod.check_upload_allowed(u3, creator, 100, unit_roots)
+    check("usage-personal-under-allowed", ok is True)
 
     # --- quota gate -------------------------------------------------------
     ok, msg, _ = usage_mod.check_upload_allowed(u1, creator, 100, unit_roots)

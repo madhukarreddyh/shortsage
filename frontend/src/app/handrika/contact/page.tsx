@@ -55,7 +55,7 @@ export default function AdminContact() {
           <p className="mb-4 text-sm text-gray-400">{newCount} new · {rows.length} total</p>
           <ul className="space-y-4">
             {rows.map((r) => (
-              <li key={r.id} className={`rounded-2xl border p-5 ${r.status === 'new' ? 'border-white/10 bg-[#161922]' : 'border-white/5 bg-white/[0.02] opacity-75'}`}>
+              <li key={r.id} className={`rounded-2xl border p-5 ${r.status === 'new' ? 'border-white/10 bg-[var(--ss-surface)]' : 'border-white/5 bg-white/[0.02] opacity-75'}`}>
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
                     <p className="font-semibold text-white">{r.name} <span className="font-normal text-gray-400">· {r.email}</span></p>
@@ -64,14 +64,14 @@ export default function AdminContact() {
                       {r.minutes_per_month !== null && r.minutes_per_month !== undefined ? ` · ~${r.minutes_per_month.toLocaleString('en-IN')} video min/month` : ''}
                     </p>
                   </div>
-                  <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${r.status === 'new' ? 'bg-[#7C3AED] text-white' : 'bg-gray-600 text-white'}`}>
+                  <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${r.status === 'new' ? 'bg-[var(--ss-accent)] text-black' : 'bg-gray-600 text-white'}`}>
                     {r.status === 'new' ? 'New' : 'Replied'}
                   </span>
                 </div>
                 <p className="mt-3 whitespace-pre-wrap text-sm leading-relaxed text-gray-300">{r.message}</p>
                 <div className="mt-3 flex flex-wrap items-center gap-3">
                   <span className="text-xs text-gray-500">{new Date(r.created_at * 1000).toLocaleString('en-IN')}</span>
-                  <a href={`mailto:${r.email}`} className="text-sm text-[#06F0FF] underline underline-offset-2">Reply by email</a>
+                  <a href={`mailto:${r.email}`} className="text-sm text-brand underline underline-offset-2">Reply by email</a>
                   {r.status === 'new' && (
                     <button type="button" className="btn-ghost" onClick={() => markReplied(r.id)} disabled={busyId === r.id}>
                       {busyId === r.id ? 'Marking…' : 'Mark as replied'}

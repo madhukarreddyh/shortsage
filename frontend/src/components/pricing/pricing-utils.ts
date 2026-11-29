@@ -69,9 +69,13 @@ export function planDisplayPrice(plan: Plan, billing: Billing, currency: Currenc
  *  exists — always a server plan price, never a client computation.
  *  Monthly: the monthly price. Yearly: the full-year total.
  *  A "contact" plan has no price: 0 (never shown — it goes to the
- *  contact form, never to checkout). Returned in major units. */
-export function planTotal(plan: Plan, billing: Billing, currency: Currency): number {
+ *  contact form, never to checkout). Returned in major units.
+ *  saleTotalMinor, when given, is the server-computed flash-sale
+ *  total for this plan + billing + currency (the checkout charges
+ *  the same server price, so the summary must show it too). */
+export function planTotal(plan: Plan, billing: Billing, currency: Currency, saleTotalMinor?: number | null): number {
   if (plan.pricing_mode === 'contact') return 0;
+  if (saleTotalMinor !== null && saleTotalMinor !== undefined) return saleTotalMinor / 100;
   if (billing === 'yearly' && plan.yearly_enabled) {
     const total = currency === 'INR' ? plan.price_yearly_total_inr_paise : plan.price_yearly_total_usd_cents;
     return (total ?? 0) / 100;
@@ -117,6 +121,7 @@ export function yearlyIsPay10Get12(plans: Plan[], currency: Currency): boolean {
 export function planTagline(plan: Plan): string {
   if (plan.pricing_mode === 'contact') return 'For agencies, teams and high-volume creators.';
   if (isFreePlan(plan)) return 'Start free — make your first Shorts';
+  if (plan.seats === null) return 'For teams and agencies';
   if (plan.seats > 1) return 'For teams and agencies';
   if ((plan.weekly_minutes ?? 0) >= 200) return 'For serious creators posting several times a week';
   return 'For creators posting every week';
@@ -128,16 +133,12 @@ export function isMostPopular(plan: Plan): boolean {
   return plan.is_popular === true;
 }
 
-/** Caption languages a plan can use, derived from the plan's own
- *  fields — never a hardcoded slug, so an admin-added or renamed
- *  plan still gets a line. A plan with translation gets every
- *  language; one whose admin-editable features list Hindi/Telugu
- *  captions gets Hindi, Telugu & English; anything else is
- *  English-only. */
-export function captionLine(plan: Plan): string {
-  if (plan.translation_enabled) return 'Captions in every language';
-  if (planHasFeature(plan, 'EN/HI/TE', 'Hindi, Telugu')) return 'Hindi, Telugu & English captions';
-  return 'English captions';
+/** Caption languages a plan can use: ALL plans include ALL
+ *  languages (user decision 2026-11-25) — no plan-based language
+ *  gate. Translation (translating captions into another language)
+ *  is still a separate per-plan feature and is not covered here. */
+export function captionLine(_plan: Plan): string {
+  return 'Captions in every language';
 }
 
 /** Does the plan's admin-editable features list mention one of the
@@ -194,7 +195,7 @@ export function planChecklist(plan: Plan): string[] {
       'Custom processing minutes',
       'Longer videos, higher limits',
       'Priority queue',
-      'Hindi, Telugu & English captions',
+      'Captions in every language',
       'Custom retention',
       'Priority support',
     ];

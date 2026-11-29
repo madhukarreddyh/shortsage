@@ -168,7 +168,7 @@ export default function AdminConnectionsPage() {
               <strong>YouTube:</strong> {data.quota.units_used.toLocaleString()} / {data.quota.budget.toLocaleString()} units used ({quotaPct}%) — one upload costs {data.quota.unit_cost.toLocaleString()} units. Resets {new Date(data.quota.reset_at).toLocaleString()}.
             </p>
             <div className="mt-3 h-2 overflow-hidden rounded-full bg-[var(--ss-raised)]">
-              <div className="h-full bg-[var(--ss-ember)]" style={{ width: `${quotaPct}%` }} />
+              <div className="h-full bg-[var(--ss-accent)]" style={{ width: `${quotaPct}%` }} />
             </div>
             {data.quotas && (
               <ul className="mt-4 space-y-1 text-sm">

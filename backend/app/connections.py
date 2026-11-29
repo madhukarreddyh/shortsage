@@ -382,6 +382,142 @@ def disconnect(email: str, provider: str) -> bool:
     return True
 
 
+# --- Workspace connections (Phase 7 team workspaces, §1.7 / §5.6) ------
+# A workspace has its own connections, shared by all members, in
+# connections/ws_<sha256(workspace_id)>.json — same provider-record
+# shape plus shared_by (email that connected it) and connected_at,
+# same Fernet encryption (same get_encryption_key()). The OAuth
+# callback wiring is OPEN (§11.5): the callback today binds a token
+# to the signed-in user's email, so these helpers cover storage +
+# permissions only — connecting a workspace account goes through
+# them once the callback can bind to a workspace.
+
+def _ws_path(workspace_id: str) -> Path:
+    return DATA_DIR / f"ws_{hashlib.sha256(str(workspace_id).encode()).hexdigest()}.json"
+
+
+def _ws_load(workspace_id: str) -> dict:
+    try:
+        data = json.loads(_ws_path(workspace_id).read_text())
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {provider: _decrypt_record(record) if isinstance(record, dict) else record
+            for provider, record in data.items()}
+
+
+def _ws_save(workspace_id: str, data: dict) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(DATA_DIR, 0o700)
+    path = _ws_path(workspace_id)
+    tmp = path.with_suffix(".tmp")
+    encrypted = {provider: _encrypt_record(record) if isinstance(record, dict) else record
+                 for provider, record in data.items()}
+    tmp.write_text(json.dumps(encrypted, indent=2))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def list_workspace_connections(workspace_id: str) -> list[dict]:
+    """All four providers for a workspace, with tokens stripped."""
+    stored = _ws_load(workspace_id)
+    out = []
+    for provider in PROVIDERS:
+        view = _public_view(provider, stored.get(provider))
+        rec = stored.get(provider)
+        if rec:
+            view["shared_by"] = rec.get("shared_by")
+        out.append(view)
+    return out
+
+
+def get_workspace_connection(workspace_id: str, provider: str) -> dict | None:
+    """One workspace connection record (tokens decrypted in memory
+    only), or None when not connected."""
+    if provider not in PROVIDERS:
+        raise ValueError(f"Unknown provider: {provider}.")
+    return _ws_load(workspace_id).get(provider)
+
+
+def save_workspace_connection(workspace_id: str, provider: str, tokens: dict,
+                              account_name: str = "", account_id: str = "",
+                              shared_by: str = "") -> dict:
+    """Store a workspace connection (Owner/Admin only — enforced by
+    the caller). Tokens are encrypted at rest, exactly like the
+    per-user files."""
+    if provider not in PROVIDERS:
+        raise ValueError(f"Unknown provider: {provider}.")
+    from datetime import datetime as _dt, timezone as _tz
+
+    stored = _ws_load(workspace_id)
+    record = {
+        "provider": provider,
+        "account_name": account_name or "",
+        "account_id": account_id or "",
+        "shared_by": (shared_by or "").strip().lower(),
+        "connected_at": _dt.now(_tz.utc).isoformat(),
+    }
+    # Mirror the per-user record shapes: an Instagram record
+    # carries ig_user_id (not just account_id), so the publisher
+    # can resolve the account without a second lookup.
+    if provider == "instagram" and account_id:
+        record["ig_user_id"] = account_id
+    for field in ("access_token", "refresh_token", "page_token",
+                  "ig_user_id", "page_id", "expires_at", "token_type"):
+        if tokens.get(field) is not None:
+            record[field] = tokens[field]
+    stored[provider] = record
+    _ws_save(workspace_id, stored)
+    return json.loads(json.dumps(record))
+
+
+def update_workspace_connection(workspace_id: str, provider: str, tokens: dict) -> dict | None:
+    """Merge fields into a stored workspace connection (token refresh
+    paths). Only the given fields change — shared_by, connected_at,
+    account name/id and the provider record shape are preserved.
+    Returns the updated record, or None when nothing is stored for
+    that provider yet."""
+    if provider not in PROVIDERS:
+        raise ValueError(f"Unknown provider: {provider}.")
+    stored = _ws_load(workspace_id)
+    record = stored.get(provider)
+    if not isinstance(record, dict):
+        return None
+    for field in ("access_token", "refresh_token", "page_token",
+                  "ig_user_id", "page_id", "page_name", "account_name",
+                  "account_id", "expires_at", "refresh_expires_at",
+                  "token_type", "scope", "open_id"):
+        if tokens.get(field) is not None:
+            record[field] = tokens[field]
+    stored[provider] = record
+    _ws_save(workspace_id, stored)
+    return json.loads(json.dumps(record))
+
+
+def disconnect_workspace(workspace_id: str, provider: str) -> bool:
+    """Delete one provider's workspace connection. Returns True when
+    something was removed."""
+    if provider not in PROVIDERS:
+        raise ValueError(f"Unknown provider: {provider}.")
+    stored = _ws_load(workspace_id)
+    if provider not in stored:
+        return False
+    del stored[provider]
+    _ws_save(workspace_id, stored)
+    return True
+
+
+def delete_workspace_connections(workspace_id: str) -> bool:
+    """Remove the whole workspace connection file (workspace
+    deletion). Returns True when a file was removed."""
+    try:
+        _ws_path(workspace_id).unlink()
+        return True
+    except OSError:
+        return False
+
+
 def count_connections() -> dict:
     """Admin counts: how many users have each provider connected.
     Reads only the per-user files' provider keys — never tokens, and
@@ -391,6 +527,10 @@ def count_connections() -> dict:
     if not DATA_DIR.is_dir():
         return counts
     for path in DATA_DIR.glob("*.json"):
+        # Workspace connection files (ws_<hash>.json) are team
+        # accounts, not users — they never count here.
+        if path.name.startswith("ws_"):
+            continue
         try:
             with open(path, encoding="utf-8") as f:
                 stored = json.load(f)

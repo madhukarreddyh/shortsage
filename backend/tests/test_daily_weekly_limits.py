@@ -222,10 +222,20 @@ def reset_rate_limits() -> None:
 
 
 def make_video(path: Path, seconds: int) -> None:
+    """Test video with REAL speech on the audio track. A sine tone
+    has no speech, so Whisper detects a random language at low
+    confidence and the analysis language guard (analysis.py — a
+    detection below 0.80 must NOT silently proceed) fails the job
+    honestly. That guard is correct product behaviour; the old tone
+    made every analyze-dependent check fail for a test-only reason.
+    tests/media/speech_en.wav is 14.4 s of real English ShortSage
+    intro speech (detects as en @ 0.927, verified 2026-11-27), looped
+    to cover the video length."""
+    speech = ROOT / "tests" / "media" / "speech_en.wav"
     subprocess.run(
         ["ffmpeg", "-y", "-v", "error",
          "-f", "lavfi", "-i", f"testsrc=duration={seconds}:size=320x240:rate=10",
-         "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}",
+         "-stream_loop", "-1", "-i", str(speech),
          "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
          "-c:a", "aac", "-shortest", str(path)],
         check=True, timeout=300)
@@ -287,13 +297,16 @@ def ready_project(email: str, video_path: Path) -> str:
     return project_id
 
 
-def analyze(email: str, project_id: str):
+def analyze(email: str, project_id: str, quality: str | None = None):
     reset_rate_limits()
-    return req("POST", f"/api/projects/{project_id}/analyze", headers=user_headers(email))
+    body = {"transcription_quality": quality} if quality else None
+    return req("POST", f"/api/projects/{project_id}/analyze",
+               body=body, headers=user_headers(email))
 
 
-def analyze_and_wait(email: str, project_id: str, timeout: int = 240):
-    status, text = analyze(email, project_id)
+def analyze_and_wait(email: str, project_id: str, timeout: int = 240,
+                     quality: str | None = None):
+    status, text = analyze(email, project_id, quality=quality)
     if status != 202:
         return status, body_json(text), None
     job = body_json(text).get("job") or {}
@@ -733,17 +746,24 @@ def main() -> int:
         hold_observed = False
         terminal = ""
         used_now = None
-        for _ in range(60):
+        # Poll gently: 1 progress poll / 2 s + a usage read every 5th
+        # poll = ~36 req/min, under the Free 60/min per-user limit.
+        # The old loop polled progress + usage every 1 s (up to 120
+        # req/min) and 429'd once analyzes took real time — with the
+        # old speechless videos the job failed in seconds, so the
+        # loop broke before tripping the limiter and the bug hid.
+        for _i in range(60):
             st_u, tx_u = req("GET", f"/api/jobs/{job_id}/progress",
                              headers=user_headers(user_d))
             job_now = body_json(tx_u)
             terminal = job_now.get("status", "")
-            used_now = get_usage(user_d).get("weekly", {}).get("used")
+            if _i % 5 == 0:
+                used_now = get_usage(user_d).get("weekly", {}).get("used")
             if terminal in ("done", "failed", "cancelled"):
                 break
             if used_now == 1.0:
                 hold_observed = True
-            time.sleep(1)
+            time.sleep(2)
         check("minutes are held (reserved) while the job runs",
               hold_observed or (terminal == "done" and used_now == 1.0),
               f"hold_observed={hold_observed} terminal={terminal} used={used_now}")
@@ -786,7 +806,12 @@ def main() -> int:
               get_usage(user_e).get("topup_minutes") == 0.4,
               str(get_usage(user_e).get("topup_minutes")))
         pe1 = ready_project(user_e, video_path)
-        status, _text, job = analyze_and_wait(user_e, pe1)
+        # Standard quality on purpose: paid users default to Pro
+        # (Scribe), and this isolated test server has no Scribe key,
+        # so a Pro analyze would pause waiting_for_pro forever. This
+        # section tests top-up accounting, not the Pro engine (that
+        # is test_pro_wait / test_hybrid_stt's job).
+        status, _text, job = analyze_and_wait(user_e, pe1, quality="standard")
         check("top-up user analyze #1 (plan covers it) accepted",
               status == 202 and (job or {}).get("status") == "done",
               f"{status} {str(job)[:200]}")
@@ -797,7 +822,7 @@ def main() -> int:
               get_usage(user_e).get("weekly", {}).get("used") == 0.5,
               str(get_usage(user_e).get("weekly")))
         pe2 = ready_project(user_e, video_path)
-        status, text = analyze(user_e, pe2)
+        status, text = analyze(user_e, pe2, quality="standard")
         detail = body_json(text).get("detail", {})
         check("too-small top-up (0.4 < 0.5 excess) does NOT unblock -> 422 WEEKLY_LIMIT",
               status == 422 and detail.get("code") == "WEEKLY_LIMIT",
@@ -809,7 +834,7 @@ def main() -> int:
         check("second grant brings the top-up balance to 5.4",
               get_usage(user_e).get("topup_minutes") == 5.4,
               str(get_usage(user_e).get("topup_minutes")))
-        status, _text, job = analyze_and_wait(user_e, pe2)
+        status, _text, job = analyze_and_wait(user_e, pe2, quality="standard")
         check("big-enough top-up unblocks the job -> 202",
               status == 202, f"{status} {str(_text)[:300]}")
         check("top-up balance drops by exactly the 0.5 excess (5.4 -> 4.9)",

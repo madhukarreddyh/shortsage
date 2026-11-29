@@ -22,7 +22,6 @@ an empty project (nothing rendered) is a 422, never an empty ZIP.
 """
 import json
 import os
-import re
 import time
 import zipfile
 from pathlib import Path
@@ -34,16 +33,11 @@ from . import projects as projects_mod
 from . import ratios as ratios_mod
 from . import render as render_mod
 from . import watermark as watermark_mod
+from . import xml_export as xml_export_mod
 from .queue import enqueue
 
 MIN_CLIP_SEC = 3.0
 MAX_CLIP_SEC = 180.0  # user order 2026-11-22: clips may be up to 180s, not 120s
-
-
-def _safe_name(title: str, fallback: str) -> str:
-    name = re.sub(r'[\\/:*?"<>|]+', " ", (title or "").strip()) or fallback
-    name = re.sub(r"\s+", " ", name).strip()
-    return name[:80] or fallback
 
 
 def validate_trim(start: float, end: float, duration: float) -> None:
@@ -203,6 +197,9 @@ def process_trim_job(job_id: str) -> None:
             {"start": start, "end": end, "title": clip.get("title") or clip_id},
             ratio, plan_slug, caption_code, segments, tmp_mp4, tmp_ass,
             user_email=job.get("user_email"),
+            # Phase 7 (§5.6): a workspace project's trim applies the
+            # WORKSPACE brand kit, never the member's personal kit.
+            workspace_id=(project or {}).get("workspace_id"),
         )
         # Fair-use safety limits (2026-11-23): a trim is a re-render
         # of the same clip — record its real render time so the
@@ -297,9 +294,13 @@ def reorder_clips(project_id: str, clip_ids: list[str]) -> list[dict]:
 
 def build_download_zip(project_id: str) -> dict:
     """Build (rebuilding every time) one ZIP of the project's rendered
-    clips: `{n:02d} - {title}.mp4` + `.srt` for each. Returns
-    {path, filename, clips} or raises ValueError (422 when nothing
-    rendered, 404 when the project is missing)."""
+    clips: `{n:02d} - {title}.mp4` + `.srt` for each, plus the
+    project timeline as a Final Cut Pro XML (same file the Export
+    XML button downloads, so the folder unzips ready to open in an
+    editor). Returns {path, filename, clips} or raises ValueError
+    (422 when nothing rendered, 404 when the project is missing).
+    The XML is a bonus — if it cannot be built, the ZIP still
+    holds the clips."""
     project = projects_mod.get_project(project_id)
     if project is None:
         raise ValueError(f"Project not found: {project_id}.")
@@ -311,13 +312,18 @@ def build_download_zip(project_id: str) -> dict:
     filename = f"shortsage-{project_id}-clips.zip"
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for i, clip in enumerate(clips, start=1):
-            base = _safe_name(clip.get("title") or clip.get("id"), f"clip-{i}")
+            base = xml_export_mod.clip_entry_name(i, clip)
             mp4 = out_dir / f"{clip['id']}.mp4"
             srt = out_dir / f"{clip['id']}.srt"
             if mp4.is_file():
-                zf.write(mp4, f"{i:02d} - {base}.mp4")
+                zf.write(mp4, base)
             if srt.is_file():
-                zf.write(srt, f"{i:02d} - {base}.srt")
+                zf.write(srt, base[:-4] + ".srt")
+        try:
+            made = xml_export_mod.export_project_xml(project_id)
+            zf.writestr(made["filename"], made["xml"])
+        except ValueError:
+            pass
     return {"path": str(zip_path), "filename": filename, "clips": len(clips)}
 
 
@@ -513,6 +519,9 @@ def process_restyle_job(job_id: str) -> None:
             user_email=job.get("user_email"),
             caption_style=style,
             caption_lines=clip.get("caption_lines"),
+            # Phase 7 (§5.6): a workspace project's restyle applies
+            # the WORKSPACE brand kit, never the member's personal kit.
+            workspace_id=(project or {}).get("workspace_id"),
         )
         try:
             from . import usage_limits as _usage_mod
@@ -550,6 +559,8 @@ def process_restyle_job(job_id: str) -> None:
             c["watermark_kind"] = facts.get("watermark_kind", c.get("watermark_kind"))
             c["caption_mode"] = facts.get("caption_mode", "sentence")
             c["caption_fallback"] = facts.get("caption_fallback", "")
+            c["caption_font_status"] = facts.get("caption_font_status", "native")
+            c["caption_font_note"] = facts.get("caption_font_note", "")
             c["caption_style"] = facts.get("caption_style")
             c["restyled"] = True
             break

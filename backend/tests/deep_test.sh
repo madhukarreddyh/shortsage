@@ -272,9 +272,9 @@ PID3=$(curl -s -X POST "$BASE/api/projects" -H "X-User-Email: $PLANPROBE" -H 'Co
 if [ -n "$PID3" ]; then B=$(curl -s "$BASE/api/projects/$PID3" -H "X-User-Email: $PLANPROBE"); check_contains "retention-pro-permanent" '"retention_days":null' "$B"; else FAIL=$((FAIL+1)); echo "  FAIL retention-pro-permanent: no project id"; fi
 check "plan-cancel-ret-probe-200" 200 "$(cancelplan "$PLANPROBE")"
 S=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/projects" -H 'Content-Type: application/json' -d '{"name":"Bad","plan_slug":"nope"}'); check "project-badplan-422" 422 "$S"
-S=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$BASE/api/projects/$PID2"); check "project-delete-200" 200 "$S"
-S=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/projects/$PID2"); check "project-get-after-delete-404" 404 "$S"
-S=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$BASE/api/projects/$PID2"); check "project-delete-again-404" 404 "$S"
+S=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$BASE/api/projects/$PID2" -H "X-User-Email: $PLANPROBE"); check "project-delete-200" 200 "$S"
+S=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/projects/$PID2" -H "X-User-Email: $PLANPROBE"); check "project-get-after-delete-404" 404 "$S"
+S=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$BASE/api/projects/$PID2" -H "X-User-Email: $PLANPROBE"); check "project-delete-again-404" 404 "$S"
 # --- cleanup: drop the probe user's subscription + notification rows
 # (the plan assigns above notify + record the user; best-effort only) ---
 python3 - "$PLANPROBE" <<'PYEOF' 2>/dev/null || true

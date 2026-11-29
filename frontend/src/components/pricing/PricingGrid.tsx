@@ -6,6 +6,7 @@ import { clearRegionChoice, fetchActiveOffers, resolveCurrency, setRegionChoice 
 import BillingToggle from './BillingToggle';
 import PlanCard from './PlanCard';
 import StickyPayBar from './StickyPayBar';
+import { salePriceFor, useFlashSale } from '@/components/FlashSaleBanner';
 import { formatMoney, isFreePlan, maxYearlyDiscount, monthlyMinor, planTotal, yearlyIsPay10Get12, type Billing, type Currency } from './pricing-utils';
 
 /** Shared plan grid used by the public Pricing page and the
@@ -26,8 +27,10 @@ export default function PricingGrid({
   plans, currency, mode, currentSlug, currentBilling, selectedSlug, onSelect, onBillingChange, onRegionChange,
 }: {
   plans: Plan[];
-  /** Dashboard: the user's currency from the server. Public page:
-   *  omit it — the grid detects the visitor's country itself. */
+  /** The currency the parent resolved for the plans it fetched —
+   *  always pass it: the grid must show the same currency the plans
+   *  were priced in, or a region switch desyncs plans and currency
+   *  (US plans with INR prices nulled render "Custom pricing"). */
   currency?: Currency;
   mode: 'public' | 'dashboard';
   /** Dashboard only: the user's current plan slug. */
@@ -50,6 +53,10 @@ export default function PricingGrid({
   const [showRegion, setShowRegion] = useState(false);
   const [offerActive, setOfferActive] = useState(false);
   const [offerLabel, setOfferLabel] = useState<string | undefined>(undefined);
+  // The live flash sale (if any): its prices are server-computed;
+  // the grid shows them on the covered cards and in the sticky bar.
+  const flashSale = useFlashSale();
+  const saleFor = (slug: string) => salePriceFor(flashSale, slug, billing, shownCurrency);
   // Public mode keeps its own selection (the public page is a
   // server component); dashboard mode is driven by props.
   const [publicSelected, setPublicSelected] = useState('');
@@ -204,6 +211,13 @@ export default function PricingGrid({
   const publicSelectedPlan = mode === 'public'
     ? plans.find((p) => p.slug === publicSelected) ?? null
     : null;
+  // The sale total for the selected plan (yearly: the full-year
+  // total; monthly: the monthly price) — the sticky bar must show
+  // the same server price the checkout will charge.
+  const publicSelectedSale = publicSelectedPlan ? saleFor(publicSelectedPlan.slug) : null;
+  const publicSelectedSaleTotal = publicSelectedSale
+    ? (billing === 'yearly' ? publicSelectedSale.sale_total_minor : publicSelectedSale.sale_minor)
+    : null;
 
   return (
     <div>
@@ -229,17 +243,21 @@ export default function PricingGrid({
         </p>
       )}
       <div className="mt-6 grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
-        {plans.map((plan) => (
-          <PlanCard
-            key={plan.slug}
-            plan={plan}
-            currency={shownCurrency}
-            billing={billing}
-            isCurrent={plan.slug === currentSlug}
-            isSelected={mode === 'dashboard' ? plan.slug === selectedSlug : plan.slug === publicSelected}
-            cta={mode === 'dashboard' ? dashboardCta(plan) : publicCta(plan)}
-          />
-        ))}
+        {plans.map((plan) => {
+          const sale = saleFor(plan.slug);
+          return (
+            <PlanCard
+              key={plan.slug}
+              plan={plan}
+              currency={shownCurrency}
+              billing={billing}
+              isCurrent={plan.slug === currentSlug}
+              isSelected={mode === 'dashboard' ? plan.slug === selectedSlug : plan.slug === publicSelected}
+              salePrice={sale ? { saleMinor: sale.sale_minor, saleTotalMinor: sale.sale_total_minor, percent: sale.percent } : null}
+              cta={mode === 'dashboard' ? dashboardCta(plan) : publicCta(plan)}
+            />
+          );
+        })}
       </div>
 
       {publicSelectedPlan && (
@@ -250,7 +268,7 @@ export default function PricingGrid({
               ? 'Custom pricing'
               : isFreePlan(publicSelectedPlan)
                 ? 'Free'
-                : formatMoney(planTotal(publicSelectedPlan, billing, shownCurrency), shownCurrency)
+                : formatMoney(planTotal(publicSelectedPlan, billing, shownCurrency, publicSelectedSaleTotal), shownCurrency)
           }
           disabled={false}
           busy={false}

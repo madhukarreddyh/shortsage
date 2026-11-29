@@ -216,10 +216,10 @@ def wait_job(job_id, want="done", timeout=300):
     return {}
 
 
-def wait_project_ready(pid, timeout=180):
+def wait_project_ready(pid, timeout=180, user=None):
     t0 = time.time()
     while time.time() - t0 < timeout:
-        code, body = req("GET", f"/api/projects/{pid}")
+        code, body = req("GET", f"/api/projects/{pid}", user=user)
         if body.get("status") == "ready":
             return True
         time.sleep(2)
@@ -490,10 +490,24 @@ def main():
             pid = (up.get("project") or {}).get("id") or ""
             if not pid:
                 return None, {}, False
-            check(f"live-{tag}-project-ready", wait_project_ready(pid), pid)
+            check(f"live-{tag}-project-ready", wait_project_ready(pid, user=user), pid)
+            # Force the language that matches the media, not always
+            # English: the hi/te preview-beta checks below assert
+            # filler_beta is True, which the endpoint derives from the
+            # analysis language — forcing "en" on hi/te media made the
+            # preview honestly report filler_beta=false for English.
+            clip_lang = ("hi" if "test_hi" in media else
+                         "te" if "test_te" in media else "en")
             job = {}
             for attempt in (1, 2):
-                code, an = req("POST", f"/api/projects/{pid}/analyze", body={}, user=user)
+                # Standard quality + forced language on purpose: the
+                # live users here are paid plans, and a Pro job pauses
+                # as waiting_for_pro on this keyless test server
+                # (non-terminal) — each attempt would burn the full
+                # 420 s wait and the suite would time out.
+                code, an = req("POST", f"/api/projects/{pid}/analyze",
+                               body={"transcription_quality": "standard",
+                                     "language": clip_lang}, user=user)
                 check(f"live-{tag}-analyze-202", code in (200, 202), f"{code} {json.dumps(an)[:200]}")
                 analyze_job_id = (an.get("job") or {}).get("id", "")
                 job = wait_job(analyze_job_id, want="done", timeout=420) if analyze_job_id else {}
@@ -823,14 +837,29 @@ def main():
             with backoff (MAX_ATTEMPTS=3), so one processing only reaches
             'queued'. Clear the backoff via the module seam (same seam
             as process_one_job above — the attempt count is NOT reset,
-            so it keeps climbing to 3) and reprocess until failed."""
+            so it keeps climbing to 3) and reprocess until failed.
+            RACE (found 2026-11-26): the server's own worker (5 s tick)
+            may grab the job between iterations — then process_one_job
+            returns None because the job is 'uploading', and the old
+            loop gave up after 5 x 0.2 s and returned None even though
+            the job was fine. When process_one_job returns None, fetch
+            the record directly: if the worker already failed it,
+            return it; if it is still uploading, wait for the worker
+            to finish instead of giving up."""
             job = None
-            for _ in range(5):
+            for _ in range(15):
                 publish_jobs_mod._update_job(job_id, next_attempt_at=None)
                 job = publish_jobs_mod.process_one_job(job_id, uploader=stub)
                 if job is not None and job.get("status") == "failed":
                     return job
-                time.sleep(0.2)
+                if job is None:
+                    cur = publish_jobs_mod.get_job(job_id) or {}
+                    if cur.get("status") == "failed":
+                        return cur
+                    if cur.get("status") in ("uploading", "processing"):
+                        time.sleep(2)
+                        continue
+                time.sleep(0.5)
             return job
 
         # Failure: readable error, then Retry -> published.

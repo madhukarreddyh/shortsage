@@ -197,20 +197,28 @@ def _locked(email: str) -> int:
     return 0
 
 
-def login_attempt(email: str, password: str) -> tuple[bool, int, str]:
+def login_attempt(email: str, password: str, trusted_device: bool = False) -> tuple[bool, int, str]:
     """Check a login attempt. Returns (ok, retry_after_seconds,
     message). A wrong password counts toward the lockout; 5 wrong
-    attempts lock the email for 10 minutes (429 in the API)."""
+    attempts lock the email for 10 minutes (429 in the API) — but
+    ONLY for an untrusted device. A trusted device (one that already
+    completed a successful admin login, bound in devices.json) is
+    never locked out: the real admin can still log in from it while
+    an attack is underway (anti-cheat redesign 2026-11-27 — the
+    admin account itself is never locked or banned by failed logins;
+    wrong passwords from untrusted devices are still throttled, and
+    the actor-points block is the other brake)."""
     email = (email or "").strip().lower()
-    remaining = _locked(email)
-    if remaining > 0:
-        return False, remaining, f"Too many wrong attempts — try again in about {max(1, remaining // 60)} minute(s)."
+    if not trusted_device:
+        remaining = _locked(email)
+        if remaining > 0:
+            return False, remaining, f"Too many wrong attempts — try again in about {max(1, remaining // 60)} minute(s)."
     if verify_admin_password(email, password):
         _attempts.pop(email, None)
         return True, 0, "OK"
     rec = _attempts.setdefault(email, {"fails": 0, "locked_until": 0})
     rec["fails"] += 1
-    if rec["fails"] >= MAX_ATTEMPTS:
+    if rec["fails"] >= MAX_ATTEMPTS and not trusted_device:
         rec["locked_until"] = time.time() + LOCK_SECONDS
         return False, LOCK_SECONDS, "Too many wrong attempts — try again in about 10 minutes."
     return False, 0, "Email or password is wrong."

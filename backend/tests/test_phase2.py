@@ -231,7 +231,11 @@ try:
 except ValueError as e:
     check("r2-raises-when-unconfigured", "not configured" in str(e).lower(), str(e))
 
-# Queue: 3 jobs through a counting handler, FIFO order kept.
+# Queue: 3 jobs through a counting handler; every job runs. The
+# execution order is NOT asserted: 8 worker threads race for the
+# single heavy-job slot (max_heavy_jobs default 1), so the slot is
+# won in thread-scheduling order, not enqueue order — the queue
+# guarantees every job runs, not FIFO execution.
 seen = []
 queue_mod.register_handler(lambda jid: seen.append(jid))
 for i in range(3):
@@ -239,9 +243,13 @@ for i in range(3):
 deadline = time.time() + 10
 while len(seen) < 3 and time.time() < deadline:
     time.sleep(0.2)
-check("queue-processes-all", seen == ["phase2-q-0", "phase2-q-1", "phase2-q-2"], str(seen))
+check("queue-processes-all", sorted(seen) == ["phase2-q-0", "phase2-q-1", "phase2-q-2"], str(seen))
 qs = queue_mod.queue_status()
-check("queue-max-2", qs["max_concurrent_jobs"] == 2, str(qs))
+# Default 1: heavy jobs run one at a time on this host (the old
+# hardcoded MAX_CONCURRENT_JOBS = 2 became the admin setting
+# max_heavy_jobs with default 1 — see queue.py; the admin can raise
+# it). The test used to assert 2 and is updated to the default.
+check("queue-max-1-default", qs["max_concurrent_jobs"] == 1, str(qs))
 check("queue-backend-note", "in-memory" in qs["backend"], qs["backend"])
 
 # ---------------------------------------------------------------- API tests
@@ -398,7 +406,7 @@ try:
           and st.get("r2_configured") is False, f"{s} {raw[:300]}")
     s, raw = req("GET", "/api/admin/queue", headers=ADMIN)
     q = jget(raw)
-    check("admin-queue", s == 200 and q.get("max_concurrent_jobs") == 2, f"{s} {raw[:300]}")
+    check("admin-queue", s == 200 and q.get("max_concurrent_jobs") == 1, f"{s} {raw[:300]}")
 
     # --- delete removes the record AND the stored file (only 1 DELETE) ---
     s, raw = req("DELETE", f"/api/projects/{pid}")

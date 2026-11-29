@@ -55,13 +55,27 @@ def get_support_contact() -> str:
 _LOCK = threading.Lock()
 
 
-def banned_message(reason: str) -> str:
-    """The exact user-facing banned wording, with the reason and the
-    support contact. Every banned 403 in the app uses this string."""
-    reason = (reason or "").strip() or "No reason given."
+def banned_message(reason: str = "") -> str:
+    """The exact user-facing banned wording. MERGE NOTE (copy 2):
+    the durable build's wording carried the reason ("Your account
+    has been banned. Reason: ..."), but the anti-cheat redesign
+    (2026-11-27, user-approved, B5-verified) says the message NEVER
+    carries the ban reason — so this returns the redesign wording
+    and ignores the reason. The reason parameter stays for
+    signature compatibility (ban_cache passes it)."""
     return (
-        f"Your account has been banned. Reason: {reason}. "
-        f"Contact customer support for more details. (Support: {get_support_contact()})"
+        "Your account is banned. Contact support to appeal. "
+        f"(Support: {get_support_contact()})"
+    )
+
+
+def suspended_message() -> str:
+    """The exact user-facing suspended wording (Supabase suspension
+    pending review). Mirrors the anti-cheat redesign's wording.
+    Added by the ban-cache layer (durable build W6)."""
+    return (
+        "Your account is suspended. Contact support to appeal. "
+        f"(Support: {get_support_contact()})"
     )
 
 
@@ -121,6 +135,14 @@ def ban_user(email: str, reason: str, banned_by: str = "admin") -> dict:
         bans = load_bans()
         bans[email] = entry
         _save_bans(bans)
+    # Ban-cache layer (durable W6): drop the cached status at once so the ban
+    # takes effect on the next request, not after the TTL. Lazy
+    # import — ban_cache imports this module.
+    try:
+        from . import ban_cache as _ban_cache
+        _ban_cache.clear(email)
+    except Exception:  # noqa: BLE001 - cache clear must never break a ban
+        pass
     return entry
 
 
@@ -133,4 +155,11 @@ def unban_user(email: str) -> bool:
             return False
         del bans[email]
         _save_bans(bans)
+    # Ban-cache layer (durable W6): drop the cached status at once so the
+    # account works again immediately, not after the TTL.
+    try:
+        from . import ban_cache as _ban_cache
+        _ban_cache.clear(email)
+    except Exception:  # noqa: BLE001 - cache clear must never break an unban
+        pass
     return True

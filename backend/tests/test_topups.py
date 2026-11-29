@@ -346,7 +346,16 @@ def ready_project(email: str, video_path: Path) -> str:
 
 def analyze(email: str, project_id: str):
     reset_rate_limits()
-    return req("POST", f"/api/projects/{project_id}/analyze", headers=user_headers(email))
+    # Standard quality + forced English on purpose: the top-up users
+    # here are paid plans, and a Pro job pauses as waiting_for_pro on
+    # this keyless test server (non-terminal) — the wait below would
+    # burn the full timeout, the clip selection would fail, and the
+    # render would 422 with a STRING detail ("Analyse the video
+    # first…") instead of the structured DAILY_CLIP_CAP detail the
+    # cap check below asserts on.
+    return req("POST", f"/api/projects/{project_id}/analyze",
+               body={"transcription_quality": "standard", "language": "en"},
+               headers=user_headers(email))
 
 
 def analyze_and_wait(email: str, project_id: str, timeout: int = 240):
@@ -828,7 +837,8 @@ def main() -> int:
         status, text = render(judy, pj1)
         detail = body_json(text).get("detail", {})
         check("safety cap still blocks despite the bucket (DAILY_CLIP_CAP)",
-              status == 422 and detail.get("code") == "DAILY_CLIP_CAP", f"{status} {text[:300]}")
+              status == 422 and isinstance(detail, dict)
+              and detail.get("code") == "DAILY_CLIP_CAP", f"{status} {text[:300]}")
         # Video length: upload a 70s video FIRST (creator max is
         # 30 min, so the upload passes), then shrink the creator
         # plan's max to 1 minute (temp copy only) and try to

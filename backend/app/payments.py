@@ -718,28 +718,51 @@ def create_order(gateway: str, email: str, plan_slug: str, billing: str,
     # yearly totals the first-year price differs by currency
     # (Studio Pro INR: 23,988 − 2,500 = 21,488; USD: 300 − 30 = 270).
     offer_info: dict | None = None
-    applied = _first_yearly_offer(email, plan, billing, currency)
-    if applied is not None:
+    # Flash sale first: when a live flash sale covers this plan +
+    # billing it REPLACES the launch offer (no stacking — one offer
+    # per order, recorded on the order so the webhook amount check
+    # sees the same number the buyer paid). Otherwise the launch
+    # offer applies exactly as before.
+    flash = _flash_sale_offer(plan_slug, billing)
+    if flash is not None:
         base_minor, base_major = amount_minor, amount_major
-        monthly_major = applied["monthly_major"]
-        if applied["kind"] == "first_yearly_percent_off":
-            percent = float(applied["percent"])
-            amount_major = round(base_major * (1 - percent / 100), 2)
-        else:
-            months_free = int(applied["months_free"])
-            amount_major = round(base_major - months_free * monthly_major, 2)
+        percent = float(flash["percent"])
+        amount_major = round(base_major * (1 - percent / 100), 2)
         amount_minor = int(round(amount_major * 100))
         offer_info = {
-            "id": applied["offer"]["id"],
-            "name": applied["offer"]["name"],
-            "kind": applied["kind"],
-            "months_free": applied.get("months_free"),
-            "percent": applied.get("percent"),
+            "id": flash["offer"]["id"],
+            "name": flash["offer"]["name"],
+            "kind": "flash_sale",
+            "months_free": None,
+            "percent": percent,
             "base_amount_minor": base_minor,
             "base_amount_major": base_major,
             "discount_minor": base_minor - amount_minor,
             "discount_major": round(base_major - amount_major, 2),
         }
+    else:
+        applied = _first_yearly_offer(email, plan, billing, currency)
+        if applied is not None:
+            base_minor, base_major = amount_minor, amount_major
+            monthly_major = applied["monthly_major"]
+            if applied["kind"] == "first_yearly_percent_off":
+                percent = float(applied["percent"])
+                amount_major = round(base_major * (1 - percent / 100), 2)
+            else:
+                months_free = int(applied["months_free"])
+                amount_major = round(base_major - months_free * monthly_major, 2)
+            amount_minor = int(round(amount_major * 100))
+            offer_info = {
+                "id": applied["offer"]["id"],
+                "name": applied["offer"]["name"],
+                "kind": applied["kind"],
+                "months_free": applied.get("months_free"),
+                "percent": applied.get("percent"),
+                "base_amount_minor": base_minor,
+                "base_amount_major": base_major,
+                "discount_minor": base_minor - amount_minor,
+                "discount_major": round(base_major - amount_major, 2),
+            }
     # Double-submit: the same key + user + gateway + plan + billing
     # returns the still-pending order instead of a second one.
     key = (idempotency_key or "").strip() or None
@@ -814,7 +837,10 @@ def create_order(gateway: str, email: str, plan_slug: str, billing: str,
     _store_order(order)
     offer_note = "."
     if offer_info:
-        if offer_info.get("kind") == "first_yearly_percent_off":
+        if offer_info.get("kind") == "flash_sale":
+            offer_note = (f" — flash sale '{offer_info['id']}': {offer_info.get('percent')}% off, "
+                          f"base {offer_info['base_amount_minor']}.")
+        elif offer_info.get("kind") == "first_yearly_percent_off":
             offer_note = (f" — launch offer '{offer_info['id']}': {offer_info.get('percent')}% off, "
                           f"base {offer_info['base_amount_minor']}.")
         else:
@@ -949,6 +975,20 @@ def _has_paid_yearly_order(email: str) -> bool:
                 and order.get("status") == "paid"):
             return True
     return False
+
+
+def _flash_sale_offer(plan_slug: str, billing: str) -> dict | None:
+    """The live flash sale covering this plan + billing, or None.
+    Server-side only: the sale's percent comes from the offer
+    record, never from the client. A flash sale REPLACES the launch
+    offer for a purchase it covers (no stacking) — see create_order."""
+    sale = offers_mod.flash_sale_for(plan_slug, billing)
+    if sale is None:
+        return None
+    percent = sale.get("percent")
+    if percent is None:
+        return None
+    return {"offer": sale, "kind": "flash_sale", "percent": float(percent)}
 
 
 def _first_yearly_offer(email: str, plan, billing: str, currency: str) -> dict | None:

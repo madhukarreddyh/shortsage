@@ -63,7 +63,7 @@ export default function AdminNotificationBell() {
       >
         <Bell size={18} />
         {unread > 0 && (
-          <span className="absolute -right-0.5 -top-0.5 flex h-5 min-w-5 items-center justify-center rounded-full bg-[var(--ss-ember)] px-1 text-[11px] font-semibold text-[#fff]">
+          <span className="absolute -right-0.5 -top-0.5 flex h-5 min-w-5 items-center justify-center rounded-full bg-[var(--ss-accent)] px-1 text-[11px] font-semibold text-black">
             {unread > 99 ? '99+' : unread}
           </span>
         )}
@@ -84,7 +84,7 @@ export default function AdminNotificationBell() {
                   <Link
                     href="/handrika/notifications"
                     onClick={() => setOpen(false)}
-                    className={`block px-4 py-3 hover:bg-[var(--ss-raised)] ${item.read ? '' : 'bg-[var(--ss-ember-soft)]'}`}
+                    className={`block px-4 py-3 hover:bg-[var(--ss-raised)] ${item.read ? '' : 'bg-[var(--ss-accent-soft)]'}`}
                   >
                     <p className="text-sm font-medium text-[var(--ss-text)]">{item.title}</p>
                     <p className="mt-0.5 line-clamp-2 text-xs text-[var(--ss-muted)]">{item.body}</p>
@@ -96,7 +96,7 @@ export default function AdminNotificationBell() {
           <Link
             href="/handrika/notifications"
             onClick={() => setOpen(false)}
-            className="block border-t border-[var(--ss-line)] px-4 py-2.5 text-center text-sm text-[var(--ss-ember)] hover:text-[var(--ss-ember)]"
+            className="block border-t border-[var(--ss-line)] px-4 py-2.5 text-center text-sm text-[var(--ss-accent-text)] hover:text-[var(--ss-accent-text)]"
           >
             Open admin inbox
           </Link>

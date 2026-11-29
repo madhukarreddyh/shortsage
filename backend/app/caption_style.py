@@ -40,22 +40,126 @@ SETTINGS_PATH = (
     else DATA_DIR / "admin_settings.json"
 )
 
-ANIMATIONS = ("none", "word_highlight")
+ANIMATIONS = ("none", "word_highlight", "fade_in")
 POSITIONS = ("bottom", "top")
 
 DEFAULT_STYLE = {
     "max_words_per_line": 4,
-    "font_size": 54,
+    # Readable by default: big bold text with a thick outline and a
+    # real shadow so captions read on light and dark video alike.
+    # 72px at 1080x1920 is ~3.8% of the frame height (short-form
+    # caption size); it scales with the output height in
+    # build_word_ass, with a 36px floor so small renders stay legible.
+    "font_size": 72,
     "text_color": "#FFFFFF",
     "highlight_color": "#FFD23F",
-    "outline": 2,
-    "shadow": 1,
+    "outline": 4,
+    "shadow": 2,
     "background_box": False,
     "position": "bottom",
     "animation": "word_highlight",
 }
 
 _HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+# libass renders ASS font sizes (and outline/shadow) at ~0.75x the
+# nominal size on this FFmpeg/libass build. Measured 2026-11-24 by
+# rendering the same text through libass (the `ass` filter) vs
+# drawtext/PIL at the same size and font: at 36px, libass ink was
+# 229x20px vs drawtext/PIL 313x27px.
+#
+# The TRUE mechanism (CORRECTED 2026-11-24 — the earlier hhea
+# explanation was wrong): libass makes the requested size equal the
+# font's LINE HEIGHT as given by its WIN metrics (OS/2 usWinAscent +
+# usWinDescent), NOT hhea ascent+descent — so the rendered glyph size
+# is ASS_size * upem / (usWinAscent + usWinDescent). The two agree
+# for every bundled Noto font (e.g. Noto Sans Telugu: upem 1000,
+# win sum 1352, i.e. 1000/1352 = 0.74, the measured 0.75), which is
+# why the hhea rule looked right. They diverge widely elsewhere:
+# cap-height renders on this build give Tajawal 0.675 (hhea 1.00,
+# win 0.6775), Inter 0.716 (hhea 0.8265, win 0.6992), Lateef 0.475
+# (hhea 0.692, win 0.484), Markazi Text 0.776 (hhea 0.833, win
+# 0.771), Manrope 0.738 (win 0.7321), DM Sans 0.744 (win 0.7564).
+# The factor is FONT-DEPENDENT, not a universal constant, and it
+# MUST be measured from the WIN metrics: using hhea would render
+# Tajawal/Tiro/Lateef captions up to 45% small. Baloo Tammudu 2
+# (line height 2.3x its em) would need a 2.3x compensation AND its
+# line boxes would be 2.3x too tall (libass has no line-spacing
+# override) — that is why it was rejected as a Telugu caption font.
+# Any future font change MUST re-measure its factor from the font's
+# WIN metrics before use.
+# The ASS writers below divide the
+# intended size by this factor so libass renders the size the admin
+# asked for. Re-measure if the FFmpeg/libass build changes: render
+# the same text via the `ass` filter and via `drawtext` at the same
+# size and compare ink heights. This is why Telugu (whose conjunct
+# subscripts are a fraction of the main glyph) was unreadable at
+# the old sizes while Latin still read: the text rendered 25%
+# smaller than intended, and the subscripts shrank to ~10px.
+LIBASS_FONT_SCALE = 0.75
+
+
+def libass_factor_for_font(font_file: str) -> float:
+    """The libass size factor for one font file: its measured factor
+    from the font registry when listed there, else the 0.75 default.
+    The factor is FONT-DEPENDENT — libass makes the requested size
+    equal the font's line height, so a font with a taller line height
+    renders smaller at the same ASS size and needs a bigger
+    compensation. The line height libass uses is the font's WIN
+    metrics (OS/2 usWinAscent + usWinDescent), NOT hhea
+    ascent+descent: verified 2026-11-24 by cap-height renders of 9
+    fonts on this FFmpeg 8.1.2 build (e.g. Tajawal hhea 1.00 vs win
+    0.6775, measured effective 0.675; Inter hhea 0.8265 vs win 0.6992,
+    measured 0.716; Lateef hhea 0.692 vs win 0.484, measured 0.475).
+    The two agree for the Noto Indic fonts (hence the old 0.75 rule),
+    but using hhea would render Tajawal/Tiro/Lateef captions up to
+    45% small. Never returns a factor outside [0.6, 1.0]: such fonts
+    are rejected for caption use and fall back to the default here."""
+    try:
+        from . import captions as _captions_mod
+
+        factor = _captions_mod.font_libass_factor(font_file or "")
+    except Exception:  # noqa: BLE001 — registry unreadable: default, never crash a render
+        factor = None
+    if factor is None:
+        return LIBASS_FONT_SCALE
+    return factor
+
+
+def ass_px(intended: int, factor: float | None = None) -> int:
+    """Nominal ASS size that renders at ``intended`` px through
+    libass (compensates the font's libass factor). ``factor`` is
+    the per-font factor from libass_factor_for_font(); when omitted
+    the 0.75 default is used (correct for the Noto Indic defaults;
+    pass the real factor whenever the font is known)."""
+    try:
+        f = float(factor) if factor is not None else LIBASS_FONT_SCALE
+    except (TypeError, ValueError):
+        f = LIBASS_FONT_SCALE
+    if not 0.6 <= f <= 1.0:
+        f = LIBASS_FONT_SCALE
+    return max(1, round(int(intended) / f))
+
+
+# Per-language caption size multipliers. Telugu ONLY, for now:
+# its conjunct subscripts are a fraction of the main glyph, so at
+# the same size as English/Hindi some letters are not
+# distinguishable — the user asked for Telugu "simple and bold".
+# 4/3 takes the 72px default to 96px at 1080x1920 (48px at 720p,
+# 48px at 360p — the multiplier applies AFTER the 36px floor, so
+# small renders benefit too). Verified 2026-11-24 at real 1080x1920:
+# every vowel, consonant, vowel sign and common conjunct renders
+# clearly at 96px ExtraBold, where 72px Bold left subscripts
+# unreadable. Hindi and English are good at the default size and
+# stay exactly as they are — do not add languages here without the
+# same render-and-view proof.
+LANGUAGE_FONT_SIZE_MULT = {"te": 4 / 3}
+
+
+def font_size_mult(code: str) -> float:
+    """Caption size multiplier for a caption language code
+    (1.0 unless the language is listed above)."""
+    return LANGUAGE_FONT_SIZE_MULT.get((code or "").strip().lower(), 1.0)
 
 
 def _load_all() -> dict:
@@ -117,7 +221,7 @@ def validate_style(updates: dict) -> dict:
     if str(merged.get("position")) not in POSITIONS:
         raise ValueError('position must be "bottom" or "top".')
     if str(merged.get("animation")) not in ANIMATIONS:
-        raise ValueError('animation must be "none" or "word_highlight".')
+        raise ValueError('animation must be "none", "word_highlight" or "fade_in".')
     return merged
 
 
@@ -254,7 +358,8 @@ def word_lines(segments: list, start: float, end: float, max_words: int) -> list
 
 def build_word_ass(segments: list, start: float, end: float, style: dict,
                    font_family: str, play_res_x: int = 1080,
-                   play_res_y: int = 1920) -> str:
+                   play_res_y: int = 1920, font_size_mult: float = 1.0,
+                   libass_factor: float | None = None) -> str:
     """ASS with word-by-word highlighting for one clip.
 
     Every word gets its own Dialogue event spanning [word.start,
@@ -271,8 +376,18 @@ def build_word_ass(segments: list, start: float, end: float, style: dict,
     """
     style = {**DEFAULT_STYLE, **(style or {})}
     max_words = int(style.get("max_words_per_line") or 4)
-    base_size = int(style.get("font_size") or 54)
-    font_size = max(28, round(base_size * play_res_y / 1920))
+    base_size = int(style.get("font_size") or 72)
+    # 36px floor: a 360p render must stay legible on a phone.
+    # ass_px() compensates the font's libass factor so the text
+    # actually renders at this intended size (see LIBASS_FONT_SCALE
+    # / libass_factor_for_font — the factor is per-font, not a
+    # universal 0.75). font_size_mult applies AFTER the floor:
+    # Telugu is 4/3, so it is bigger at every resolution (96px at
+    # 1080p, 48px at 720p) instead of only above the floor.
+    factor = libass_factor if libass_factor is not None else LIBASS_FONT_SCALE
+    font_size = ass_px(max(1, round(
+        max(36, round(base_size * play_res_y / 1920)) * float(font_size_mult or 1.0))),
+        factor=factor)
     alignment = 2 if str(style.get("position")) == "bottom" else 8
     # Bottom margin: lower-middle safe area. 140px at 1920 high
     # keeps captions clear of platform UI; scaled with the output.
@@ -280,8 +395,13 @@ def build_word_ass(segments: list, start: float, end: float, style: dict,
     border_style = 3 if style.get("background_box") else 1
     text_ass = hex_to_ass(str(style.get("text_color") or "#FFFFFF"))
     hl_ass = hex_to_ass(str(style.get("highlight_color") or "#FFD23F"))
-    outline = int(style.get("outline") or 0)
-    shadow = int(style.get("shadow") or 0)
+    # Outline/shadow scale with the output height like the font, so
+    # the text reads the same at every resolution — a fixed 2px
+    # outline is a hairline at 1080p. Floors keep small renders
+    # legible (3px outline / 1px shadow at 360p). ass_px() applies
+    # the same per-font libass compensation as the font size.
+    outline = ass_px(max(3, round(int(style.get("outline") or 0) * play_res_y / 1920)), factor=factor)
+    shadow = ass_px(max(1, round(int(style.get("shadow") or 0) * play_res_y / 1920)), factor=factor)
     style_line = (
         "Style: Default,{font},{size},{primary},&H000000FF,&H00000000,&H80000000,"
         "1,0,0,0,100,100,0,0,{border},{outline},{shadow},{align},10,10,{margin},1"

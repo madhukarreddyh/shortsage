@@ -59,14 +59,26 @@ async def accept_upload(
     name: str | None,
     plan_slug: str,
     user_email: str | None = None,
+    workspace_id: str | None = None,
 ) -> dict:
     """Stream an upload to storage, create the project + real job, and
     enqueue the job for validation. Raises ValueError (422 in the API)
     for a bad file or an unknown plan. Returns
-    {"project": ..., "job": ..., "queue_position": ...}."""
+    {"project": ..., "job": ..., "queue_position": ...}. With
+    workspace_id (Phase 7) the project lands in that workspace and
+    the OWNER's plan caps + the workspace storage quota apply."""
     plan = get_plan(plan_slug)
     if plan is None:
         raise ValueError(f"Unknown plan: {plan_slug}.")
+    # Phase 7: a workspace upload is Editor+ work — checked BEFORE
+    # any byte streams, so a non-member never gets to upload.
+    if workspace_id:
+        from . import workspaces as workspaces_mod
+
+        try:
+            workspaces_mod.require_member(workspace_id, user_email or "", "editor")
+        except workspaces_mod.WorkspaceError as e:
+            raise ValueError(e.detail) from e
     filename = (upload.filename or "").strip()
     content_type = upload.content_type or ""
 
@@ -100,14 +112,60 @@ async def accept_upload(
         raise
     _upload_seconds = time.monotonic() - _upload_t0
 
+    # The file is on disk now — the rest is identical to a link
+    # import (see link_import.py): validate, quota, store, project,
+    # probe, job, enqueue. This function owns tmp_path and deletes
+    # it; accept_stored_file never deletes its input.
     try:
-        checked = security_mod.validate_upload_file(filename, content_type, size_bytes, plan.max_upload_mb)
-    except ValueError:
+        return accept_stored_file(
+            tmp_path, filename, content_type, size_bytes, name, plan_slug,
+            user_email=user_email, workspace_id=workspace_id,
+            download_seconds=_upload_seconds,
+        )
+    finally:
         try:
             os.unlink(tmp_path)
         except OSError:
             pass
-        raise
+
+
+def accept_stored_file(
+    tmp_path: str,
+    filename: str,
+    content_type: str,
+    size_bytes: int,
+    name: str | None,
+    plan_slug: str,
+    user_email: str | None = None,
+    workspace_id: str | None = None,
+    download_seconds: float = 0.0,
+) -> dict:
+    """Take a video file that is ALREADY on disk at ``tmp_path`` and
+    run the exact same intake as :func:`accept_upload`: validate
+    (extension + MIME + plan size cap), storage quota, store under a
+    generated key, create the project, probe it, create the real
+    validation job and enqueue it. The caller owns ``tmp_path`` and
+    must delete it afterwards. Raises ValueError (422 in the API)
+    for a bad file or an unknown plan. Returns the same dict as
+    ``accept_upload``. Used by paste-link import, where the file
+    arrives from a download instead of a multipart upload — nothing
+    downstream of this point knows or cares where the bytes came
+    from."""
+    plan = get_plan(plan_slug)
+    if plan is None:
+        raise ValueError(f"Unknown plan: {plan_slug}.")
+    # Phase 7: a workspace upload is Editor+ work; its storage
+    # quota is the workspace's (owner plan limit), checked after
+    # the stream lands, beside the personal check below.
+    if workspace_id:
+        from . import workspaces as workspaces_mod
+
+        try:
+            workspaces_mod.require_member(workspace_id, user_email or "", "editor")
+        except workspaces_mod.WorkspaceError as e:
+            raise ValueError(e.detail) from e
+
+    checked = security_mod.validate_upload_file(filename, content_type, size_bytes, plan.max_upload_mb)
 
     # Storage quota (server-side, plan storage_gb): reject BEFORE the
     # project is created or any byte lands in user storage. A user
@@ -116,35 +174,31 @@ async def accept_upload(
     # is deleted. Anonymous uploads (no email) cannot be attributed
     # to an account, so they are not quota-checked.
     if user_email:
-        try:
-            from . import storage_usage as storage_usage_mod
+        from . import storage_usage as storage_usage_mod
 
+        if workspace_id:
+            # Phase 7: the workspace quota (owner plan limit),
+            # not the member's personal quota.
+            usage = storage_usage_mod.compute_workspace_usage(workspace_id, plan)
+            if usage["usage_bytes"] + size_bytes > usage["limit_bytes"]:
+                raise ValueError(
+                    "Storage full. Delete old projects or upgrade for more space.")
+        else:
             allowed, message, _usage = storage_usage_mod.check_upload_allowed(
                 user_email, plan, size_bytes
             )
             if not allowed:
                 raise ValueError(message)
-        except ValueError:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            raise
 
     project_id = str(uuid.uuid4())
     project_name = (name or "").strip() or os.path.splitext(filename)[0][:200] or "Untitled video"
     project = projects_mod.create_project(
-        project_id, project_name[:200], plan_slug, user_email=user_email
+        project_id, project_name[:200], plan_slug, user_email=user_email,
+        workspace_id=workspace_id,
     )
     storage = storage_mod.get_storage()
     key = _storage_key(project_id, checked["extension"])
-    try:
-        storage.save_file(key, tmp_path)
-    finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+    storage.save_file(key, tmp_path)
     projects_mod.attach_source(
         project_id,
         storage_key=key,
@@ -178,19 +232,37 @@ async def accept_upload(
         demo=False,
     )
     projects_mod.attach_source(project_id, job_id=job["id"])
-    # Benchmark: the upload stream measured above is this job's
-    # `download_upload` stage (the bytes landing on disk).
+    # Benchmark: the upload/download stream measured above is this
+    # job's `download_upload` stage (the bytes landing on disk).
     job_timings_mod.record_stage(
-        job["id"], "download_upload", _upload_seconds,
+        job["id"], "download_upload", download_seconds,
         meta={"size_mb": round(size_bytes / (1024 * 1024), 2)},
         kind="upload", project_id=project_id, user_email=user_email,
         video_name=project_name)
     queued = queue_mod.enqueue(job["id"])
+    # Storage warning (plans-spec §3): the 202 response carries the
+    # user's post-upload usage — including the 80% warning flag +
+    # message when the upload pushed them into the warn band — so the
+    # upload form can show it immediately. A usage-compute failure
+    # here never fails the upload (the dashboard meter reads the same
+    # endpoint live anyway).
+    storage_usage = None
+    if user_email:
+        try:
+            from . import storage_usage as storage_usage_mod
+
+            if workspace_id:
+                storage_usage = storage_usage_mod.compute_workspace_usage(workspace_id, plan)
+            else:
+                storage_usage = storage_usage_mod.compute_usage(user_email, plan)
+        except Exception:  # noqa: BLE001 — usage is advisory on upload
+            storage_usage = None
     return {
         "project": projects_mod.get_project(project_id),
         "job": job,
         "queue_position": queued["position"],
         "storage_backend": storage.name,
+        "storage": storage_usage,
     }
 
 
@@ -323,6 +395,26 @@ def process_job(job_id: str) -> None:
             from . import clip_clean as clip_clean_mod
 
             clip_clean_mod.process_clean_job(job_id)
+        elif job.get("kind") == "auto_edit":
+            from . import auto_edit as auto_edit_mod
+
+            auto_edit_mod.process_auto_edit_job(job_id)
+        elif job.get("kind") == "enhance_clip":
+            from . import speech_enhance as speech_enhance_mod
+
+            speech_enhance_mod.process_enhance_clip_job(job_id)
+        elif job.get("kind") == "enhance_project":
+            from . import speech_enhance as speech_enhance_mod
+
+            speech_enhance_mod.process_enhance_project_job(job_id)
+        elif job.get("kind") == "library_apply_clip":
+            from . import media_library as media_library_mod
+
+            media_library_mod.process_apply_clip_job(job_id)
+        elif job.get("kind") == "library_apply_project":
+            from . import media_library as media_library_mod
+
+            media_library_mod.process_apply_project_job(job_id)
         elif job.get("kind") == "combine":
             from . import combine as combine_mod
 
@@ -331,6 +423,30 @@ def process_job(job_id: str) -> None:
             from . import live_watch_capture as live_watch_capture_mod
 
             live_watch_capture_mod.process_live_cut_job(job_id)
+        elif job.get("kind") == "reframe_analyze":
+            from . import reframe as reframe_mod
+
+            reframe_mod.process_reframe_analyze_job(job_id)
+        elif job.get("kind") == "reframe_render":
+            from . import reframe as reframe_mod
+
+            reframe_mod.process_reframe_render_job(job_id)
+        elif job.get("kind") == "translate":
+            from . import translation as translation_mod
+
+            translation_mod.process_translate_job(job_id)
+        elif job.get("kind") == "translation_render":
+            from . import translation as translation_mod
+
+            translation_mod.process_translation_render_job(job_id)
+        elif job.get("kind") == "broll_suggest":
+            from . import broll as broll_mod
+
+            broll_mod.process_broll_suggest_job(job_id)
+        elif job.get("kind") == "broll_render":
+            from . import broll as broll_mod
+
+            broll_mod.process_broll_render_job(job_id)
         else:
             process_upload_job(job_id)
     except Exception as e:  # noqa: BLE001 — fail the job honestly, never hang it

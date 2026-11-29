@@ -68,7 +68,7 @@ GEMINI_SECRET_FILE = os.path.join(DATA_DIR, "gemini_secret.json")
 OPENROUTER_SECRET_FILE = os.path.join(DATA_DIR, "openrouter_secret.json")
 OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
 OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
-DEFAULT_MODEL = "gemini-2.5-flash"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 MAX_HIGHLIGHTS_ABSOLUTE = 20
 MIN_CLIP_SECONDS = 3.0
 MAX_CLIP_SECONDS = 120.0
@@ -299,12 +299,16 @@ class GeminiProvider:
             genai.configure(api_key=key)
             try:
                 model = genai.GenerativeModel(self.model)
-                # Generous output budget: gemini-2.5-flash spends
-                # thinking tokens from the same budget, and a short
-                # budget silently truncates the reply mid-JSON.
+                # Generous output budget: thinking tokens spend from
+                # the same budget, and a short budget silently
+                # truncates the reply mid-JSON. No temperature is
+                # sent: gemini-3.5-flash-lite does not support custom
+                # temperature/top-P/top-K values. (The installed
+                # google-generativeai SDK has no thinking-level knob;
+                # the connector/REST path sets thinkingLevel MINIMAL.)
                 resp = model.generate_content(
                     prompt,
-                    generation_config=genai.GenerationConfig(temperature=0.2, max_output_tokens=8192),
+                    generation_config=genai.GenerationConfig(max_output_tokens=8192),
                 )
                 text = (getattr(resp, "text", "") or "").strip()
             except Exception as e:
@@ -327,6 +331,101 @@ class GeminiProvider:
         except ValueError as e:
             raise ValueError("AI highlights failed — the provider returned unreadable output.") from e
         return validate_highlights(raw, duration_sec, max_clips, max_clip_sec)
+
+    def generate_text(self, prompt: str, max_output_tokens: int = 4096) -> tuple[str, dict | None]:
+        """One raw text completion from the model (no highlight
+        validation) — for translation, B-roll keywords and other
+        small JSON tasks. Same transport as suggest_highlights:
+        stored key (SDK path) first, else the connected credential
+        (REST path). Returns (text, usage) where usage is
+        {prompt_tokens, completion_tokens, total_tokens} when the
+        provider reports it, else None (the caller then estimates
+        from character counts). Raises ValueError on any failure."""
+        prompt = (prompt or "").strip()
+        if not prompt:
+            return "", None
+        key = get_gemini_api_key()
+        if key:
+            try:
+                import google.generativeai as genai
+            except ImportError as e:
+                raise ValueError("AI text generation is unavailable — the AI provider package is not installed on this server.") from e
+            genai.configure(api_key=key)
+            try:
+                model = genai.GenerativeModel(self.model)
+                resp = model.generate_content(
+                    prompt,
+                    generation_config=genai.GenerationConfig(
+                        max_output_tokens=max(256, min(int(max_output_tokens or 4096), 8192))),
+                )
+                text = (getattr(resp, "text", "") or "").strip()
+            except Exception as e:
+                raise ValueError(f"AI text generation failed — the provider returned an error. Detail: {e}") from e
+            usage = None
+            try:
+                meta = getattr(resp, "usage_metadata", None)
+                if meta is not None:
+                    usage = {
+                        "prompt_tokens": int(getattr(meta, "prompt_token_count", 0) or 0),
+                        "completion_tokens": int(getattr(meta, "candidates_token_count", 0) or 0),
+                        "total_tokens": int(getattr(meta, "total_token_count", 0) or 0),
+                    }
+            except (TypeError, ValueError, AttributeError):
+                usage = None
+            return text, usage
+        try:
+            from . import gemini_connector
+        except Exception as e:
+            raise ValueError("AI text generation is not set up yet — the admin needs to add the AI provider key.") from e
+        if not gemini_connector.connector_available():
+            raise ValueError("AI text generation is not set up yet — the admin needs to add the AI provider key.")
+        return gemini_connector.generate_text(prompt, model=self.model), None
+
+    def generate_with_images(self, prompt: str, images: list[tuple[str, bytes]],
+                             max_output_tokens: int = 4096) -> str:
+        """One multimodal completion: text prompt + inline images
+        (JPEG frames from ``visual.py``). Same dual transport as
+        ``generate_text`` — stored key (SDK path, inline-data parts)
+        first, else the connected credential (REST path via
+        ``gemini_connector.generate_content_with_images``). Returns
+        the model's reply text. Raises ValueError on any failure; a
+        rate limit raises the rate-limit wording so the caller
+        falls back to text-only scoring instead of retrying."""
+        prompt = (prompt or "").strip()
+        if not prompt:
+            return ""
+        if not images:
+            raise ValueError("AI visual scoring needs at least one frame.")
+        key = get_gemini_api_key()
+        if key:
+            try:
+                import google.generativeai as genai
+            except ImportError as e:
+                raise ValueError("AI visual scoring is unavailable — the AI provider package is not installed on this server.") from e
+            genai.configure(api_key=key)
+            try:
+                model = genai.GenerativeModel(self.model)
+                parts: list = [prompt]
+                for mime_type, raw in images:
+                    parts.append({"mime_type": mime_type or "image/jpeg", "data": raw})
+                resp = model.generate_content(
+                    parts,
+                    generation_config=genai.GenerationConfig(
+                        max_output_tokens=max(256, min(int(max_output_tokens or 4096), 8192))),
+                )
+                return (getattr(resp, "text", "") or "").strip()
+            except Exception as e:
+                detail = str(e)
+                if "429" in detail or "ResourceExhausted" in detail or "quota" in detail.lower():
+                    raise ValueError("AI highlights failed — the AI provider is rate-limiting requests right now. Try again later.") from e
+                raise ValueError(f"AI visual scoring failed — the provider returned an error. Detail: {e}") from e
+        try:
+            from . import gemini_connector
+        except Exception as e:
+            raise ValueError("AI visual scoring is not set up yet — the admin needs to add the AI provider key.") from e
+        if not gemini_connector.connector_available():
+            raise ValueError("AI visual scoring is not set up yet — the admin needs to add the AI provider key.")
+        return gemini_connector.generate_content_with_images(prompt, images, model=self.model)
 
 
 def get_provider() -> GeminiProvider:
@@ -438,6 +537,56 @@ class CustomAIProvider:
             raise ValueError(f"AI highlights failed — the custom provider '{self.name}' returned unreadable output.") from e
         return validate_highlights(raw, duration_sec, max_clips, max_clip_sec)
 
+    def generate_text(self, prompt: str, max_output_tokens: int = 4096) -> tuple[str, dict | None]:
+        """One raw text completion over the provider's
+        /chat/completions endpoint. Returns (text, usage) — usage
+        from the response when reported, else None. Raises
+        ValueError on any failure."""
+        prompt = (prompt or "").strip()
+        if not prompt:
+            return "", None
+        if not self.configured():
+            raise ValueError("AI text generation is not set up yet — the custom provider is missing its key, model or URL.")
+        try:
+            with _client_for_url(self.base_url) as client:
+                resp = client.post(
+                    self.chat_url(self.base_url),
+                    headers={
+                        "Authorization": f"Bearer {self.api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": self.model,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0.2,
+                        "max_tokens": max(256, min(int(max_output_tokens or 4096), 8192)),
+                    },
+                )
+        except Exception as e:  # noqa: BLE001 - network failure is a fallback trigger
+            raise ValueError(f"AI text generation failed — the custom provider '{self.name}' could not be reached. Detail: {e}") from e
+        if resp.status_code == 429:
+            raise ValueError(f"AI text generation failed — the custom provider '{self.name}' is rate-limiting requests right now. Try again later.")
+        if resp.status_code == 401:
+            raise ValueError(f"AI text generation failed — the custom provider '{self.name}' rejected the API key.")
+        if resp.status_code >= 400:
+            raise ValueError(f"AI text generation failed — the custom provider '{self.name}' returned an error.")
+        try:
+            payload = resp.json()
+            text = (payload["choices"][0]["message"]["content"] or "").strip()
+        except (ValueError, KeyError, IndexError, TypeError) as e:
+            raise ValueError(f"AI text generation failed — the custom provider '{self.name}' returned unreadable output.") from e
+        usage = None
+        try:
+            u = payload.get("usage") or {}
+            usage = {
+                "prompt_tokens": int(u.get("prompt_tokens") or 0),
+                "completion_tokens": int(u.get("completion_tokens") or 0),
+                "total_tokens": int(u.get("total_tokens") or 0),
+            }
+        except (TypeError, ValueError, AttributeError):
+            usage = None
+        return text, usage
+
     def test_connection(self) -> tuple[bool, str, int | None]:
         """Tiny live check: one short chat completion asking for a
         single word. Returns (ok, detail, status_code). Never
@@ -541,6 +690,115 @@ class OpenRouterProvider:
         except ValueError as e:
             raise ValueError("AI highlights failed — the fallback provider returned unreadable output.") from e
         return validate_highlights(raw, duration_sec, max_clips, max_clip_sec)
+
+    def generate_text(self, prompt: str, max_output_tokens: int = 4096) -> tuple[str, dict | None]:
+        """One raw text completion over OpenRouter's chat endpoint.
+        Returns (text, usage) — usage from the response when the
+        provider reports it, else None. Raises ValueError on any
+        failure."""
+        prompt = (prompt or "").strip()
+        if not prompt:
+            return "", None
+        key = get_openrouter_api_key()
+        if not key:
+            raise ValueError("AI text generation is not set up yet — the admin needs to add the fallback provider key.")
+        try:
+            import httpx
+
+            with _httpx_client() as client:
+                resp = client.post(
+                    OPENROUTER_API_URL,
+                    headers={
+                        "Authorization": f"Bearer {key}",
+                        "Content-Type": "application/json",
+                        "HTTP-Referer": "https://shortsage.example.com",
+                        "X-Title": "ShortSage",
+                    },
+                    json={
+                        "model": self.model,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0.2,
+                        "max_tokens": max(256, min(int(max_output_tokens or 4096), 8192)),
+                    },
+                )
+        except Exception as e:  # noqa: BLE001 - network failure is a fallback trigger
+            raise ValueError(f"AI text generation failed — the fallback provider could not be reached. Detail: {e}") from e
+        if resp.status_code == 429:
+            raise ValueError("AI text generation failed — the fallback provider is rate-limiting requests right now. Try again later.")
+        if resp.status_code >= 400:
+            raise ValueError("AI text generation failed — the fallback provider returned an error.")
+        try:
+            payload = resp.json()
+            text = (payload["choices"][0]["message"]["content"] or "").strip()
+        except (ValueError, KeyError, IndexError, TypeError) as e:
+            raise ValueError("AI text generation failed — the fallback provider returned unreadable output.") from e
+        usage = None
+        try:
+            u = payload.get("usage") or {}
+            usage = {
+                "prompt_tokens": int(u.get("prompt_tokens") or 0),
+                "completion_tokens": int(u.get("completion_tokens") or 0),
+                "total_tokens": int(u.get("total_tokens") or 0),
+            }
+        except (TypeError, ValueError, AttributeError):
+            usage = None
+        return text, usage
+
+
+def generate_text_with_fallback(prompt: str, max_output_tokens: int = 4096) -> tuple[str, str, dict | None]:
+    """One raw text completion through the provider chain: primary
+    AI -> free fallback AI (OpenRouter, only when the admin
+    configured a key) -> admin-added custom providers in priority
+    order. Returns (text, source, usage) where source is "ai",
+    "openrouter" or "custom:<name>" and usage is the provider's
+    token counts when reported, else None. A rate limit NEVER
+    retries the same provider — it switches. Raises ValueError
+    when no provider is configured or every provider fails. There
+    is NO local fallback for raw text — a translation must come
+    from a real model, never from a made-up rule."""
+    prompt = (prompt or "").strip()
+    if not prompt:
+        return "", "none", None
+    last_error: str | None = None
+    provider = get_provider()
+    if provider.configured():
+        try:
+            text, usage = provider.generate_text(prompt, max_output_tokens)
+            if text:
+                return text, "ai", usage
+            last_error = "The AI provider returned an empty reply."
+        except ValueError as e:
+            last_error = str(e)
+    openrouter = OpenRouterProvider()
+    if openrouter.configured():
+        try:
+            text, usage = openrouter.generate_text(prompt, max_output_tokens)
+            if text:
+                return text, "openrouter", usage
+            last_error = "The fallback provider returned an empty reply."
+        except ValueError as e:
+            last_error = str(e)
+    try:
+        from . import custom_ai as custom_mod
+
+        customs = custom_mod.enabled_providers_with_keys()
+    except Exception:  # noqa: BLE001 - a broken custom store must not kill the call
+        customs = []
+    for entry in customs:
+        try:
+            custom = CustomAIProvider(
+                entry.get("name") or "custom",
+                entry.get("base_url") or "",
+                entry.get("model") or "",
+                entry.get("api_key") or "",
+            )
+            text, usage = custom.generate_text(prompt, max_output_tokens)
+            if text:
+                return text, f"custom:{entry.get('name') or 'custom'}", usage
+            last_error = f"Custom provider '{entry.get('name') or 'custom'}' returned an empty reply."
+        except ValueError as e:
+            last_error = str(e)
+    raise ValueError(last_error or "AI text generation is not set up yet — the admin needs to add the AI provider key.")
 
 
 # --- Local rule picker (last resort: no key, no network) ---------------
@@ -1027,26 +1285,57 @@ def local_highlights(segments: list[dict], duration_sec: float, max_clips: int,
 
 
 def suggest_highlights_with_fallback(segments: list[dict], duration_sec: float, max_clips: int,
-                                     max_clip_sec: float = clip_duration_mod.DEFAULT_MAX_CLIP_SEC):
+                                     max_clip_sec: float = clip_duration_mod.DEFAULT_MAX_CLIP_SEC,
+                                     visual_scores: dict | None = None,
+                                     visual_reasons: dict | None = None,
+                                     segment_emotions: dict | None = None):
     """Highlight chain: primary AI -> free fallback AI (OpenRouter,
     only when the admin configured a key) -> admin-added custom
     providers in priority order -> local rule picker.
     Returns (highlights, source, error) where source is "ai",
     "openrouter", "custom:<name>", "local" or "none". A rate limit
-    NEVER retries the same provider — it switches. The local picker
-    is the last resort so highlights never hard-fail while a
-    transcript exists. A custom provider that fails, or returns no
-    usable highlights, falls through to the next one (the built-in
-    providers keep their existing short-circuit behaviour). Every
-    provider is asked for clips no longer than max_clip_sec.
+    NEVER retries the same provider — it switches. A provider that
+    fails OR returns no usable highlights falls through to the next
+    one (an empty-but-successful AI reply used to short-circuit to
+    zero clips; since the gemini-3.5-flash-lite switch the model
+    follows the prompt's reject rules strictly and returns [] for
+    short intro-only videos, so empty now falls through like a
+    failure). The local picker is the last resort so highlights
+    never hard-fail while a transcript exists. Every provider is
+    asked for clips no longer than max_clip_sec.
     Whatever the AI returns is passed through filter_low_quality —
     thin, silent or near-duplicate AI picks are dropped the same
     way local ones are (the local picker filters its own picks
     already, so it is not filtered twice). AI picks are also
     snapped to the nearest segment boundary first, so no clip
-    ever starts or ends in the middle of a spoken line."""
+    ever starts or ends in the middle of a spoken line.
+    Multimodal (Step 3a): ``visual_scores`` (segment index ->
+    visual sub-score 0-100, from ``visual.score_segments_visual``)
+    is fused into each picked clip's combined virality score AFTER
+    picking, via ``virality.apply_visual_to_highlights`` — it
+    changes scores, never which clips are picked, and when it is
+    None/empty the picks keep exactly their text-only scores.
+    Emotions (Opus-style features): ``segment_emotions`` (segment
+    index -> {emotion, score, reason}, from
+    ``emotions.detect_emotion_moments``) is fused the same way
+    AFTER the visual fusion, via
+    ``virality.apply_emotions_to_highlights`` — a moment with a
+    strong feeling in it (any of the 60 detected feelings) lifts
+    its clip's score so it surfaces first in the "Best first"
+    sort. When it is None/empty the
+    picks keep exactly their pre-emotion scores."""
     if not segments or not any(str(s.get("text") or "").strip() for s in segments):
         return [], "none", None
+
+    def _with_visual(got: list[dict]) -> list[dict]:
+        if visual_scores:
+            got = virality_mod.apply_visual_to_highlights(
+                got, segments, visual_scores, visual_reasons)
+        if segment_emotions:
+            got = virality_mod.apply_emotions_to_highlights(
+                got, segments, segment_emotions)
+        return got
+
     last_error: str | None = None
     provider = get_provider()
     if provider.configured():
@@ -1054,7 +1343,18 @@ def suggest_highlights_with_fallback(segments: list[dict], duration_sec: float, 
             got = provider.suggest_highlights(segments, duration_sec, max_clips, max_clip_sec)
             got = validate_highlights(
                 _snap_to_boundaries(got, segments), duration_sec, max_clips, max_clip_sec)
-            return filter_low_quality(got, segments), "ai", None
+            got = filter_low_quality(got, segments)
+            if got:
+                return _with_visual(got), "ai", None
+            # An empty-but-successful AI reply must NOT short-circuit
+            # to zero clips: the model may legitimately find nothing
+            # worth picking (a 15s intro-only video; the new
+            # gemini-3.5-flash-lite follows the prompt's reject rules
+            # strictly and returns [] there, where the old model
+            # usually returned a clip). Fall through to the next
+            # provider and ultimately the local rule picker, so a
+            # transcript never ends with zero highlights.
+            last_error = "The AI service returned no usable highlights."
         except ValueError as e:
             last_error = str(e)
     openrouter = OpenRouterProvider()
@@ -1063,7 +1363,10 @@ def suggest_highlights_with_fallback(segments: list[dict], duration_sec: float, 
             got = openrouter.suggest_highlights(segments, duration_sec, max_clips, max_clip_sec)
             got = validate_highlights(
                 _snap_to_boundaries(got, segments), duration_sec, max_clips, max_clip_sec)
-            return filter_low_quality(got, segments), "openrouter", None
+            got = filter_low_quality(got, segments)
+            if got:
+                return _with_visual(got), "openrouter", None
+            last_error = "The fallback AI service returned no usable highlights."
         except ValueError as e:
             last_error = str(e)
     try:
@@ -1085,13 +1388,13 @@ def suggest_highlights_with_fallback(segments: list[dict], duration_sec: float, 
                 _snap_to_boundaries(got, segments), duration_sec, max_clips, max_clip_sec)
             got = filter_low_quality(got, segments)
             if got:
-                return got, f"custom:{entry.get('name') or 'custom'}", None
+                return _with_visual(got), f"custom:{entry.get('name') or 'custom'}", None
             last_error = f"Custom provider '{entry.get('name') or 'custom'}' returned no usable highlights."
         except ValueError as e:
             last_error = str(e)
     local = local_highlights(segments, duration_sec, max_clips, max_clip_sec)
     if local:
-        return local, "local", (
+        return _with_visual(local), "local", (
             "The AI service was busy, so these clips were picked by a simple on-device rule — "
             "change the selection freely."
         )

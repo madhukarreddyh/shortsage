@@ -149,9 +149,12 @@ curl -s "$API/api/maintenance/status"   # expect: {"enabled": true, ...}
 #    Render:  push to the connected branch (autoDeploy) or
 #             Dashboard -> service -> Manual Deploy -> Deploy latest commit.
 #    Railway: push to the connected branch, or `railway up --service <id>`.
-#    VPS:     git pull && docker compose up -d --build backend worker frontend
-#    (VPS note: rebuilds restart the containers; in-flight jobs are
-#    in-memory and do NOT survive a restart — deploy in a quiet window.)
+#    VPS:     scripts/deploy.sh --source <checkout> (see §8 — the VPS
+#             update + rollback system; do NOT git-pull in place, the
+#             release-directory deploy is the supported VPS path).
+#    (VPS note: in-flight jobs are in-memory and do NOT survive a
+#    restart — deploy in a quiet window until the durable queue
+#    lands; a rollback swaps code only and never touches data.)
 
 # 4. Health-check the new code (these stay live during maintenance).
 curl -s "$API/api/health"    # expect: 200
@@ -245,3 +248,95 @@ honestly skipped; 1 = a check failed.
 6. Verify plans, ratios and pages load from the admin dashboard.
 7. Upload the first real test video end-to-end (upload → analyse →
    render → download) before telling any user the site is live.
+
+## 8. VPS update + rollback system (scripts/deploy.sh)
+
+The VPS path deploys by release directory — never by editing the
+live code in place. Full spec: `docs/VERSIONING.md`.
+
+Layout on the VPS (`/opt/shortsage` by default):
+
+| Path | What lives there |
+|---|---|
+| `releases/<version>/` | One directory per release (code only) |
+| `current -> releases/<version>/` | Atomic symlink; the services run from here |
+| `data/` | SHARED data (projects, uploads, JSON stores, release history) — never inside a release, never deleted or rolled back |
+| `shared/backend.env` | Secrets (ADMIN_TOKEN, Supabase, Razorpay, ...) |
+| `scripts/` | This deploy system (self-updated on every deploy) |
+| `logs/` | Deploy / rollback / service logs |
+
+Deploy:
+
+```bash
+# From a checkout of the version to ship:
+scripts/deploy.sh --source /opt/shortsage/source --deployed-by you@example.com
+# --version must match the source VERSION file, or the deploy refuses.
+```
+
+What it does: copies the source into `releases/<version>/`, runs
+`scripts/pre_deploy_check.py`, builds `version.json` (version +
+commit + build time + SHA-256 of every shipped file) and verifies
+it **before** switching traffic, turns maintenance on, flips the
+`current` symlink atomically, restarts the backend + frontend,
+then health-checks `GET /api/health` and `GET /api/version` (the
+reported version must equal the new version) and the manifest.
+On ANY failure it automatically rolls back to the previous
+release and notifies the admin inbox. After a good deploy it runs
+a smoke check (version + login + dashboard data endpoints when
+`--smoke-user` / `--smoke-pass` are given) and spawns a 5-minute
+post-deploy watch that auto-rolls-back if the new version fails
+later. The last 3 releases are kept; older ones are pruned.
+
+Rollback (manual):
+
+```bash
+scripts/rollback.sh --deploy-root /opt/shortsage --target 0.6.0-phase6 --reason "bad release"
+# or from the admin UI: /handrika/releases (confirmed action),
+# or the API: POST /api/admin/releases/{version}/rollback {"confirm": true}
+```
+
+A rollback restores the previous release directory and restarts
+the services on it. **It is code only — data is never rolled
+back.** Every deploy and rollback is recorded in the release
+history (`GET /api/admin/releases`).
+
+**Admin-API rollback survival:** the API starts `rollback.sh`
+detached, and the script restarts the backend service — the very
+service the API runs in. systemd kills every process in a
+service's cgroup on restart, so a plainly spawned script would
+die mid-rollback (the switch happens, but the health check,
+history record and admin notice never run). The endpoint
+therefore starts the script in its own transient scope with
+`systemd-run --scope` (falling back to a plain spawn on hosts
+without systemd), so the restart cannot kill it. The backend
+unit also exports its own unit names and ports
+(`SHORTSAGE_BACKEND_UNIT`, `SHORTSAGE_FRONTEND_UNIT`,
+`SHORTSAGE_SERVICE_MANAGER`, `SHORTSAGE_BACKEND_PORT`,
+`SHORTSAGE_FRONTEND_PORT`) so any process the backend spawns
+restarts the same units and health-checks the right ports.
+
+**Egress proxy:** if the host reaches the internet through a
+proxy, export `http_proxy` / `https_proxy` (and `no_proxy`) in
+the shell before running `install_units.sh` — the installer bakes
+those variables into the backend unit so the backend (Supabase,
+gateways) can reach the outside world. On a normal VPS there is
+no proxy and nothing is baked. A proxy URL may carry an auth
+token: it is written to the root-owned unit file and never
+printed by the installer.
+
+Systemd units (`deploy/systemd/`): the backend and frontend run
+as `shortsage-backend.service` / `shortsage-frontend.service`.
+Install them with:
+
+```bash
+scripts/install_units.sh --deploy-root /opt/shortsage --user shortsage
+```
+
+On a host without working systemd units, the scripts fall back to
+a pidfile service manager (`SHORTSAGE_SERVICE_MANAGER=pidfile`);
+that path exists for simulation only — the VPS uses systemd.
+
+What the VPS system does NOT do: it does not change the
+Render/Vercel auto-deploy path (push to main still deploys the
+test site), and it does not back up data — backups are the
+durable-build's weekly auto-backup system.

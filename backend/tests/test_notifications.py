@@ -3,16 +3,14 @@
 Own uvicorn on :8155 (ADMIN_TOKEN=test123, Supabase blanked,
 notifications + beta + credits + subscriptions + payments stores
 and plans pointed at temp dirs — nothing here touches the live
-backend/data/ notification or beta files). A fake gateway HTTP
+backend/data/ files. A fake gateway HTTP
 server on :8156 stands in for Razorpay's sandbox API (order +
 refund) so the payment/refund notification hooks fire through the
 real webhook path with a REAL signature. (Ports 8153/8154 were
 taken by other agents' servers when this suite was written.)
 
-Two exceptions touch live backend/data/ files (no env override
-exists for them, same as test_pin.py's admin_settings): the
-referral hook test writes ONE referral record for test-only emails
-into referrals.json + one verification token into
+The referral hook test writes ONE referral record for test-only emails
+into the temp referrals.json + one verification token into the temp
 verification_tokens.json, and cleans both up at the end
 (best-effort). Uploads land in the live upload dir, as in
 test_phase6.
@@ -20,9 +18,9 @@ test_phase6.
 Covers: notify/list/unread/mark-read/read-all isolation; broadcast
 to all / paid / free / one email; admin inbox separation; refund +
 payment (+failure) + referral + job-done hooks via the real
-endpoints; email_status recorded honestly — in this environment the
-live SMTP config is broken (host+user set, wrong password), so a
-real send is attempted and fails fast ("failed", never "sent"); the
+endpoints; email_status recorded honestly — the test server gets a
+broken-but-configured SMTP (dead host, dummy password) so a real send
+is attempted and fails fast ("failed", never "sent"); the
 "skipped-no-smtp" path is proven by a monkeypatched unit check;
 beta percentage rollout (determinism, bands, paid 100%/0%, free 0%,
 release-to-all gives everyone access and clears the beta state);
@@ -283,17 +281,25 @@ def main():
         check("unit-notify-never-raises", False, str(e))
     notif_mod.DATA_DIR = tmp_unit
     notif_mod.STORE_PATH = tmp_unit / "notifications.json"
-    # Email hook with SMTP unconfigured: honest "skipped-no-smtp".
-    # (The LIVE admin_settings.json actually holds an SMTP host+user
-    # with a wrong password, so in this environment smtp_configured()
-    # is True and a real send attempt FAILS fast — the honest status
-    # is "failed", never "sent". The skipped path is proven here by
-    # monkeypatching smtp_configured() off, exactly as the code
-    # checks it.)
+    # Email hook: the "failed" and "skipped-no-smtp" paths are both
+    # proven hermetically by monkeypatch — neither may depend on the
+    # ambient SMTP config (live admin_settings has a broken host+user
+    # and fails honestly; the B7 env has no SMTP at all).
     from app import email as email_mod
-    check("unit-email-failed-honest",
-          notif_mod._send_email(ua, "Hello", "Body")[0] == "failed")
     orig_configured = email_mod.smtp_configured
+    orig_send = email_mod.send_email
+
+    def _fail_send(*_a, **_k):
+        raise ConnectionError("test SMTP down")
+
+    email_mod.smtp_configured = lambda: True  # type: ignore[method-assign]
+    email_mod.send_email = _fail_send  # type: ignore[method-assign]
+    try:
+        check("unit-email-failed-honest",
+              notif_mod._send_email(ua, "Hello", "Body")[0] == "failed")
+    finally:
+        email_mod.smtp_configured = orig_configured
+        email_mod.send_email = orig_send
     email_mod.smtp_configured = lambda: False  # type: ignore[method-assign]
     try:
         check("unit-email-skipped-no-smtp",
@@ -339,7 +345,15 @@ def main():
     out_user = next(e for e in free_users if beta_mod.bucket_for(e, f["id"]) >= 10)
     check("unit-beta-visible-out", beta_mod.visible_for(out_user) == [])
     # Release to all: everyone gets it, status flips, badge state clears.
-    released = beta_mod.release_to_all(f["id"])
+    # The fan-out email must fail honestly ("failed") — same hermetic
+    # patch as the unit email check above, never the ambient SMTP config.
+    email_mod.smtp_configured = lambda: True  # type: ignore[method-assign]
+    email_mod.send_email = _fail_send  # type: ignore[method-assign]
+    try:
+        released = beta_mod.release_to_all(f["id"])
+    finally:
+        email_mod.smtp_configured = orig_configured
+        email_mod.send_email = orig_send
     check("unit-beta-release",
           released is not None and released["status"] == "released"
           and released["free_rollout_percent"] == 100 and released["paid_rollout_percent"] == 100,
@@ -351,7 +365,8 @@ def main():
     check("unit-beta-release-visible-no-badge",
           len(vis2) == 1 and vis2[0]["status"] == "released", str(vis2))
     # Release notifies ALL users (in-app; email attempted and failed
-    # honestly — the live SMTP config is broken, see above).
+    # honestly — the fan-out ran under the hermetic failing-SMTP patch
+    # above, so email_status is "failed" in every environment).
     # (Known users here are the 5 paid test users + any live
     # referral emails — the release fans out to all of them.)
     all_notified = [x for x in notif_mod.list_for(paid_users[0])
@@ -386,20 +401,58 @@ def main():
     kill_stale_server(PORT)
     shutil.copy(BACKEND / "data" / "plans.json", tmp_api / "plans.json")
     env = dict(os.environ)
+    # Scrub live Razorpay keys: the dev .env now holds LIVE keys and
+    # get_gateway_keys() is env-first, so this test server would verify
+    # webhooks against the live secret instead of the test secret stored
+    # via the admin panel. Tests must see "no keys in env".
+    for _v in ("RAZORPAY_KEY_ID", "RAZORPAY_KEY_SECRET", "RAZORPAY_WEBHOOK_SECRET"):
+        # Set (do NOT pop): main.py load_dotenv() refills popped vars from
+        # backend/.env (LIVE keys). Empty env blocks load_dotenv (it never
+        # overrides existing vars), so get_gateway_keys() falls back to the
+        # test secret file in the tmp data dir (or None when unconfigured).
+        env[_v] = ""
     env["ADMIN_TOKEN"] = ADMIN_TOKEN
     env["SUPABASE_URL"] = ""
     env["SUPABASE_ANON_KEY"] = ""
     env["SUPABASE_SERVICE_KEY"] = ""
-    env["SMTP_HOST"] = ""
-    env["SMTP_USER"] = ""
-    env["SMTP_PASSWORD"] = ""
+    # Broken-but-configured SMTP for the test server (hermetic): the
+    # API checks need a real send attempt that FAILS honestly ("failed"
+    # email_status, 502 on send-verification). Loopback port 9 is
+    # closed, so the attempt fails instantly on connection-refused —
+    # never a real server, never a real credential, never a hang.
+    # (smtp.invalid was tried first: it hangs ~10s per send on DNS
+    # here, which stalls the server and times out later requests.
+    # Empty values would make the server answer "skipped-no-smtp"/501
+    # whenever the ambient admin_settings has no SMTP, as under B7.)
+    env["SMTP_HOST"] = "127.0.0.1"
+    env["SMTP_PORT"] = "9"
+    env["SMTP_USER"] = "notify-test@shortsage.dev"
+    env["SMTP_PASSWORD"] = "wrong-test-password"
     env["SHORTSAGE_NOTIFICATIONS_DATA_DIR"] = str(tmp_api)
     env["SHORTSAGE_ADMIN_DATA_DIR"] = str(tmp_api)
+    # Test-only isolation (2026-11-26): the email-verification flag lives
+    # in auth_methods (SHORTSAGE_AUTH_METHODS_DATA_DIR), NOT in the admin
+    # store above. Without this the test server reads the LIVE
+    # admin_settings.json, whose flag the referral fix flipped OFF — so
+    # send-verification returns 200 "turned off", no token is minted, and
+    # the three referral checks below fail. With the isolated dir the flag
+    # defaults to ON (auth_methods.DEFAULTS), the live SMTP config (wrong
+    # password) still drives the 502 path, and the token still lands in the
+    # live verification_tokens.json that the checks below read.
+    env["SHORTSAGE_AUTH_METHODS_DATA_DIR"] = str(tmp_api)
     env["SHORTSAGE_ADMIN_CREDENTIALS_JSON"] = _admin_credential_json()
     env["SHORTSAGE_BETA_DATA_DIR"] = str(tmp_api)
     env["SHORTSAGE_CREDITS_DATA_DIR"] = str(tmp_api)
     env["SHORTSAGE_SUBSCRIPTIONS_DATA_DIR"] = str(tmp_api)
     env["SHORTSAGE_PAYMENTS_DATA_DIR"] = str(tmp_api)
+    # These three have no other override in this suite, so without
+    # them the server follows the ambient env — under B7, env8001.sh
+    # points them at data8001, while the checks + cleanup below read
+    # the live files: the referral record leaks across runs (422 on
+    # re-run) and the verification token is read from the wrong file.
+    env["SHORTSAGE_EMAIL_DATA_DIR"] = str(tmp_api)
+    env["SHORTSAGE_REFERRALS_DATA_DIR"] = str(tmp_api)
+    env["SHORTSAGE_DEVICES_DATA_DIR"] = str(tmp_api)
     env["SHORTSAGE_PLANS_FILE"] = str(tmp_api / "plans.json")
     env["PAYMENTS_RAZORPAY_BASE_URL"] = FAKE_GW
     proc = subprocess.Popen(
@@ -408,8 +461,9 @@ def main():
         cwd=str(BACKEND), env=env,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
-    # Live-file cleanup for the referral test (referrals.json +
-    # verification_tokens.json have no env override). Best-effort.
+    # Cleanup for the referral test: the server's referrals.json +
+    # verification_tokens.json + devices.json live in tmp_api (see the
+    # SHORTSAGE_*_DATA_DIR overrides above), never in live backend/data/.
     # (.dev, not .test: the send-verification body is EmailStr and
     # pydantic rejects .test as a reserved special-use domain.)
     u_ref = "notify-referrer@shortsage.dev"
@@ -418,7 +472,7 @@ def main():
 
     def cleanup_live_referral():
         try:
-            ref_path = BACKEND / "data" / "referrals.json"
+            ref_path = tmp_api / "referrals.json"
             if ref_path.exists():
                 store = json.loads(ref_path.read_text())
                 store["records"] = [r for r in store.get("records", [])
@@ -433,7 +487,7 @@ def main():
         except Exception as e:  # noqa: BLE001
             print(f"  (referral cleanup skipped: {e})")
         try:
-            tok_path = BACKEND / "data" / "verification_tokens.json"
+            tok_path = tmp_api / "verification_tokens.json"
             if tok_path.exists() and used_token["token"]:
                 tokens = json.loads(tok_path.read_text())
                 tokens.pop(used_token["token"], None)
@@ -447,7 +501,7 @@ def main():
             # referral fix, an already-verified referee is paid at
             # apply time, so a leftover verified entry would make the
             # verify-email step find nothing left to pay.
-            dev_path = BACKEND / "data" / "devices.json"
+            dev_path = tmp_api / "devices.json"
             if dev_path.exists():
                 store = json.loads(dev_path.read_text())
                 verified = store.get("verified_emails", [])
@@ -717,7 +771,7 @@ def main():
         # code documents. (Were SMTP unconfigured, this would be 501.)
         code, body = req("POST", "/api/auth/send-verification", {"email": u_referee})
         check("api-hook-referral-send-verification-502", code == 502, f"{code} {body}")
-        tok_path = BACKEND / "data" / "verification_tokens.json"
+        tok_path = tmp_api / "verification_tokens.json"
         tokens = json.loads(tok_path.read_text()) if tok_path.exists() else {}
         token = next((t for t, v in tokens.items()
                       if v.get("email") == u_referee and not v.get("used")), "")

@@ -1,12 +1,32 @@
 'use client';
+export const runtime = 'edge'; // Cloudflare Pages (next-on-pages): all non-static routes must run on the Edge Runtime.
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import CaptionLanguageSelector from '@/components/CaptionLanguageSelector';
+import CaptionFontStatus from '@/components/CaptionFontStatus';
+import CaptionFontPicker, { captionPreviewFontFamily } from '@/components/CaptionFontPicker';
 import LiveProgress from '@/components/LiveProgress';
 import RatioPicker from '@/components/RatioPicker';
-import { analyzeProject, cancelPublishJob, captionAllowedForPlan, cleanClip, combineClips, createDemoJob, deleteProject, downloadWithAuth, fetchAnalysis, fetchCaptionLines, fetchCaptionStyle, fetchClipPublishJobs, fetchClipRatio, fetchClips, fetchCombined, fetchConnections, fetchFlags, fetchMediaBlob, fetchPlans, fetchProject, fetchPublishJob, fetchTikTokCreatorInfo, metaPages, previewClipClean, publishClip, publishClipToYoutube, renderProject, reorderClips, restyleClip, retentionLabel, retryPublishJob, saveCaptionLines, saveClipCaption, scheduleClip, setClipDuration, setClipRatio, trimClip, undoClipClean, updateHighlights, updateProjectName, updateProjectRetention, type CaptionLine, type CaptionStyle, type CleanPreview, type CombinedVideo, type FeatureFlags, type HighlightClip, type JobProgress, type Plan, type Project, type ProjectAnalysis, type PublishJob, type RenderedClip, type TikTokCreatorInfo } from '@/lib/api';
+import ReframeEditor from '@/components/ReframeEditor';
+import TranslationEditor from '@/components/TranslationEditor';
+import BrollEditor from '@/components/BrollEditor';
+import MediaLibraryBox from '@/components/MediaLibraryBox';
+import BrandKitClipApply from '@/components/BrandKitClipApply';
+import type { ResolvedTemplate } from '@/lib/brandkit';
+import { analyzeProject, acceptAutoEdit, acceptProjectEnhance, cancelPublishJob, cleanClip, combineClips, createDemoJob, deleteProject, discardAutoEdit, discardProjectEnhance, downloadWithAuth, fetchAnalysis, fetchAutoEdit, fetchCaptionLanguages, fetchCaptionLines, fetchClipPublishJobs, fetchClips, fetchCombined, fetchConnections, fetchMediaBlob, fetchProject, fetchProjectBootstrap, fetchProjectEnhance, fetchProWait, checkProWaitNow, useLiteNow, cancelProWait, fetchPublishJob, fetchTikTokCreatorInfo, fetchWorkspaceSummary, listWorkspaceConnections, metaPages, previewAutoEdit, previewClipClean, previewClipEnhance, enhanceClip, undoClipEnhance, previewProjectEnhance, startProjectEnhance, publishClip, publishClipToYoutube, renderProject, reorderClips, restyleClip, retentionLabel, expiryCountdown, retryPublishJob, saveCaptionLines, saveClipCaption, searchMoments, scheduleClip, setClipDuration, setClipRatio, startAutoEdit, trimClip, undoClipClean, updateHighlights, updateProjectName, updateProjectRetention, workspaceTiktokCreatorInfo, adminMe, applyRecipe, ApiError, type AutoEditPreview, type AutoEditRecord, type CaptionLanguageFont, type CaptionLine, type CaptionStyle, type CleanPreview, type CombinedVideo, type EnhancePreview, type EnhanceRecord, type FeatureFlags, type HighlightClip, type JobProgress, type MomentMatch, type MomentSearchResult, type Plan, type ProWaitState, type Project, type ProjectAnalysis, type PublishJob, type Recipe, type RenderedClip, type TikTokCreatorInfo, type TranscriptionQuality, type TranscriptionQualityState } from '@/lib/api';
 import { isSafetyLimitCode, parseLimitDetail, type LimitDetail } from '@/lib/limits';
+import { LITE_UPGRADE_NOTICE_BODY, LITE_UPGRADE_NOTICE_CTA, LITE_UPGRADE_NOTICE_HREF, LITE_UPGRADE_NOTICE_TITLE, shouldShowLiteUpgradeNotice } from '@/lib/lite-notice';
 import LimitErrorNotice from '@/components/LimitErrorNotice';
+
+// Plain-word labels for the clip movement (animation) choices.
+const CLIP_ANIMATION_LABELS: Record<string, string> = {
+  none: 'Off',
+  zoom_in: 'Slow zoom in',
+  zoom_out: 'Slow zoom out',
+  pan_left: 'Pan left',
+  pan_right: 'Pan right',
+  punch_in: 'Punch in at the start',
+};
 
 export default function ProjectPage({ params }: { params: { id: string } }) {
   const id = params.id;
@@ -25,23 +45,52 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
   const [jobError, setJobError] = useState('');
   const [ratio, setRatio] = useState('9:16');
   const [ratioMessage, setRatioMessage] = useState('');
+  const [animation, setAnimation] = useState('none');
   const [newName, setNewName] = useState('');
   const [renameMessage, setRenameMessage] = useState('');
   const [analysis, setAnalysis] = useState<ProjectAnalysis | null>(null);
   const [analysisJob, setAnalysisJob] = useState<JobProgress | null>(null);
   const [analysisMessage, setAnalysisMessage] = useState('');
+  // Language picker for the low-confidence guard: when analysis
+  // needs_language_choice, the user picks the real language here and
+  // re-analyses with it (detection bypassed).
+  const [langChoice, setLangChoice] = useState('en');
   const [clipMax, setClipMax] = useState(60);
   const [clipMaxMessage, setClipMaxMessage] = useState('');
+  // Recipes — one-tap presets (docs/recipes-spec.md).
+  const [recipes, setRecipes] = useState<Recipe[]>([]);
+  const [recipeMessage, setRecipeMessage] = useState('');
   const [selectedIdx, setSelectedIdx] = useState<number[]>([]);
   const [highlightSort, setHighlightSort] = useState<'score' | 'time'>('score');
   const [showTranscript, setShowTranscript] = useState(false);
   const [customStart, setCustomStart] = useState('');
   const [customEnd, setCustomEnd] = useState('');
   const [customTitle, setCustomTitle] = useState('');
+  // Prompt-to-clip ("Find a moment..."): plain-words search over
+  // the transcript. Results are highlight-shaped; "Make a clip"
+  // adds one to the clip list exactly like "Add my own clip".
+  const [momentQuery, setMomentQuery] = useState('');
+  const [momentResult, setMomentResult] = useState<MomentSearchResult | null>(null);
+  const [momentBusy, setMomentBusy] = useState(false);
+  const [momentError, setMomentError] = useState('');
   const [renderJob, setRenderJob] = useState<JobProgress | null>(null);
   const [renderMessage, setRenderMessage] = useState('');
   const [renderLimit, setRenderLimit] = useState<LimitDetail | null>(null);
   const [analysisLimit, setAnalysisLimit] = useState<LimitDetail | null>(null);
+  // Transcription quality picker ("ShortSage Lite" / "ShortSage
+  // Pro"): the choice travels with the analyze request and the
+  // server enforces it. State comes from /api/transcription-quality
+  // (server-resolved default + whether Pro is locked for a free
+  // account whose one Pro trial video is spent).
+  const [qualityState, setQualityState] = useState<TranscriptionQualityState | null>(null);
+  const [quality, setQuality] = useState<TranscriptionQuality | null>(null);
+  const [qualityUpgrade, setQualityUpgrade] = useState(false);
+  // Lite upgrade notice: shown only when a FREE user explicitly
+  // picks ShortSage Lite (never on page load from a default, never
+  // to paid users — they chose Lite deliberately). Non-blocking
+  // and dismissible: Lite stays selected and usable either way.
+  const [litePicked, setLitePicked] = useState(false);
+  const [liteNoticeDismissed, setLiteNoticeDismissed] = useState(false);
   const [clips, setClips] = useState<RenderedClip[]>([]);
   const [previewIdx, setPreviewIdx] = useState(0);
   const [trimJob, setTrimJob] = useState<JobProgress | null>(null);
@@ -57,6 +106,14 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
   const [captionFallback, setCaptionFallback] = useState('');
   const [captionEditorOpen, setCaptionEditorOpen] = useState(false);
   const [captionLinesMessage, setCaptionLinesMessage] = useState('');
+  // Caption font picker — there is NO per-clip font slot: the renderer
+  // always uses the caption language's font. Admins pick the language
+  // default here (it applies on the next re-render); everyone else gets
+  // a preview only, and the picker says so. `previewFont` is applied
+  // to the live style preview below so a pick visibly changes it.
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [captionLangFontFile, setCaptionLangFontFile] = useState<string | null>(null);
+  const [previewFont, setPreviewFont] = useState<CaptionLanguageFont | null>(null);
   const [restyleJob, setRestyleJob] = useState<JobProgress | null>(null);
   const [restyleMessage, setRestyleMessage] = useState('');
   const [restyleLimit, setRestyleLimit] = useState<LimitDetail | null>(null);
@@ -64,6 +121,7 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
   const [combineJob, setCombineJob] = useState<JobProgress | null>(null);
   const [combineMessage, setCombineMessage] = useState('');
   const [combineTitle, setCombineTitle] = useState('');
+  const [combineTransition, setCombineTransition] = useState('cut');
   const [combineSelected, setCombineSelected] = useState<string[]>([]);
   const [publishMessage, setPublishMessage] = useState('');
   const [publishingId, setPublishingId] = useState<string | null>(null);
@@ -76,6 +134,45 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
   const [cleanJob, setCleanJob] = useState<JobProgress | null>(null);
   const [cleanMessage, setCleanMessage] = useState('');
   const [cleanLimit, setCleanLimit] = useState<LimitDetail | null>(null);
+  // Auto-edit — one-click clean-up of the whole video (silences +
+  // filler words). The edited version is a NEW file; the original
+  // is never touched. It never re-transcribes and never charges
+  // minutes. The record is a preview until the user accepts it.
+  const [autoSilence, setAutoSilence] = useState(true);
+  const [autoFillers, setAutoFillers] = useState(true);
+  const [autoStrength, setAutoStrength] = useState('normal');
+  const [autoPreview, setAutoPreview] = useState<AutoEditPreview | null>(null);
+  const [autoJob, setAutoJob] = useState<JobProgress | null>(null);
+  const [autoEdit, setAutoEdit] = useState<AutoEditRecord | null>(null);
+  const [autoEditUrl, setAutoEditUrl] = useState('');
+  const [autoEditLoaded, setAutoEditLoaded] = useState(false);
+  const [autoMessage, setAutoMessage] = useState('');
+  const [autoLimit, setAutoLimit] = useState<LimitDetail | null>(null);
+  // Speech enhancement — clearer speech for one clip and for the
+  // whole video (background noise down, loudness evened out). The
+  // enhanced clip is a NEW clip (like a clean); the enhanced version
+  // of the whole video is a preview until the user keeps it.
+  const [enhancePreview, setEnhancePreview] = useState<EnhancePreview | null>(null);
+  const [enhanceJob, setEnhanceJob] = useState<JobProgress | null>(null);
+  const [enhanceMessage, setEnhanceMessage] = useState('');
+  const [enhanceLimit, setEnhanceLimit] = useState<LimitDetail | null>(null);
+  const [projectEnhancePreview, setProjectEnhancePreview] = useState<EnhancePreview | null>(null);
+  const [projectEnhanceJob, setProjectEnhanceJob] = useState<JobProgress | null>(null);
+  const [projectEnhance, setProjectEnhance] = useState<EnhanceRecord | null>(null);
+  const [projectEnhanceUrl, setProjectEnhanceUrl] = useState('');
+  const [projectEnhanceLoaded, setProjectEnhanceLoaded] = useState(false);
+  const [projectEnhanceMessage, setProjectEnhanceMessage] = useState('');
+  const [projectEnhanceLimit, setProjectEnhanceLimit] = useState<LimitDetail | null>(null);
+  // The applied recipe is DERIVED, never stored in state: it is
+  // the recipe whose settings exactly match the current clip length
+  // + clean-up toggles, so the picker never shows a recipe as
+  // active after the user changed a setting by hand.
+  const appliedRecipe = recipes.find((r) =>
+    r.settings.max_clip_sec === clipMax
+    && r.settings.remove_silence === cleanSilence
+    && r.settings.remove_fillers === cleanFillers
+    && r.settings.strength === cleanStrength
+  ) ?? null;
   const [ytTitle, setYtTitle] = useState('');
   const [ytDescription, setYtDescription] = useState('');
   const [ytTags, setYtTags] = useState('');
@@ -123,6 +220,7 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
   const [previewUrl, setPreviewUrl] = useState('');
   const [previewLoading, setPreviewLoading] = useState(false);
   const [combinedUrls, setCombinedUrls] = useState<Record<string, string>>({});
+  const [thumbUrls, setThumbUrls] = useState<Record<string, string>>({});
   const [downloading, setDownloading] = useState<string | null>(null);
 
   // Preview player: load the selected clip as a blob URL.
@@ -150,6 +248,24 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [combined]);
+
+  // Thumbnails: one small still per clip and combined video, loaded
+  // once as blob URLs (same auth pattern as the video previews).
+  // A missing thumbnail_url on an old record falls back to the
+  // derivable endpoint path.
+  useEffect(() => {
+    let alive = true;
+    const load = (id: string, url: string | undefined, fallback: string) => {
+      if (thumbUrls[id]) return;
+      fetchMediaBlob(url || fallback)
+        .then((blobUrl) => { if (alive) setThumbUrls((m) => ({ ...m, [id]: blobUrl })); })
+        .catch(() => {});
+    };
+    clips.forEach((c) => load(c.id, c.thumbnail_url, `/api/clips/${c.id}/thumbnail`));
+    combined.forEach((v) => load(v.id, v.thumbnail_url, `/api/combined/${v.id}/thumbnail`));
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clips, combined]);
 
   async function downloadFile(path: string, filename: string) {
     setDownloading(filename);
@@ -179,19 +295,176 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
     setBusy(false);
   }
 
-  async function startAnalysis() {
+  // Recipes — apply a one-tap preset: the server stores the
+  // recipe's clip length + clean-up defaults, and the page updates
+  // every box that shows those settings, so what you see is what
+  // the next analysis and render will use.
+  async function applyRecipeChoice(slug: string) {
     if (!project) return;
-    setBusy(true); setAnalysisMessage(''); setAnalysisLimit(null);
+    setBusy(true); setRecipeMessage('');
     try {
-      const res = await analyzeProject(project.id);
+      const res = await applyRecipe(project.id, slug);
+      setClipMax(res.settings.max_clip_sec);
+      setCleanSilence(res.settings.remove_silence);
+      setCleanFillers(res.settings.remove_fillers);
+      setCleanStrength(res.settings.strength);
+      setAutoSilence(res.settings.remove_silence);
+      setAutoFillers(res.settings.remove_fillers);
+      setAutoStrength(res.settings.strength);
+      setRecipeMessage(res.message);
+    } catch (e) { setRecipeMessage(e instanceof Error ? e.message : 'Could not apply this recipe.'); }
+    setBusy(false);
+  }
+
+  async function startAnalysis(language?: string) {
+    if (!project) return;
+    setBusy(true); setAnalysisMessage(''); setAnalysisLimit(null); setQualityUpgrade(false);
+    try {
+      const res = await analyzeProject(project.id, language, quality ?? undefined);
       setAnalysisJob(res.job);
-      setAnalysisMessage('Analysis queued — transcription is running.');
+      setAnalysisMessage(language
+        ? `Analysis queued — transcribing in ${language} (detection bypassed).`
+        : 'Analysis queued — transcription is running.');
     } catch (e) {
-      const limit = parseLimitDetail(e);
-      if (limit && limit.code) { setAnalysisLimit(limit); setAnalysisMessage(''); }
-      else setAnalysisMessage(e instanceof Error ? e.message : 'Could not start analysis.');
+      // 402 = free account, Pro picked, trial video already spent.
+      // The server refuses before queueing; show the upgrade prompt
+      // instead of a generic error.
+      if (e instanceof ApiError && e.status === 402) {
+        setQualityUpgrade(true);
+        setAnalysisMessage(e.message);
+      } else {
+        const limit = parseLimitDetail(e);
+        if (limit && limit.code) { setAnalysisLimit(limit); setAnalysisMessage(''); }
+        else setAnalysisMessage(e instanceof Error ? e.message : 'Could not start analysis.');
+      }
     }
     setBusy(false);
+  }
+
+  // Transcription quality picker ("ShortSage Lite" / "ShortSage
+  // Pro" by default). Pro is locked for free accounts whose one Pro
+  // trial video is spent — clicking it shows "Upgrade to use this"
+  // instead of starting analysis. Copy sells the difference
+  // honestly (accuracy / speed — all plans include all languages)
+  // without naming any provider or model. Display names come from
+  // the server
+  // (/api/transcription-quality) — an admin rename renames the
+  // picker everywhere; the hardcoded names here are only the
+  // fallback before that endpoint answers.
+  const [proWait, setProWait] = useState<ProWaitState | null>(null);
+  const [proWaitBusy, setProWaitBusy] = useState(false);
+  const [proWaitMessage, setProWaitMessage] = useState('');
+
+  // Pro wait (user decision 2026-11-26): when ShortSage Pro is
+  // unavailable, a Pro analysis pauses instead of silently falling
+  // back to Lite. The box shows the server's plain-words reason and
+  // the choice: keep waiting (the job starts automatically when Pro
+  // is back — no maximum wait), check now, use Lite now (with the
+  // accuracy note), or cancel the wait.
+  function proWaitBox() {
+    if (!proWait || proWait.status !== 'waiting') return null;
+    const pid = project?.id;
+    if (!pid) return null;
+    const waitingMins = Math.max(0, Math.floor((proWait.waited_seconds ?? 0) / 60));
+    const waited = waitingMins < 1 ? 'just now' : waitingMins === 1 ? '1 minute' : `${waitingMins} minutes`;
+    return (
+      <div role="alert" aria-label="Waiting for ShortSage Pro" className="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-4">
+        <p className="text-sm font-medium">Waiting for ShortSage Pro</p>
+        <p className="mt-1 text-sm text-[var(--ss-muted)]">{proWait.message}</p>
+        <p className="mt-1 text-sm text-[var(--ss-muted)]">Waiting since {waited}. There is no time limit — it will start on its own when Pro is ready, or you can choose below.</p>
+        <div className="mt-3 flex flex-wrap items-center gap-3">
+          <button type="button" className="btn-brand" disabled={proWaitBusy} onClick={async () => {
+            setProWaitBusy(true); setProWaitMessage('');
+            try {
+              const r = await checkProWaitNow(pid);
+              if (r.available && r.job) { setAnalysisJob(r.job); setProWait(null); setAnalysisMessage('ShortSage Pro is back — analysis is running.'); }
+              else if (r.throttled) setProWaitMessage('Checked just now — still waiting. Try again in a few seconds.');
+              else { setProWaitMessage('Still waiting for ShortSage Pro.'); if (r.wait) setProWait(r.wait); }
+            } catch (e) { setProWaitMessage(e instanceof Error ? e.message : 'Could not check right now.'); }
+            setProWaitBusy(false);
+          }}>{proWaitBusy ? 'Checking…' : 'Check now'}</button>
+          <button type="button" className="rounded-lg border border-[var(--ss-line)] px-3 py-2 text-sm" disabled={proWaitBusy} onClick={async () => {
+            setProWaitBusy(true); setProWaitMessage('');
+            try {
+              const r = await useLiteNow(pid);
+              if (r.job) setAnalysisJob(r.job);
+              setProWait(null);
+              // The sweeper may have resumed the job with Pro a
+              // moment earlier — then Lite is pointless and the job
+              // is already running with Pro.
+              setAnalysisMessage(r.wait.status === 'resumed'
+                ? 'ShortSage Pro is back — analysis is running.'
+                : 'Running with ShortSage Lite now — the script may not be fully accurate.');
+            } catch (e) { setProWaitMessage(e instanceof Error ? e.message : 'Could not start with Lite.'); }
+            setProWaitBusy(false);
+          }}>Use ShortSage Lite now</button>
+          <button type="button" className="text-sm text-[var(--ss-muted)] underline" disabled={proWaitBusy} onClick={async () => {
+            setProWaitBusy(true); setProWaitMessage('');
+            try {
+              await cancelProWait(pid);
+              setProWait(null); setAnalysisJob(null);
+              setAnalysisMessage('Waiting cancelled — analyse again whenever you are ready.');
+            } catch (e) { setProWaitMessage(e instanceof Error ? e.message : 'Could not cancel the wait.'); }
+            setProWaitBusy(false);
+          }}>Cancel waiting</button>
+        </div>
+        <p className="mt-2 text-sm text-[var(--ss-muted)]">{proWait.lite_note}</p>
+        {proWaitMessage && <p role="status" className="mt-2 text-sm text-[var(--ss-muted)]">{proWaitMessage}</p>}
+      </div>
+    );
+  }
+  function qualityPicker() {
+    const locked = qualityState?.pro_locked ?? false;
+    const isFree = (qualityState?.plan_slug ?? 'starter') === 'starter';
+    const picked = quality ?? qualityState?.default_quality ?? 'standard';
+    const liteName = qualityState?.names.standard ?? 'ShortSage Lite';
+    const proName = qualityState?.names.pro ?? 'ShortSage Pro';
+    const card = (q: TranscriptionQuality, title: string, desc: string, badge: string | null, onPick: () => void) => (
+      <button type="button" onClick={onPick} disabled={busy}
+        className={`rounded-lg border p-4 text-left ${picked === q ? 'border-[var(--ss-accent)] bg-brand-soft' : 'border-[var(--ss-line)] hover:border-[var(--ss-accent)]'}`}>
+        <span className="flex items-center justify-between gap-2">
+          <span className="font-semibold">{title}</span>
+          {badge && <span className="rounded-full border border-[var(--ss-line)] px-2 py-0.5 text-xs text-[var(--ss-muted)]">{badge}</span>}
+        </span>
+        <span className="mt-1 block text-sm text-[var(--ss-muted)]">{desc}</span>
+      </button>
+    );
+    const proBadge = locked ? 'Locked'
+      : picked === 'pro' ? 'Selected'
+      : isFree && qualityState && !qualityState.taste_used ? 'One free trial video' : null;
+    const showLiteNotice = shouldShowLiteUpgradeNotice({
+      planSlug: qualityState?.plan_slug, pickedQuality: picked,
+      litePicked, dismissed: liteNoticeDismissed,
+    });
+    return (
+      <div className="mt-4">
+        <p className="text-sm font-medium">Transcription quality</p>
+        <div className="mt-2 grid gap-3 sm:grid-cols-2">
+          {card('standard', liteName, 'Free, included in your minutes. Clear transcripts for everyday videos.', picked === 'standard' ? 'Selected' : null, () => { setQuality('standard'); setQualityUpgrade(false); setLitePicked(true); setLiteNoticeDismissed(false); })}
+          {card('pro', proName, 'Premium quality. More accurate scripts, including regional languages, faster results.', proBadge, () => {
+            if (locked) { setQualityUpgrade(true); return; }
+            setQuality('pro'); setQualityUpgrade(false); setLitePicked(false);
+          })}
+        </div>
+        {showLiteNotice && (
+          <div role="note" aria-label="ShortSage Pro upgrade notice" className="mt-3 rounded-lg border border-[var(--ss-line)] bg-[var(--ss-surface)] p-4">
+            <p className="text-sm font-medium">{LITE_UPGRADE_NOTICE_TITLE}</p>
+            <p className="mt-1 text-sm text-[var(--ss-muted)]">{LITE_UPGRADE_NOTICE_BODY}</p>
+            <div className="mt-3 flex flex-wrap items-center gap-3">
+              <a href={LITE_UPGRADE_NOTICE_HREF} className="btn-brand inline-flex">{LITE_UPGRADE_NOTICE_CTA} →</a>
+              <button type="button" onClick={() => setLiteNoticeDismissed(true)} className="text-sm text-[var(--ss-muted)] underline">Dismiss</button>
+            </div>
+          </div>
+        )}
+        {qualityUpgrade && (
+          <div role="alert" className="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-4">
+            <p className="text-sm font-medium text-amber-300">Upgrade to use this</p>
+            <p className="mt-1 text-sm text-[var(--ss-muted)]">{proName} transcription is a premium feature. Free accounts can try it on one video — you have already used that trial.</p>
+            <a href="/dashboard/upgrade" className="btn-brand mt-3 inline-flex">See plans and upgrade →</a>
+          </div>
+        )}
+      </div>
+    );
   }
 
   async function saveSelection() {
@@ -214,13 +487,48 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
       setAnalysisMessage('Enter a valid clip: end time after start time, both in seconds.');
       return;
     }
+    // The server drops clips shorter than 3s when the selection is
+    // saved (validate_highlights) — tell the user now instead of
+    // silently losing the clip on save (glitch hunt 2026-11-27).
+    if (end - start < 3) {
+      setAnalysisMessage('Clips must be at least 3 seconds long — shorter clips are dropped when you save.');
+      return;
+    }
     const clip: HighlightClip = { start, end, title: customTitle.trim() || 'My clip' };
     setAnalysis({ ...analysis, highlights: [...analysis.highlights, clip], selected: [...analysis.selected, clip] });
     setSelectedIdx([...selectedIdx, analysis.highlights.length]);
     setCustomStart(''); setCustomEnd(''); setCustomTitle('');
   }
 
+  async function runMomentSearch() {
+    if (!project || !analysis) return;
+    const q = momentQuery.trim();
+    if (!q) { setMomentError('Type a moment or topic to search for.'); return; }
+    setMomentBusy(true); setMomentError(''); setMomentResult(null);
+    try {
+      const r = await searchMoments(project.id, q);
+      setMomentResult(r);
+    } catch (e) { setMomentError(e instanceof Error ? e.message : 'Could not search this video.'); }
+    setMomentBusy(false);
+  }
+
+  function addMomentClip(match: MomentMatch) {
+    if (!analysis) return;
+    const clip: HighlightClip = { start: match.start, end: match.end, title: match.title, reason: match.reason };
+    const already = analysis.highlights.some((c) => Math.abs(c.start - clip.start) < 0.5 && Math.abs(c.end - clip.end) < 0.5);
+    if (already) { setAnalysisMessage('That moment is already in your clips.'); return; }
+    setAnalysis({ ...analysis, highlights: [...analysis.highlights, clip], selected: [...analysis.selected, clip] });
+    setSelectedIdx([...selectedIdx, analysis.highlights.length]);
+    setAnalysisMessage('Added — save the selection to keep it, then render.');
+  }
+
   // Poll the analysis job until it finishes, then load the result.
+  // 4-second ticks (rate-limit self-429 fix, 2026-11-26): at 2 s one
+  // active job alone cost 30 requests/min — half the Free 60/min
+  // general budget — so a page load plus an active job tripped the
+  // app's own limit. LiveProgress still shows SSE-driven updates
+  // instantly when the stream is up; these ticks only detect the
+  // terminal state and fetch the result, where 4 s is unnoticeable.
   useEffect(() => {
     if (!analysisJob || analysisJob.status === 'done' || analysisJob.status === 'failed' || analysisJob.status === 'cancelled') return;
     const t = setInterval(async () => {
@@ -228,7 +536,14 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
         const { fetchJobProgress } = await import('@/lib/api');
         const j = await fetchJobProgress(analysisJob.id);
         setAnalysisJob(j);
-        if (j.status === 'done') {
+        if (j.status === 'waiting_for_pro') {
+          // The job is paused, not transcribing — drop the
+          // "transcription is running" message; the wait box is the status now.
+          setAnalysisMessage('');
+          // Pro wait: load the full wait record (plain-words reason
+          // + Lite note) once, so the choice box can render.
+          try { const w = await fetchProWait(id); setProWait(w); } catch { /* record loads on the next tick */ }
+        } else if (j.status === 'done') {
           const a = await fetchAnalysis(id);
           setAnalysis(a);
           setSelectedIdx(a.highlights.map((_, i) => i));
@@ -237,9 +552,17 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
             : 'Transcript is ready. AI highlights are not set up yet — pick your own clips below.');
         } else if (j.status === 'failed') {
           setAnalysisMessage(j.error ? `Analysis failed: ${j.error}` : 'Analysis failed.');
+          // A low-confidence detection still saves a flagged analysis
+          // (needs_language_choice) — load it so the language picker
+          // below shows without a page reload.
+          try {
+            const a = await fetchAnalysis(id);
+            setAnalysis(a);
+            if (a.needs_language_choice) setLangChoice(a.language && a.language !== 'unknown' ? a.language : 'en');
+          } catch { /* no analysis saved — nothing to show */ }
         }
       } catch { /* keep polling until the next tick */ }
-    }, 2000);
+    }, 4000);
     return () => clearInterval(t);
   }, [analysisJob, id]);
 
@@ -247,7 +570,7 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
     if (!project || !analysis) return;
     setBusy(true); setRenderMessage(''); setRenderLimit(null);
     try {
-      const res = await renderProject(project.id, { ratio_id: ratio, caption_code: captionLang });
+      const res = await renderProject(project.id, { ratio_id: ratio, caption_code: captionLang, animation });
       setRenderJob(res.job);
       setRenderMessage(`Render queued — ${res.clips.length} clip${res.clips.length === 1 ? '' : 's'} in ${ratio}, captions in ${captionLang}.${res.estimated_minutes != null ? ` Estimated cost: ${res.estimated_minutes} minutes${res.quality ? ` at ${res.quality.output_label}` : ''}.` : ''}`);
     } catch (e) {
@@ -276,7 +599,7 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
           setRenderMessage(j.error ? `Render failed: ${j.error}` : 'Render failed.');
         }
       } catch { /* keep polling until the next tick */ }
-    }, 2000);
+    }, 4000);
     return () => clearInterval(t);
   }, [renderJob, id]);
 
@@ -287,6 +610,7 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
     setTrimStart(String(clips[i].start));
     setTrimEnd(String(clips[i].end));
     setTrimMessage('');
+    setEnhancePreview(null);
   }
 
   async function startTrim() {
@@ -327,7 +651,7 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
           setTrimMessage(j.error ? `Trim failed: ${j.error}` : 'Trim failed — the original clip is unchanged.');
         }
       } catch { /* keep polling until the next tick */ }
-    }, 2000);
+    }, 4000);
     return () => clearInterval(t);
   }, [trimJob, id]);
 
@@ -336,6 +660,75 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
   // it never re-transcribes.
   const viralityOn = flags?.virality !== false;
   const wordCaptionsOn = flags?.word_captions !== false;
+
+  // Emotion labels in plain words, from the audio-signal emotion
+  // pass (backend/app/emotions.py). Unknown keys fall back to a
+  // plain "Big moment" — the chip never shows a technical name.
+  const EMOTION_LABELS: Record<string, string> = {
+    applause: 'Applause',
+    cheering: 'Cheering',
+    laughter: 'Big laugh',
+    crying: 'Crying',
+    whispering: 'Whispering',
+    shouting: 'Shouting',
+    excitement: 'Exciting moment',
+    joy: 'Happy',
+    sadness: 'Sad moment',
+    anger: 'Angry',
+    fear: 'Scared moment',
+    surprise: 'Surprising moment',
+    disgust: 'Disgust',
+    calm: 'Calm moment',
+    confusion: 'Confusing moment',
+    tension: 'Tense moment',
+    pride: 'Proud moment',
+    love: 'Loving moment',
+    boredom: 'Boring moment',
+    // Second scope update (2026-11-26): 15 new detectors.
+    hungry: 'Hungry',
+    pain: 'Pain',
+    fighting: 'Fighting',
+    tired: 'Tired',
+    nervous: 'Nervous',
+    embarrassed: 'Embarrassed',
+    lonely: 'Lonely',
+    hopeful: 'Hopeful',
+    disappointed: 'Disappointed',
+    frustrated: 'Frustrated',
+    jealous: 'Jealous',
+    guilty: 'Guilty',
+    determined: 'Determined',
+    grateful: 'Grateful',
+    anxious: 'Anxious',
+    // Third scope update (2026-11-26): 25 new detectors.
+    amazed: 'Amazed',
+    curious: 'Curious',
+    confident: 'Confident',
+    playful: 'Playful',
+    serious: 'Serious',
+    romantic: 'Romantic',
+    inspired: 'Inspired',
+    worried: 'Worried',
+    stressed: 'Stressed',
+    panicked: 'Panicked',
+    brave: 'Brave',
+    shy: 'Shy',
+    friendly: 'Friendly',
+    gentle: 'Gentle',
+    energetic: 'Energetic',
+    sleepy: 'Sleepy',
+    heartbroken: 'Heartbroken',
+    sorry: 'Sorry',
+    pleading: 'Pleading',
+    nostalgic: 'Nostalgic',
+    helpless: 'Helpless',
+    suspicious: 'Suspicious',
+    annoyed: 'Annoyed',
+    delighted: 'Delighted',
+    content: 'Content',
+    // Pattern: the feeling changing fast inside one segment.
+    mood_swings: 'Mood swings',
+  };
 
   function viralityBadgeClass(score: number) {
     if (score >= 70) return 'border-green-400/50 bg-green-500/15 text-green-200';
@@ -416,6 +809,32 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
     setBusy(false);
   }
 
+  // Brand kit (Phase 6) — apply a saved template or preset to this
+  // clip: it sets the caption style + colours in the caption editor
+  // above. The user then presses "Save & re-render with this style".
+  function applyBrandTemplate(resolved: ResolvedTemplate) {
+    const s = resolved.caption_style as Record<string, unknown>;
+    setCaptionStyle((prev) => {
+      const base: CaptionStyle = prev ?? {
+        max_words_per_line: 4, font_size: 72, text_color: '#FFFFFF',
+        highlight_color: '#FFD60A', outline: 4, shadow: 2,
+        background_box: false, position: 'bottom', animation: 'word_highlight',
+      };
+      return {
+        ...base,
+        max_words_per_line: typeof s.max_words_per_line === 'number' ? s.max_words_per_line : base.max_words_per_line,
+        font_size: typeof s.font_size === 'number' ? s.font_size : base.font_size,
+        text_color: typeof s.text_color === 'string' ? s.text_color : base.text_color,
+        highlight_color: typeof s.highlight_color === 'string' ? s.highlight_color : base.highlight_color,
+        outline: typeof s.outline === 'number' ? s.outline : base.outline,
+        shadow: typeof s.shadow === 'number' ? s.shadow : base.shadow,
+        background_box: typeof s.background_box === 'boolean' ? s.background_box : base.background_box,
+        position: s.position === 'top' ? 'top' : 'bottom',
+        animation: s.animation === 'none' ? 'none' : 'word_highlight',
+      };
+    });
+  }
+
   // Poll the restyle job until it finishes, then reload the clips.
   useEffect(() => {
     if (!restyleJob || restyleJob.status === 'done' || restyleJob.status === 'failed') return;
@@ -432,7 +851,7 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
           setRestyleMessage(j.error ? `Restyle failed: ${j.error}` : 'Restyle failed — the original clip is unchanged.');
         }
       } catch { /* keep polling until the next tick */ }
-    }, 2000);
+    }, 4000);
     return () => clearInterval(t);
   }, [restyleJob, id]);
 
@@ -441,6 +860,9 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
   // renders a NEW clip and keeps the original so the user can undo.
   // A clean never re-transcribes and never charges minutes.
   const cleanOn = flags?.clip_cleaning !== false;
+  const autoEditOn = flags?.auto_edit !== false;
+  const enhanceOn = flags?.speech_enhancement !== false;
+  const mediaLibraryOn = flags?.media_library !== false;
   const autoPostOn = flags?.youtube_autopost !== false;
   const canAutoPost = autoPostOn && (plan == null || plan.auto_post_enabled);
   // Phase 3: per-platform flags gate each publish button, and the
@@ -514,9 +936,265 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
           setCleanMessage(j.error ? `Clean-up failed: ${j.error}` : 'Clean-up failed — the original clip is unchanged.');
         }
       } catch { /* keep polling until the next tick */ }
-    }, 2000);
+    }, 4000);
     return () => clearInterval(t);
   }, [cleanJob, id]);
+
+  // Speech enhancement — clearer speech for the selected clip.
+  // Preview measures the audio first (noise floor, loudness) and
+  // says what would change; Enhance renders a NEW clip and keeps
+  // the original so the user can undo. Never charges minutes.
+  async function startEnhancePreview() {
+    const clip = clips[previewIdx];
+    if (!clip) return;
+    setEnhanceMessage(''); setEnhanceLimit(null);
+    try {
+      const preview = await previewClipEnhance(clip.id);
+      setEnhancePreview(preview);
+    } catch (e) { setEnhanceMessage(e instanceof Error ? e.message : 'Could not check the audio.'); }
+  }
+
+  async function startEnhance() {
+    const clip = clips[previewIdx];
+    if (!clip) return;
+    setBusy(true); setEnhanceMessage(''); setEnhanceLimit(null);
+    try {
+      const res = await enhanceClip(clip.id);
+      setEnhanceJob(res.job);
+      setEnhanceMessage('Enhancement queued — making the speech clearer. The original clip stays untouched.');
+    } catch (e) {
+      const limit = parseLimitDetail(e);
+      if (limit && limit.code) { setEnhanceLimit(limit); setEnhanceMessage(''); }
+      else setEnhanceMessage(e instanceof Error ? e.message : 'Could not start the enhancement.');
+    }
+    setBusy(false);
+  }
+
+  async function undoEnhance() {
+    const clip = clips[previewIdx];
+    if (!clip) return;
+    setBusy(true); setEnhanceMessage('');
+    try {
+      await undoClipEnhance(clip.id);
+      const c = await fetchClips(id);
+      setClips(c);
+      setEnhanceMessage('Enhancement undone — the original clip is back.');
+      setEnhancePreview(null);
+    } catch (e) { setEnhanceMessage(e instanceof Error ? e.message : 'Could not undo the enhancement.'); }
+    setBusy(false);
+  }
+
+  // Poll the enhance job until it finishes, then reload the clips
+  // (the enhanced clip appears as a new clip in the list).
+  useEffect(() => {
+    if (!enhanceJob || enhanceJob.status === 'done' || enhanceJob.status === 'failed') return;
+    const t = setInterval(async () => {
+      try {
+        const { fetchJobProgress } = await import('@/lib/api');
+        const j = await fetchJobProgress(enhanceJob.id);
+        setEnhanceJob(j);
+        if (j.status === 'done') {
+          const c = await fetchClips(id);
+          setClips(c);
+          setEnhanceMessage(j.message ?? 'Enhanced clip ready.');
+        } else if (j.status === 'failed') {
+          setEnhanceMessage(j.error ? `Enhancement failed: ${j.error}` : 'Enhancement failed — the original clip is unchanged.');
+        }
+      } catch { /* keep polling until the next tick */ }
+    }, 4000);
+    return () => clearInterval(t);
+  }, [enhanceJob, id]);
+
+  // Auto-edit — one-click clean-up of the whole video. Preview
+  // shows what would be removed first; Create renders ONE edited
+  // version and keeps the original so the user can discard it.
+  // An auto-edit never re-transcribes and never charges minutes.
+  async function loadAutoEdit() {
+    try {
+      const r = await fetchAutoEdit(id);
+      setAutoEdit(r.auto_edit);
+    } catch { /* no edited version yet — nothing to show */ }
+    setAutoEditLoaded(true);
+  }
+
+  // Load the edited version once the analysis exists (the box only
+  // shows with an analysis).
+  useEffect(() => {
+    if (!analysis || autoEditLoaded) return;
+    loadAutoEdit();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [analysis, autoEditLoaded, id]);
+
+  async function startAutoEditPreview() {
+    setAutoMessage(''); setAutoLimit(null);
+    try {
+      const preview = await previewAutoEdit(id, {
+        remove_silence: autoSilence, remove_fillers: autoFillers, strength: autoStrength,
+      });
+      setAutoPreview(preview);
+    } catch (e) { setAutoMessage(e instanceof Error ? e.message : 'Could not preview the auto-edit.'); }
+  }
+
+  async function startAutoEditJob() {
+    setBusy(true); setAutoMessage(''); setAutoLimit(null);
+    try {
+      const res = await startAutoEdit(id, {
+        remove_silence: autoSilence, remove_fillers: autoFillers, strength: autoStrength,
+      });
+      setAutoJob(res.job);
+      setAutoMessage('Auto-edit queued — building the edited video. The original stays untouched.');
+    } catch (e) {
+      const limit = parseLimitDetail(e);
+      if (limit && limit.code) { setAutoLimit(limit); setAutoMessage(''); }
+      else setAutoMessage(e instanceof Error ? e.message : 'Could not start the auto-edit.');
+    }
+    setBusy(false);
+  }
+
+  async function acceptAutoEditVersion() {
+    setBusy(true); setAutoMessage('');
+    try {
+      const r = await acceptAutoEdit(id);
+      setAutoEdit(r.auto_edit);
+      setAutoMessage('Edited version kept — the original video is unchanged.');
+    } catch (e) { setAutoMessage(e instanceof Error ? e.message : 'Could not keep the edited version.'); }
+    setBusy(false);
+  }
+
+  async function discardAutoEditVersion() {
+    setBusy(true); setAutoMessage('');
+    try {
+      await discardAutoEdit(id);
+      setAutoEdit(null); setAutoEditUrl(''); setAutoPreview(null);
+      setAutoMessage('Edited version discarded — the original video is unchanged.');
+    } catch (e) { setAutoMessage(e instanceof Error ? e.message : 'Could not discard the edited version.'); }
+    setBusy(false);
+  }
+
+  // Poll the auto-edit job until it finishes, then load the edited version.
+  useEffect(() => {
+    if (!autoJob || autoJob.status === 'done' || autoJob.status === 'failed') return;
+    const t = setInterval(async () => {
+      try {
+        const { fetchJobProgress } = await import('@/lib/api');
+        const j = await fetchJobProgress(autoJob.id);
+        setAutoJob(j);
+        if (j.status === 'done') {
+          const r = await fetchAutoEdit(id);
+          setAutoEdit(r.auto_edit);
+          setAutoMessage(j.message ?? 'Edited video ready.');
+        } else if (j.status === 'failed') {
+          setAutoMessage(j.error ? `Auto-edit failed: ${j.error}` : 'Auto-edit failed — the original video is unchanged.');
+        }
+      } catch { /* keep polling until the next tick */ }
+    }, 4000);
+    return () => clearInterval(t);
+  }, [autoJob, id]);
+
+  // Edited-version preview player: load it as a blob URL.
+  useEffect(() => {
+    if (!autoEdit) { setAutoEditUrl(''); return; }
+    let alive = true;
+    fetchMediaBlob(autoEdit.video_url)
+      .then((url) => { if (alive) setAutoEditUrl(url); })
+      .catch(() => { if (alive) setAutoEditUrl(''); });
+    return () => { alive = false; setAutoEditUrl((u) => { if (u) URL.revokeObjectURL(u); return ''; }); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoEdit]);
+
+  // Speech enhancement — clearer speech for the whole video.
+  // Preview measures the audio first (noise floor, loudness) and
+  // says what would change; Create renders ONE enhanced version
+  // and keeps the original so the user can discard it. Enhancement
+  // needs no analysis and never charges minutes.
+  async function loadProjectEnhance() {
+    try {
+      const r = await fetchProjectEnhance(id);
+      setProjectEnhance(r.enhancement);
+    } catch { /* no enhanced version yet — nothing to show */ }
+    setProjectEnhanceLoaded(true);
+  }
+
+  // Load the enhanced version once the video is ready (the box
+  // shows with a ready project — no analysis needed).
+  useEffect(() => {
+    if (!project || projectEnhanceLoaded) return;
+    loadProjectEnhance();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [project, projectEnhanceLoaded, id]);
+
+  async function startProjectEnhancePreview() {
+    setProjectEnhanceMessage(''); setProjectEnhanceLimit(null);
+    try {
+      const preview = await previewProjectEnhance(id);
+      setProjectEnhancePreview(preview);
+    } catch (e) { setProjectEnhanceMessage(e instanceof Error ? e.message : 'Could not check the audio.'); }
+  }
+
+  async function startProjectEnhanceJob() {
+    setBusy(true); setProjectEnhanceMessage(''); setProjectEnhanceLimit(null);
+    try {
+      const res = await startProjectEnhance(id);
+      setProjectEnhanceJob(res.job);
+      setProjectEnhanceMessage('Enhancement queued — making the speech clearer. The original video stays untouched.');
+    } catch (e) {
+      const limit = parseLimitDetail(e);
+      if (limit && limit.code) { setProjectEnhanceLimit(limit); setProjectEnhanceMessage(''); }
+      else setProjectEnhanceMessage(e instanceof Error ? e.message : 'Could not start the enhancement.');
+    }
+    setBusy(false);
+  }
+
+  async function acceptProjectEnhanceVersion() {
+    setBusy(true); setProjectEnhanceMessage('');
+    try {
+      const r = await acceptProjectEnhance(id);
+      setProjectEnhance(r.enhancement);
+      setProjectEnhanceMessage('Enhanced version kept — the original video is unchanged.');
+    } catch (e) { setProjectEnhanceMessage(e instanceof Error ? e.message : 'Could not keep the enhanced version.'); }
+    setBusy(false);
+  }
+
+  async function discardProjectEnhanceVersion() {
+    setBusy(true); setProjectEnhanceMessage('');
+    try {
+      await discardProjectEnhance(id);
+      setProjectEnhance(null); setProjectEnhanceUrl(''); setProjectEnhancePreview(null);
+      setProjectEnhanceMessage('Enhanced version discarded — the original video is unchanged.');
+    } catch (e) { setProjectEnhanceMessage(e instanceof Error ? e.message : 'Could not discard the enhanced version.'); }
+    setBusy(false);
+  }
+
+  // Poll the project enhance job until it finishes, then load the enhanced version.
+  useEffect(() => {
+    if (!projectEnhanceJob || projectEnhanceJob.status === 'done' || projectEnhanceJob.status === 'failed') return;
+    const t = setInterval(async () => {
+      try {
+        const { fetchJobProgress } = await import('@/lib/api');
+        const j = await fetchJobProgress(projectEnhanceJob.id);
+        setProjectEnhanceJob(j);
+        if (j.status === 'done') {
+          const r = await fetchProjectEnhance(id);
+          setProjectEnhance(r.enhancement);
+          setProjectEnhanceMessage(j.message ?? 'Enhanced video ready.');
+        } else if (j.status === 'failed') {
+          setProjectEnhanceMessage(j.error ? `Enhancement failed: ${j.error}` : 'Enhancement failed — the original video is unchanged.');
+        }
+      } catch { /* keep polling until the next tick */ }
+    }, 4000);
+    return () => clearInterval(t);
+  }, [projectEnhanceJob, id]);
+
+  // Enhanced-version preview player: load it as a blob URL.
+  useEffect(() => {
+    if (!projectEnhance) { setProjectEnhanceUrl(''); return; }
+    let alive = true;
+    fetchMediaBlob(projectEnhance.video_url)
+      .then((url) => { if (alive) setProjectEnhanceUrl(url); })
+      .catch(() => { if (alive) setProjectEnhanceUrl(''); });
+    return () => { alive = false; setProjectEnhanceUrl((u) => { if (u) URL.revokeObjectURL(u); return ''; }); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectEnhance]);
 
   // Poll the YouTube publish job until YouTube confirms it (or it fails).
   useEffect(() => {
@@ -574,7 +1252,7 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
     }
     setBusy(true); setCombineMessage('');
     try {
-      const res = await combineClips(project.id, { clip_ids: ids, title: combineTitle.trim() || undefined });
+      const res = await combineClips(project.id, { clip_ids: ids, title: combineTitle.trim() || undefined, transition: combineTransition });
       setCombineJob(res.job);
       setCombineMessage(`Combine queued — joining ${ids.length} clips into one video.`);
     } catch (e) { setCombineMessage(e instanceof Error ? e.message : 'Could not start the combine.'); }
@@ -587,6 +1265,29 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
   // only marks it published when YouTube confirms the upload.
   async function openPublishForm(clip: RenderedClip, platform: 'instagram' | 'facebook' | 'tiktok' | 'youtube') {
     setPublishForm({ clipId: clip.id, platform }); setPublishMessage('');
+    // Phase 7 (§5.6 / §11.5): a project in a TEAM workspace publishes
+    // through the WORKSPACE's connected accounts only — never the
+    // acting member's personal account. A personal-workspace
+    // project keeps the existing per-user behaviour. The kind comes
+    // from the workspace summary (one call, on this user action
+    // only — never on page load); the workspace account NAME comes
+    // from the workspace connections list, so the form names the
+    // real account instead of a generic label. When no workspace
+    // account is connected for that platform the form says so
+    // plainly and points at the workspace page — the button is
+    // never hidden and no disabled state is invented; the server
+    // is the real gate and answers honestly at publish time
+    // (501 when not connected, 403 when the member may not post).
+    const wsNote = 'This project is in a team workspace — it publishes through the workspace’s connected account, not your personal account.';
+    const wsNotConnected = (label: string) => `No ${label} account is connected for this workspace yet — connect one on the workspace page first.`;
+    let teamWorkspace = false;
+    const wsId = project?.workspace_id ?? null;
+    if (wsId) {
+      try {
+        const summary = await fetchWorkspaceSummary(wsId);
+        teamWorkspace = summary.workspace.kind === 'team';
+      } catch { teamWorkspace = false; }
+    }
     if (platform === 'youtube') {
       setYtTitle(clip.title);
       setYtDescription('');
@@ -598,14 +1299,24 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
       setYtJobs([]);
       setYtJob(null);
       try {
-        const [jobs, conns] = await Promise.all([fetchClipPublishJobs(clip.id), fetchConnections()]);
+        const jobs = await fetchClipPublishJobs(clip.id);
         setYtJobs(jobs.jobs);
         setYtAuditStatus(jobs.youtube_audit_status);
         setYtPlanOk(jobs.plan_auto_post_enabled);
-        const yt = conns.find((c) => c.provider === 'youtube' && c.status === 'connected');
-        setYtAccount(yt ? (yt.account_name || 'Your connected YouTube account') : '');
-        if (jobs.plan_auto_post_enabled === false) setPublishMessage('YouTube publishing is not included in your plan — upgrade to Creator or Studio Pro to publish clips to YouTube.');
-        else if (!yt) setPublishMessage('No YouTube account is connected — connect your YouTube account in Settings first.');
+        if (teamWorkspace) {
+          const wsConns = wsId ? await listWorkspaceConnections(wsId) : [];
+          const yt = wsConns.find((c) => c.provider === 'youtube' && c.status === 'connected');
+          setYtAccount(yt ? (yt.account_name || 'The workspace’s connected YouTube account') : '');
+          if (jobs.plan_auto_post_enabled === false) setPublishMessage('YouTube publishing is not included in your plan — upgrade to Creator or Studio Pro to publish clips to YouTube.');
+          else if (!yt) setPublishMessage(wsNotConnected('YouTube'));
+          else setPublishMessage(wsNote);
+        } else {
+          const conns = await fetchConnections();
+          const yt = conns.find((c) => c.provider === 'youtube' && c.status === 'connected');
+          setYtAccount(yt ? (yt.account_name || 'Your connected YouTube account') : '');
+          if (jobs.plan_auto_post_enabled === false) setPublishMessage('YouTube publishing is not included in your plan — upgrade to Creator or Studio Pro to publish clips to YouTube.');
+          else if (!yt) setPublishMessage('No YouTube account is connected — connect your YouTube account in Settings first.');
+        }
       } catch (e) { setPublishMessage(e instanceof Error ? e.message : 'Could not check YouTube status.'); }
       return;
     }
@@ -616,16 +1327,26 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
       setPubCaption(clip.title); setPubTags('');
       setPubJob(null); setPubJobs([]); setSchedMode('now'); setSchedDateTime('');
       try {
-        const [jobs, conns] = await Promise.all([fetchClipPublishJobs(clip.id), fetchConnections()]);
+        const jobs = await fetchClipPublishJobs(clip.id);
         setPubJobs(jobs.jobs.filter((j) => j.platform === 'instagram'));
         setIgReviewStatus(jobs.instagram_review_status);
         setSchedPlanOk(jobs.plan_scheduler_enabled);
         setSchedMax(jobs.max_scheduled_posts);
         setSchedCount(jobs.scheduled_count);
-        const ig = conns.find((c) => c.provider === 'instagram' && c.status === 'connected');
-        setIgConnName(ig ? (ig.account_name || 'Your connected Instagram account') : '');
-        if (jobs.plan_auto_post_enabled === false) setPublishMessage('Instagram publishing is not included in your plan — upgrade to Creator or Studio Pro to publish clips.');
-        else if (!ig) setPublishMessage('No Instagram account is connected — connect your Instagram professional account in Settings first (it needs a Facebook Page linked to it).');
+        if (teamWorkspace) {
+          const wsConns = wsId ? await listWorkspaceConnections(wsId) : [];
+          const ig = wsConns.find((c) => c.provider === 'instagram' && c.status === 'connected');
+          setIgConnName(ig ? (ig.account_name || 'The workspace’s connected Instagram account') : '');
+          if (jobs.plan_auto_post_enabled === false) setPublishMessage('Instagram publishing is not included in your plan — upgrade to Creator or Studio Pro to publish clips.');
+          else if (!ig) setPublishMessage(wsNotConnected('Instagram'));
+          else setPublishMessage(wsNote);
+        } else {
+          const conns = await fetchConnections();
+          const ig = conns.find((c) => c.provider === 'instagram' && c.status === 'connected');
+          setIgConnName(ig ? (ig.account_name || 'Your connected Instagram account') : '');
+          if (jobs.plan_auto_post_enabled === false) setPublishMessage('Instagram publishing is not included in your plan — upgrade to Creator or Studio Pro to publish clips.');
+          else if (!ig) setPublishMessage('No Instagram account is connected — connect your Instagram professional account in Settings first (it needs a Facebook Page linked to it).');
+        }
       } catch (e) { setPublishMessage(e instanceof Error ? e.message : 'Could not check Instagram status.'); }
     } else if (platform === 'tiktok') {
       setTtTitle(clip.title);
@@ -633,22 +1354,39 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
       setTtCommercial(false); setTtMusicConsent(true); setTtIsAigc(false);
       setPubJob(null); setPubJobs([]); setSchedMode('now'); setSchedDateTime('');
       try {
-        const [jobs, conns] = await Promise.all([fetchClipPublishJobs(clip.id), fetchConnections()]);
+        const jobs = await fetchClipPublishJobs(clip.id);
         setPubJobs(jobs.jobs.filter((j) => j.platform === 'tiktok'));
         setTtAuditStatus(jobs.tiktok_audit_status);
         setSchedPlanOk(jobs.plan_scheduler_enabled);
         setSchedMax(jobs.max_scheduled_posts);
         setSchedCount(jobs.scheduled_count);
-        const tt = conns.find((c) => c.provider === 'tiktok' && c.status === 'connected');
-        setTtConnected(!!tt);
-        if (jobs.plan_auto_post_enabled === false) setPublishMessage('TikTok publishing is not included in your plan — upgrade to Creator or Studio Pro to publish clips.');
-        else if (!tt) setPublishMessage('No TikTok account is connected — connect your TikTok account in Settings first.');
-        else {
-          try {
-            const info = await fetchTikTokCreatorInfo();
-            setTtCreator(info.creator_info);
-            setTtPrivacy(info.creator_info.privacy_level_options.includes('SELF_ONLY') ? 'SELF_ONLY' : info.creator_info.privacy_level_options[0]);
-          } catch { setTtCreator(null); }
+        if (teamWorkspace) {
+          const wsConns = wsId ? await listWorkspaceConnections(wsId) : [];
+          const tt = wsConns.find((c) => c.provider === 'tiktok' && c.status === 'connected');
+          setTtConnected(!!tt);
+          if (jobs.plan_auto_post_enabled === false) setPublishMessage('TikTok publishing is not included in your plan — upgrade to Creator or Studio Pro to publish clips.');
+          else if (!tt) setPublishMessage(wsNotConnected('TikTok'));
+          else {
+            setPublishMessage(wsNote);
+            try {
+              const info = await workspaceTiktokCreatorInfo(wsId ?? '');
+              setTtCreator(info.creator_info);
+              setTtPrivacy(info.creator_info.privacy_level_options.includes('SELF_ONLY') ? 'SELF_ONLY' : info.creator_info.privacy_level_options[0]);
+            } catch { setTtCreator(null); }
+          }
+        } else {
+          const conns = await fetchConnections();
+          const tt = conns.find((c) => c.provider === 'tiktok' && c.status === 'connected');
+          setTtConnected(!!tt);
+          if (jobs.plan_auto_post_enabled === false) setPublishMessage('TikTok publishing is not included in your plan — upgrade to Creator or Studio Pro to publish clips.');
+          else if (!tt) setPublishMessage('No TikTok account is connected — connect your TikTok account in Settings first.');
+          else {
+            try {
+              const info = await fetchTikTokCreatorInfo();
+              setTtCreator(info.creator_info);
+              setTtPrivacy(info.creator_info.privacy_level_options.includes('SELF_ONLY') ? 'SELF_ONLY' : info.creator_info.privacy_level_options[0]);
+            } catch { setTtCreator(null); }
+          }
         }
       } catch (e) { setPublishMessage(e instanceof Error ? e.message : 'Could not check TikTok status.'); }
     } else {
@@ -657,23 +1395,40 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
       setFbCaption(clip.title); setPubCaption(''); setPubTags('');
       setPubJob(null); setPubJobs([]); setSchedMode('now'); setSchedDateTime('');
       try {
-        const [jobs, conns] = await Promise.all([fetchClipPublishJobs(clip.id), fetchConnections()]);
+        const jobs = await fetchClipPublishJobs(clip.id);
         setPubJobs(jobs.jobs.filter((j) => j.platform === 'facebook'));
         setFbReviewStatus(jobs.facebook_review_status);
         setSchedPlanOk(jobs.plan_scheduler_enabled);
         setSchedMax(jobs.max_scheduled_posts);
         setSchedCount(jobs.scheduled_count);
-        const fb = conns.find((c) => c.provider === 'facebook' && c.status === 'connected');
-        setFbConnected(!!fb);
-        if (jobs.plan_auto_post_enabled === false) setPublishMessage('Facebook publishing is not included in your plan — upgrade to Creator or Studio Pro to publish clips.');
-        else if (!fb) setPublishMessage('No Facebook account is connected — connect your Facebook account and pick a Page in Settings first.');
-        else {
-          try {
-            const pages = await metaPages('facebook');
-            setFbPages(pages.map((p) => ({ id: p.id, name: p.name })));
-            setFbPageId(pages[0]?.id ?? '');
-            if (!pages.length) setPublishMessage('No Facebook Pages found — create a Page in Facebook first, then connect again.');
-          } catch { setFbPages([]); }
+        if (teamWorkspace) {
+          const wsConns = wsId ? await listWorkspaceConnections(wsId) : [];
+          const fb = wsConns.find((c) => c.provider === 'facebook' && c.status === 'connected');
+          setFbConnected(!!fb);
+          // The workspace has exactly one connected Page: its id is
+          // the connection's account_id, its name the account_name.
+          // The publish job defaults to that Page server-side; the
+          // form sends it along so the Page picker shows the real
+          // Page instead of an empty list.
+          setFbPages(fb && fb.account_id ? [{ id: fb.account_id, name: fb.account_name || 'Workspace Page' }] : []);
+          setFbPageId(fb?.account_id ?? '');
+          if (jobs.plan_auto_post_enabled === false) setPublishMessage('Facebook publishing is not included in your plan — upgrade to Creator or Studio Pro to publish clips.');
+          else if (!fb) setPublishMessage(wsNotConnected('Facebook'));
+          else setPublishMessage(wsNote);
+        } else {
+          const conns = await fetchConnections();
+          const fb = conns.find((c) => c.provider === 'facebook' && c.status === 'connected');
+          setFbConnected(!!fb);
+          if (jobs.plan_auto_post_enabled === false) setPublishMessage('Facebook publishing is not included in your plan — upgrade to Creator or Studio Pro to publish clips.');
+          else if (!fb) setPublishMessage('No Facebook account is connected — connect your Facebook account and pick a Page in Settings first.');
+          else {
+            try {
+              const pages = await metaPages('facebook');
+              setFbPages(pages.map((p) => ({ id: p.id, name: p.name })));
+              setFbPageId(pages[0]?.id ?? '');
+              if (!pages.length) setPublishMessage('No Facebook Pages found — create a Page in Facebook first, then connect again.');
+            } catch { setFbPages([]); }
+          }
         }
       } catch (e) { setPublishMessage(e instanceof Error ? e.message : 'Could not check Facebook status.'); }
     }
@@ -798,7 +1553,7 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
           setCombineMessage(j.error ? `Combine failed: ${j.error}` : 'Combine failed — your clips are unchanged.');
         }
       } catch { /* keep polling until the next tick */ }
-    }, 2000);
+    }, 4000);
     return () => clearInterval(t);
   }, [combineJob, id]);
 
@@ -860,46 +1615,85 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
     setBusy(false);
   }
 
+  // One-call page load (rate-limit self-429 fix, 2026-11-26): the
+  // project page used to fire ~11 separate reads on mount (project,
+  // plans, ratio, analysis, Pro-wait, clips, combined, flags,
+  // recipes, transcription quality, caption style) plus the per-clip
+  // editors — ~40 calls in 30 s, which tripped the Free 60/min
+  // general limit and half-loaded the page. GET /api/projects/{id}/
+  // bootstrap returns all of it in ONE request; the state-setting
+  // below is unchanged, and each optional piece still degrades the
+  // same way (no analysis yet -> the Analyse button; never waited
+  // -> no wait box; no clips -> empty list).
   useEffect(() => {
     (async () => {
-      // `p` is scoped to the first try below, so keep the fetched
-      // project in an effect-scoped variable for the analysis block.
-      let fetched: Project | null = null;
+      let b: Awaited<ReturnType<typeof fetchProjectBootstrap>> | null = null;
       try {
-        const [p, plans] = await Promise.all([fetchProject(id), fetchPlans()]);
-        fetched = p;
-        setProject(p);
-        setPlan(plans.find((x) => x.slug === p.plan_slug) ?? null);
-        setChoice(p.retention_days === null ? 'null' : String(p.retention_days));
-        setNewName(p.name);
-        // A real upload job (Phase 2) shows its live progress here —
-        // the demo button below is only for projects without one.
-        if (p.job_id) setJobId(p.job_id);
-      } catch (e) { setError(e instanceof Error ? e.message : 'Could not load this project.'); }
-      try { setRatio((await fetchClipRatio(id)).ratio); } catch { setRatio('9:16'); }
-      try {
-        const a = await fetchAnalysis(id);
+        b = await fetchProjectBootstrap(id);
+      } catch (e) { setError(e instanceof Error ? e.message : 'Could not load this project.'); return; }
+      const p = b.project;
+      setProject(p);
+      setPlan(b.plan);
+      // Recipes: a stored recipe's clean-up defaults become what
+      // the clean-up and auto-edit boxes start with.
+      if (p.clean_remove_silence != null) { setCleanSilence(p.clean_remove_silence); setAutoSilence(p.clean_remove_silence); }
+      if (p.clean_remove_fillers != null) { setCleanFillers(p.clean_remove_fillers); setAutoFillers(p.clean_remove_fillers); }
+      if (p.clean_strength) { setCleanStrength(p.clean_strength); setAutoStrength(p.clean_strength); }
+      setChoice(p.retention_days === null ? 'null' : String(p.retention_days));
+      setNewName(p.name);
+      // A real upload job (Phase 2) shows its live progress here —
+      // the demo button below is only for projects without one.
+      if (p.job_id) setJobId(p.job_id);
+      setRatio(b.ratio?.ratio ?? '9:16');
+      if (b.analysis) {
+        const a = b.analysis;
         setAnalysis(a);
-        setClipMax(fetched?.max_clip_sec ?? a.max_clip_sec ?? 60);
+        setClipMax(p.max_clip_sec ?? a.max_clip_sec ?? 60);
         setSelectedIdx(a.highlights.map((_, i) => i));
-        // Default captions to the video's own language when the plan
-        // allows it — otherwise English (Free is English-only).
+        // Default captions to the video's own language — all plans
+        // include all languages, so no plan check here.
         const lang = (a.language || 'en').toLowerCase();
-        setCaptionLang(captionAllowedForPlan(lang, fetched?.plan_slug ?? 'starter') ? lang : 'en');
-      } catch { /* no analysis yet — the Analyse button below starts one */ }
-      try {
-        const c = await fetchClips(id);
-        setClips(c);
-        if (c.length > 0) { setTrimStart(String(c[0].start)); setTrimEnd(String(c[0].end)); }
-      } catch { /* no clips rendered yet */ }
-      try { setCombined(await fetchCombined(id)); } catch { /* no combined videos yet */ }
-      try { setFlags(await fetchFlags()); } catch { /* flags default on */ }
-      try {
-        const cs = await fetchCaptionStyle();
-        setCaptionStyle(cs);
-      } catch { /* caption style defaults apply */ }
+        setCaptionLang(lang);
+      }
+      // Pro wait restore: a reload while a Pro job is waiting brings
+      // the choice box back (the job id comes from the wait record).
+      if (b.pro_wait && b.pro_wait.status === 'waiting') {
+        setProWait(b.pro_wait);
+        try {
+          const { fetchJobProgress } = await import('@/lib/api');
+          setAnalysisJob(await fetchJobProgress(b.pro_wait.job_id));
+        } catch { /* job gone (server restart) — the box still shows; Check now explains */ }
+      }
+      setClips(b.clips);
+      if (b.clips.length > 0) { setTrimStart(String(b.clips[0].start)); setTrimEnd(String(b.clips[0].end)); }
+      setCombined(b.combined);
+      setFlags(b.flags);
+      setRecipes(b.recipes);
+      setQualityState(b.transcription_quality);
+      setQuality(b.transcription_quality.default_quality);
+      setCaptionStyle(b.caption_style);
     })();
   }, [id]);
+
+  // Caption font picker: is this user an admin (allowed to change the
+  // language's font), and what font file does the chosen caption
+  // language currently use? Non-admins get a preview-only picker.
+  useEffect(() => {
+    (async () => {
+      try { const me = await adminMe(); setIsAdmin(!!me.email); }
+      catch { setIsAdmin(false); }
+    })();
+  }, []);
+  useEffect(() => {
+    if (!captionEditorOpen) return;
+    setPreviewFont(null);
+    (async () => {
+      try {
+        const langs = await fetchCaptionLanguages();
+        setCaptionLangFontFile(langs.find((l) => l.code === captionLang)?.font_file ?? null);
+      } catch { setCaptionLangFontFile(null); }
+    })();
+  }, [captionEditorOpen, captionLang]);
 
   // Poll the upload/validation job until the video is ready, then
   // refetch the project — otherwise a project opened while validation
@@ -919,7 +1713,7 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
           }
         }
       } catch { /* keep polling until the next tick */ }
-    }, 2000);
+    }, 4000);
     return () => clearInterval(t);
   }, [jobId, id]);
 
@@ -1013,19 +1807,39 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
         <h2 className="section-title">Transcript &amp; highlights</h2>
         {project.original_filename && (project.status === 'ready' || project.status === 'analysed') && (
           <div className="mt-4 rounded-lg border border-[var(--ss-line)] p-4">
+            <p className="text-sm font-medium">Recipes — one-tap presets</p>
+            <p className="mt-1 text-sm text-[var(--ss-muted)]">Pick a recipe and ShortSage sets the clip length and clean-up for you. You can change any of these below, or re-analyse to pick highlights at the new length.</p>
+            {recipes.length > 0 && (
+              <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                {recipes.map((r) => (
+                  <button key={r.slug} type="button" onClick={() => applyRecipeChoice(r.slug)} disabled={busy}
+                    className={`rounded-lg border p-3 text-left text-sm ${appliedRecipe?.slug === r.slug ? 'border-[var(--ss-accent)] bg-brand-soft' : 'border-[var(--ss-line)]'}`}>
+                    <span className="font-medium">{r.name}{appliedRecipe?.slug === r.slug ? ' · Applied' : ''}</span>
+                    <span className="block text-xs text-[var(--ss-muted)]">{r.description}</span>
+                    <span className="mt-1 block text-xs text-[var(--ss-faint)]">Clips up to {r.settings.max_clip_sec}s · {r.settings.remove_silence ? 'silences removed' : 'silences kept'} · {r.settings.remove_fillers ? 'filler words removed' : 'filler words kept'} · {r.settings.strength} clean-up</span>
+                  </button>
+                ))}
+              </div>
+            )}
+            {recipeMessage && <p role="status" className="mt-2 text-sm text-green-300">{recipeMessage}</p>}
+          </div>
+        )}
+        {project.original_filename && (project.status === 'ready' || project.status === 'analysed') && (
+          <div className="mt-4 rounded-lg border border-[var(--ss-line)] p-4">
             <p className="text-sm font-medium">Clip length — max seconds per clip</p>
             <div className="mt-2 flex flex-wrap gap-2">
               {[15, 30, 60, 90, 120, 180].map((s) => (
                 <button key={s} type="button" onClick={() => saveClipDuration(s)} disabled={busy}
-                  className={`rounded-lg border px-3 py-1 text-sm ${clipMax === s ? 'border-[var(--ss-ember)] bg-brand-soft text-brand' : 'border-[var(--ss-line)] text-[var(--ss-muted)]'}`}>{s}s</button>
+                  className={`rounded-lg border px-3 py-1 text-sm ${clipMax === s ? 'border-[var(--ss-accent)] bg-brand-soft text-brand' : 'border-[var(--ss-line)] text-[var(--ss-muted)]'}`}>{s}s</button>
               ))}
             </div>
             {analysis?.recommended_max_clip_sec != null && analysis?.recommended_reason && (
               <p className="mt-2 text-sm text-[var(--ss-muted)]">Recommended for best accuracy: <strong>{analysis.recommended_max_clip_sec}s</strong> — {analysis.recommended_reason}</p>
             )}
             {analysis && (
-              <button className="btn-outline mt-3 justify-center" onClick={startAnalysis} disabled={busy}>Re-analyse at {clipMax}s</button>
+              <button className="btn-outline mt-3 justify-center" onClick={() => startAnalysis()} disabled={busy}>Re-analyse at {clipMax}s</button>
             )}
+            {analysis && qualityPicker()}
             {clipMaxMessage && <p role="status" className="mt-2 text-sm text-green-300">{clipMaxMessage}</p>}
             <p className="mt-2 text-xs text-[var(--ss-faint)]">Changing the length and re-analysing re-picks highlights at the new length. Renders never exceed it — a saved clip longer than the max is refused, not silently cut.</p>
           </div>
@@ -1036,28 +1850,52 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
           <p className="mt-2 text-sm text-[var(--ss-muted)]">The video is still being checked — analysis unlocks once it is ready.</p>
         ) : !analysis && !analysisJob ? (
           <div>
-            <p className="mt-2 text-sm text-[var(--ss-muted)]">Transcription runs on this server and is free. It detects the language from the audio itself — Telugu, Hindi, English and more — and then AI finds the best moments as highlight clips. You pick the final clips; nothing renders until you choose.</p>
-            <button className="btn-brand mt-4 justify-center" onClick={startAnalysis} disabled={busy}>{busy ? 'Starting…' : 'Analyse this video'}</button>
+            {proWait?.status === 'waiting' && proWaitBox()}
+            <p className="mt-2 text-sm text-[var(--ss-muted)]">Transcription runs on this server and is free. It detects the language from the audio itself, in every language, and then AI finds the best moments as highlight clips. You pick the final clips; nothing renders until you choose.</p>
+            {qualityPicker()}
+            <button className="btn-brand mt-4 justify-center" onClick={() => startAnalysis()} disabled={busy}>{busy ? 'Starting…' : 'Analyse this video'}</button>
           </div>
         ) : analysisJob && analysisJob.status !== 'done' && analysisJob.status !== 'failed' && analysisJob.status !== 'cancelled' ? (
           <div>
-            <LiveProgress jobId={analysisJob.id} downloadHref={`/dashboard/projects/${project.id}`} />
+            {analysisJob.status === 'waiting_for_pro'
+              ? (proWaitBox() ?? <p className="mt-2 text-sm text-[var(--ss-muted)]">Waiting for ShortSage Pro…</p>)
+              : <LiveProgress jobId={analysisJob.id} downloadHref={`/dashboard/projects/${project.id}`} />}
           </div>
         ) : analysis ? (
           <div>
             <p className="mt-2 text-sm text-[var(--ss-muted)]">
               Language: <strong>{analysis.language}</strong>
+              {analysis.language_forced && <> · forced — detection bypassed</>}
               {analysis.ai_status === 'not_configured' && <> · AI highlights are not set up yet — the transcript below is ready, and you can pick your own clips.</>}
               {analysis.ai_status === 'configured' && analysis.highlights.length > 0 && <> · {analysis.highlights.length} AI highlights found (max {analysis.max_clips} on your plan).</>}
             </p>
+            {analysis.language_note && (
+              <p className="mt-1 text-sm text-[var(--ss-muted)]">{analysis.language_note}</p>
+            )}
+            {analysis.lite_accuracy_notice && (
+              <p className="mt-1 text-sm text-[var(--ss-muted)]">This script was made with ShortSage Lite, so it may not be fully accurate.</p>
+            )}
+            {analysis.needs_language_choice && (
+              <div role="alert" className="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-4">
+                <p className="text-sm font-medium text-amber-300">We could not tell the language confidently.</p>
+                <p className="mt-1 text-sm text-[var(--ss-muted)]">
+                  Detected <strong>{analysis.language}</strong> at {Math.round((analysis.language_probability ?? 0) * 100)}% confidence
+                  (below the {Math.round((analysis.language_confidence_threshold ?? 0.8) * 100)}% bar), so no highlights were made — the transcript below may be in the wrong language. Pick the real language and re-analyse; detection is bypassed for the re-run.
+                </p>
+                <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
+                  <CaptionLanguageSelector value={langChoice} onChange={setLangChoice} source="transcription" />
+                  <button className="btn-brand justify-center" onClick={() => startAnalysis(langChoice)} disabled={busy}>{busy ? 'Starting…' : 'Re-analyse in this language'}</button>
+                </div>
+              </div>
+            )}
             {analysis.ai_error && <p role="alert" className="mt-2 text-sm text-amber-300">AI highlights failed: {analysis.ai_error} — the transcript is still ready below.</p>}
             {analysis.highlights.length > 0 && (
               <div className="mt-4 space-y-2">
                 {viralityOn && analysis.highlights.some((c) => (c.virality_score ?? c.score) != null) && (
                   <div className="flex items-center gap-2 text-xs">
                     <span className="text-[var(--ss-muted)]">Sort:</span>
-                    <button className={`rounded-lg border px-3 py-1 ${highlightSort === 'score' ? 'border-[var(--ss-ember)] bg-brand-soft text-brand' : 'border-[var(--ss-line)] text-[var(--ss-muted)]'}`} onClick={() => setHighlightSort('score')}>Best first (virality score)</button>
-                    <button className={`rounded-lg border px-3 py-1 ${highlightSort === 'time' ? 'border-[var(--ss-ember)] bg-brand-soft text-brand' : 'border-[var(--ss-line)] text-[var(--ss-muted)]'}`} onClick={() => setHighlightSort('time')}>In video order</button>
+                    <button className={`rounded-lg border px-3 py-1 ${highlightSort === 'score' ? 'border-[var(--ss-accent)] bg-brand-soft text-brand' : 'border-[var(--ss-line)] text-[var(--ss-muted)]'}`} onClick={() => setHighlightSort('score')}>Best first (virality score)</button>
+                    <button className={`rounded-lg border px-3 py-1 ${highlightSort === 'time' ? 'border-[var(--ss-accent)] bg-brand-soft text-brand' : 'border-[var(--ss-line)] text-[var(--ss-muted)]'}`} onClick={() => setHighlightSort('time')}>In video order</button>
                   </div>
                 )}
                 {analysis.highlights
@@ -1078,6 +1916,9 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
                       {viralityOn && (clip.virality_score ?? clip.score) != null && (
                         <span title="This is an AI estimate and does not guarantee views." className={`ml-2 inline-block cursor-help rounded-lg border px-2 py-0.5 text-xs font-semibold ${viralityBadgeClass(clip.virality_score ?? clip.score ?? 0)}`}>Virality {(clip.virality_score ?? clip.score)} · AI estimate</span>
                       )}
+                      {clip.emotion && (
+                        <span title={clip.emotion_reason || undefined} className="ml-2 inline-block cursor-help rounded-lg border border-[var(--ss-line)] bg-[var(--ss-raised)] px-2 py-0.5 text-xs font-semibold text-[var(--ss-faint)]">{EMOTION_LABELS[clip.emotion] ?? 'Big moment'}</span>
+                      )}
                       <span className="text-[var(--ss-muted)]"> · {fmtTime(clip.start)}–{fmtTime(clip.end)}</span>
                       {viralityOn && clip.hook_score != null && clip.context_score != null && clip.engagement_score != null && (
                         <span className="mt-2 block max-w-xs space-y-1" title="This is an AI estimate and does not guarantee views.">
@@ -1085,7 +1926,7 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
                             <span key={label} className="flex items-center gap-2 text-xs text-[var(--ss-muted)]">
                               <span className="w-20 shrink-0">{label}</span>
                               <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--ss-raised)]">
-                                <span className="block h-full rounded-full bg-[var(--ss-ember)]" style={{ width: `${value}%` }} />
+                                <span className="block h-full rounded-full bg-[var(--ss-accent)]" style={{ width: `${value}%` }} />
                               </span>
                               <span className="w-6 shrink-0 text-right font-medium text-[var(--ss-faint)]">{value}</span>
                             </span>
@@ -1099,6 +1940,176 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
                   </label>
                 ))}
               </div>
+            )}
+            {/* Prompt-to-clip — find a moment in plain words. */}
+            <div className="mt-4 rounded-lg border border-[var(--ss-line)] p-4">
+              <h3 className="text-base font-semibold">Find a moment…</h3>
+              <p className="mt-1 text-sm text-[var(--ss-muted)]">Describe the moment in plain words — for example “the part where he talks about money” — and ShortSage finds it in the transcript.</p>
+              <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+                <input type="text" value={momentQuery} onChange={(e) => setMomentQuery(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') runMomentSearch(); }} placeholder="Find a moment…" aria-label="Find a moment in this video" className="field flex-1" />
+                <button className="btn-brand justify-center" onClick={runMomentSearch} disabled={momentBusy}>{momentBusy ? 'Searching…' : 'Search'}</button>
+              </div>
+              {momentError && <p role="alert" className="mt-2 text-sm text-amber-300">{momentError}</p>}
+              {momentResult && (
+                <div className="mt-3">
+                  {momentResult.message && <p role="status" className="text-sm text-[var(--ss-muted)]">{momentResult.message}</p>}
+                  {momentResult.caption_font_status === 'unsupported' && momentResult.caption_font_note && <p className="mt-1 text-sm text-amber-300">{momentResult.caption_font_note}</p>}
+                  {momentResult.matches.length > 0 && (
+                    <div className="mt-2 space-y-2">
+                      {momentResult.matches.map((m) => {
+                        const alreadyAdded = analysis.highlights.some((c) => Math.abs(c.start - m.start) < 0.5 && Math.abs(c.end - m.end) < 0.5);
+                        return (
+                          <div key={`${m.start}-${m.end}`} className="flex items-start justify-between gap-3 rounded-lg border border-[var(--ss-line)] p-3 text-sm">
+                            <span>
+                              <span className="font-medium">{m.title}</span>
+                              <span className="text-[var(--ss-muted)]"> · {fmtTime(m.start)}–{fmtTime(m.end)}</span>
+                              <span className="block text-xs text-[var(--ss-faint)]">{m.reason}</span>
+                              <span className="block text-xs text-[var(--ss-muted)]">“{m.snippet}”</span>
+                            </span>
+                            <button className="btn-outline shrink-0" onClick={() => addMomentClip(m)} disabled={alreadyAdded}>{alreadyAdded ? 'In your clips' : 'Make a clip'}</button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+            {/* Auto-edit — one-click clean-up of the whole video. */}
+            {autoEditOn && (
+            <div className="mt-4 rounded-lg border border-[var(--ss-line)] p-4">
+              <h3 className="text-base font-semibold">Auto-edit</h3>
+              <p className="mt-1 text-sm text-[var(--ss-muted)]">Removes silences and filler words from the whole video and makes one edited version. Your original video stays untouched — preview the edited version, then keep it or discard it.</p>
+              {!autoEdit && (
+                <>
+                  <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
+                    <label className="flex items-center gap-2 text-sm">
+                      <input type="checkbox" className="h-4 w-4 accent-[var(--ss-accent)]" checked={autoSilence} onChange={(e) => { setAutoSilence(e.target.checked); setAutoPreview(null); }} />
+                      Remove silences
+                    </label>
+                    <label className="flex items-center gap-2 text-sm">
+                      <input type="checkbox" className="h-4 w-4 accent-[var(--ss-accent)]" checked={autoFillers} onChange={(e) => { setAutoFillers(e.target.checked); setAutoPreview(null); }} />
+                      Remove filler words
+                    </label>
+                    <select aria-label="Auto-edit strength" className="field !w-auto" value={autoStrength} onChange={(e) => { setAutoStrength(e.target.value); setAutoPreview(null); }}>
+                      <option value="gentle">Gentle</option>
+                      <option value="normal">Normal</option>
+                      <option value="strong">Strong</option>
+                    </select>
+                  </div>
+                  {autoPreview && autoPreview.removed_seconds > 0 && (
+                    <p role="status" className="mt-3 text-sm text-[var(--ss-muted)]">
+                      {autoPreview.original_seconds.toFixed(1)}s → {autoPreview.cleaned_seconds.toFixed(1)}s. {autoPreview.silence_seconds.toFixed(1)}s of silence and {autoPreview.filler_seconds.toFixed(1)}s of filler words would be removed.
+                      {autoPreview.filler_beta && ' Filler-word removal is limited for this language.'}
+                    </p>
+                  )}
+                  {autoPreview && autoPreview.removed_seconds <= 0 && (
+                    <p role="status" className="mt-3 text-sm text-[var(--ss-muted)]">{autoPreview.message || 'Nothing to remove — no silences or filler words were found in this video.'}</p>
+                  )}
+                  {autoPreview && autoPreview.warnings.map((w) => (
+                    <p key={w} className="mt-1 text-sm text-amber-300">{w}</p>
+                  ))}
+                  <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+                    <button className="btn-outline justify-center" onClick={startAutoEditPreview} disabled={busy || (!autoSilence && !autoFillers)}>Check what would be removed</button>
+                    <button className="btn-brand justify-center" onClick={startAutoEditJob} disabled={busy || (!autoSilence && !autoFillers)}>Create edited video</button>
+                  </div>
+                </>
+              )}
+              {autoJob && autoJob.status !== 'done' && autoJob.status !== 'failed' && (
+                <div className="mt-4"><LiveProgress jobId={autoJob.id} downloadHref={`/dashboard/projects/${project.id}`} /></div>
+              )}
+              {autoEdit && (
+                <div className="mt-3">
+                  {autoEditUrl && (
+                    <video src={autoEditUrl} controls preload="metadata" className="max-h-80 w-full rounded-lg bg-black" />
+                  )}
+                  <p className="mt-2 text-sm text-[var(--ss-muted)]">
+                    {autoEdit.original_seconds.toFixed(1)}s → {autoEdit.cleaned_seconds.toFixed(1)}s. {autoEdit.silence_seconds.toFixed(1)}s of silence and {autoEdit.filler_seconds.toFixed(1)}s of filler words removed.
+                    {autoEdit.status === 'preview' ? ' This is a preview — keep it or discard it.' : ' Kept as this project’s edited version.'}
+                  </p>
+                  {autoEdit.caption_font_status === 'unsupported' && autoEdit.caption_font_note && <p className="mt-1 text-sm text-amber-300">{autoEdit.caption_font_note}</p>}
+                  {autoEdit.warnings.map((w) => (
+                    <p key={w} className="mt-1 text-sm text-amber-300">{w}</p>
+                  ))}
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    {autoEdit.status === 'preview' && (
+                      <button className="btn-brand justify-center" onClick={acceptAutoEditVersion} disabled={busy}>Keep this edited version</button>
+                    )}
+                    <button className="btn-outline justify-center" onClick={() => downloadFile(autoEdit.video_url, safeName(`${project?.name || 'video'}-edited`, 'mp4'))} disabled={downloading !== null}>{downloading ? 'Downloading…' : 'Download video'}</button>
+                    <button className="btn-outline justify-center" onClick={() => downloadFile(autoEdit.srt_url, safeName(`${project?.name || 'video'}-edited`, 'srt'))} disabled={downloading !== null}>{downloading ? 'Downloading…' : 'Download subtitles'}</button>
+                    <button className="btn-outline justify-center" onClick={discardAutoEditVersion} disabled={busy}>Discard</button>
+                  </div>
+                </div>
+              )}
+              {autoLimit && <LimitErrorNotice detail={autoLimit} />}
+              {autoMessage && <p role="status" className="mt-2 text-sm text-[var(--ss-muted)]">{autoMessage}</p>}
+            </div>
+            )}
+            {/* Enhance speech — clearer speech for the whole video. */}
+            {enhanceOn && (
+            <div className="mt-4 rounded-lg border border-[var(--ss-line)] p-4">
+              <h3 className="text-base font-semibold">Enhance speech</h3>
+              <p className="mt-1 text-sm text-[var(--ss-muted)]">Makes the voice clearer across the whole video — background noise down, loudness evened out. Your original video stays untouched — preview the enhanced version, then keep it or discard it.</p>
+              {!projectEnhance && (
+                <>
+                  {projectEnhancePreview && (
+                    <p role="status" className="mt-3 text-sm text-[var(--ss-muted)]">
+                      {projectEnhancePreview.nothing_to_do ? projectEnhancePreview.message : (<>{projectEnhancePreview.message} Background noise is {projectEnhancePreview.noise_dbfs.toFixed(1)} dBFS, loudness is {projectEnhancePreview.loudness_lufs.toFixed(1)} LUFS.</>)}
+                    </p>
+                  )}
+                  {projectEnhancePreview && projectEnhancePreview.warnings.map((w) => (
+                    <p key={w} className="mt-1 text-sm text-amber-300">{w}</p>
+                  ))}
+                  <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+                    <button className="btn-outline justify-center" onClick={startProjectEnhancePreview} disabled={busy}>Check the audio</button>
+                    <button className="btn-brand justify-center" onClick={startProjectEnhanceJob} disabled={busy}>Create enhanced version</button>
+                  </div>
+                </>
+              )}
+              {projectEnhanceJob && projectEnhanceJob.status !== 'done' && projectEnhanceJob.status !== 'failed' && (
+                <div className="mt-4"><LiveProgress jobId={projectEnhanceJob.id} downloadHref={`/dashboard/projects/${project.id}`} /></div>
+              )}
+              {projectEnhance && (
+                <div className="mt-3">
+                  {projectEnhanceUrl && (
+                    <video src={projectEnhanceUrl} controls preload="metadata" className="max-h-80 w-full rounded-lg bg-black" />
+                  )}
+                  <p className="mt-2 text-sm text-[var(--ss-muted)]">
+                    Background noise {projectEnhance.noise_dbfs.toFixed(1)} → {projectEnhance.noise_after_dbfs.toFixed(1)} dBFS, loudness {projectEnhance.loudness_lufs.toFixed(1)} → {projectEnhance.loudness_after_lufs.toFixed(1)} LUFS.
+                    {projectEnhance.status === 'preview' ? ' This is a preview — keep it or discard it.' : ' Kept as this project’s enhanced version.'}
+                  </p>
+                  {projectEnhance.caption_font_status === 'unsupported' && projectEnhance.caption_font_note && <p className="mt-1 text-sm text-amber-300">{projectEnhance.caption_font_note}</p>}
+                  {projectEnhance.warnings.map((w) => (
+                    <p key={w} className="mt-1 text-sm text-amber-300">{w}</p>
+                  ))}
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    {projectEnhance.status === 'preview' && (
+                      <button className="btn-brand justify-center" onClick={acceptProjectEnhanceVersion} disabled={busy}>Keep this enhanced version</button>
+                    )}
+                    <button className="btn-outline justify-center" onClick={() => downloadFile(projectEnhance.video_url, safeName(`${project?.name || 'video'}-enhanced`, 'mp4'))} disabled={downloading !== null}>{downloading ? 'Downloading…' : 'Download video'}</button>
+                    <button className="btn-outline justify-center" onClick={discardProjectEnhanceVersion} disabled={busy}>Discard</button>
+                  </div>
+                </div>
+              )}
+              {projectEnhanceLimit && <LimitErrorNotice detail={projectEnhanceLimit} />}
+              {projectEnhanceMessage && <p role="status" className="mt-2 text-sm text-[var(--ss-muted)]">{projectEnhanceMessage}</p>}
+            </div>
+            )}
+            {/* Media library — free music, sound effects and motion
+                graphics for the whole video. Adding only saves to the
+                list; Apply builds ONE library version of the whole
+                video — preview it, then keep it or discard it. The
+                original video is never touched. */}
+            {mediaLibraryOn && (
+            <div className="mt-4 rounded-lg border border-[var(--ss-line)] p-4">
+              <MediaLibraryBox
+                scope="project"
+                scopeId={project.id}
+                durationSec={project.duration_sec ?? 0}
+                title={project.name || 'this video'}
+                flags={flags}
+              />
+            </div>
             )}
             <div className="mt-4 flex flex-col gap-2 sm:flex-row">
               <input type="number" min={0} step="0.5" value={customStart} onChange={(e) => setCustomStart(e.target.value)} placeholder="Start (seconds)" aria-label="Clip start in seconds" className="field flex-1" />
@@ -1121,7 +2132,7 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
         {analysisMessage && <p role="status" className="mt-3 rounded-lg border border-green-500/40 bg-green-500/10 p-3 text-sm text-green-300">{analysisMessage}</p>}
         <LimitErrorNotice detail={analysisLimit} />
         {analysisJob && analysisJob.status === 'failed' && (
-          <button className="btn-brand mt-4 justify-center" onClick={startAnalysis} disabled={busy}>Try analysis again</button>
+          <button className="btn-brand mt-4 justify-center" onClick={() => startAnalysis()} disabled={busy}>Try analysis again</button>
         )}
       </div>
 
@@ -1139,6 +2150,9 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
         <p className="mt-2 text-sm text-[var(--ss-muted)]">
           Current: <strong>{retentionLabel(project.retention_days)}</strong>
           {project.expires_at ? <> · auto-deletes on {new Date(project.expires_at).toLocaleDateString()}</> : ' · never auto-deletes'}
+          {(() => { const cd = expiryCountdown(project.expires_at); return !cd.permanent && !cd.expired ? (
+            <span className={cd.urgency === 'urgent' ? 'font-medium text-red-300' : cd.urgency === 'soon' ? 'font-medium text-amber-300' : ''}> · {cd.label}</span>
+          ) : null; })()}
         </p>
         <p className="mt-1 text-xs text-[var(--ss-faint)]">Permanent means no auto-delete — the files stay until you delete the project or your account. The nightly cleanup job only deletes expired, non-permanent files.</p>
         {plan && (
@@ -1158,9 +2172,12 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
 
       <div className="surface mt-4 p-6">
         <h2 className="section-title">Subtitles &amp; captions</h2>
-        <p className="mt-2 text-sm text-[var(--ss-muted)]">Pick a caption language — Telugu, Hindi, English, Tamil, Kannada, Marathi, Gujarati and many more. Captions burn into the video with that language&apos;s own font, so the script renders correctly and never turns into garbled boxes.</p>
+        <p className="mt-2 text-sm text-[var(--ss-muted)]">Pick a caption language — every language is supported, including regional languages. Captions burn into the video with a font for that language&apos;s script; if no font covers the language yet, the clip renders without burned-in captions and the transcript is still available to download.</p>
         <div className="mt-4">
           <CaptionLanguageSelector value={captionLang} onChange={setCaptionLang} />
+          <div className="mt-2">
+            <CaptionFontStatus code={captionLang} />
+          </div>
         </div>
         <label className="field-label mt-4" htmlFor="caption-text">Caption text</label>
         <textarea id="caption-text" className="field min-h-24" value={captionText} onChange={(e) => setCaptionText(e.target.value)} placeholder="Type or paste the caption text for this clip…" />
@@ -1185,11 +2202,23 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
               {plan?.watermark ? ' · watermark burned in' : ' · no watermark on your plan'}.
             </p>
             {project.quality && (
-              <div className="mt-3 rounded-lg border border-[var(--ss-ember)]/40 bg-brand-soft p-3 text-sm text-brand">
+              <div className="mt-3 rounded-lg border border-[var(--ss-accent)]/40 bg-brand-soft p-3 text-sm text-brand">
                 <p>Source: {project.quality.source_label ?? 'detecting…'} · Output: {project.quality.output_label} ({project.quality.output_width}×{project.quality.output_height}) — never upscaled beyond your source.</p>
                 <p className="mt-1">{project.quality.effective_minutes_text}.</p>
               </div>
             )}
+            <div className="mt-4 max-w-xs">
+              <label className="field-label" htmlFor="clip-animation">Clip movement</label>
+              <select id="clip-animation" className="field" value={animation} onChange={(e) => setAnimation(e.target.value)}>
+                <option value="none">Off — clips play as recorded</option>
+                <option value="zoom_in">Slow zoom in</option>
+                <option value="zoom_out">Slow zoom out</option>
+                <option value="pan_left">Pan left</option>
+                <option value="pan_right">Pan right</option>
+                <option value="punch_in">Punch in at the start</option>
+              </select>
+              <p className="mt-1 text-xs text-[var(--ss-faint)]">A gentle camera-style movement over the whole clip. Turn it off any time — off renders exactly as before.</p>
+            </div>
             <button
               className="btn-brand mt-4 justify-center disabled:opacity-50"
               onClick={startRender}
@@ -1205,9 +2234,13 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
         )}
         {clips.length > 0 && (
           <div className="mt-6 space-y-6">
+            {(() => { const cd = expiryCountdown(project.expires_at); return (cd.urgency === 'soon' || cd.urgency === 'urgent') ? (
+              <p role="alert" className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-200">These clips {cd.label.toLowerCase()} — download the ones you want to keep, or extend the retention period above, before they are automatically deleted.</p>
+            ) : null; })()}
             {/* Preview player — one big player for the selected clip. */}
             <div>
-              <h3 className="text-base font-semibold">Preview</h3>
+              <h3 className="text-base font-semibold">Preview your clips</h3>
+              <p className="mt-1 text-sm text-[var(--ss-muted)]">Tap any clip below to watch it here.</p>
               <div className="mt-3 flex flex-col gap-4 sm:flex-row">
                 {previewLoading ? (
                   <div className="flex h-80 w-44 shrink-0 items-center justify-center rounded-lg bg-black text-sm text-[var(--ss-muted)]">Loading preview…</div>
@@ -1215,6 +2248,7 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
                   <video
                     key={clips[previewIdx]?.id}
                     src={previewUrl || undefined}
+                    poster={clips[previewIdx] ? thumbUrls[clips[previewIdx].id] : undefined}
                     controls playsInline preload="metadata"
                     className="h-80 w-44 shrink-0 rounded-lg bg-black object-cover"
                   />
@@ -1222,8 +2256,13 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
                 <div className="min-w-0 flex-1">
                   <p className="font-medium">{clips[previewIdx]?.title}</p>
                   <p className="mt-1 text-sm text-[var(--ss-muted)]">
-                    Clip {previewIdx + 1} of {clips.length} · {clips[previewIdx]?.width}×{clips[previewIdx]?.height} · {clips[previewIdx]?.duration_sec}s · {clips[previewIdx] ? (clips[previewIdx].size_bytes / 1024).toFixed(0) : 0} KB · {clips[previewIdx]?.ratio_label} · captions {clips[previewIdx]?.caption_code}{clips[previewIdx]?.watermark_on ? ' · watermarked' : ''}{clips[previewIdx]?.trimmed ? ` · trimmed (was ${clips[previewIdx].trimmed_from?.start}s–${clips[previewIdx].trimmed_from?.end}s)` : ''}
+                    Clip {previewIdx + 1} of {clips.length} · {clips[previewIdx]?.width}×{clips[previewIdx]?.height} · {clips[previewIdx]?.duration_sec}s · {clips[previewIdx] ? (clips[previewIdx].size_bytes / 1024).toFixed(0) : 0} KB · {clips[previewIdx]?.ratio_label} · captions {clips[previewIdx]?.caption_code}{clips[previewIdx]?.watermark_on ? ' · watermarked' : ''}{clips[previewIdx]?.trimmed ? ` · trimmed (was ${clips[previewIdx].trimmed_from?.start}s–${clips[previewIdx].trimmed_from?.end}s)` : ''}{clips[previewIdx]?.animation && clips[previewIdx].animation !== 'none' ? ` · movement: ${CLIP_ANIMATION_LABELS[clips[previewIdx].animation] ?? clips[previewIdx].animation}` : ''}
                   </p>
+                  {clips[previewIdx] && (
+                    <div className="mt-1">
+                      <CaptionFontStatus status={clips[previewIdx].caption_font_status} note={clips[previewIdx].caption_font_note} fallback={clips[previewIdx].caption_fallback} />
+                    </div>
+                  )}
                   <div className="mt-3 flex gap-2">
                     <button className="btn-outline" onClick={() => selectPreview(previewIdx - 1)} disabled={previewIdx === 0 || busy}>← Previous</button>
                     <button className="btn-outline" onClick={() => selectPreview(previewIdx + 1)} disabled={previewIdx >= clips.length - 1 || busy}>Next →</button>
@@ -1238,19 +2277,29 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
               <h3 className="text-base font-semibold">Clips — tap to preview, arrows to reorder</h3>
               <ul className="mt-3 space-y-2">
                 {clips.map((c, i) => (
-                  <li key={c.id} className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 ${i === previewIdx ? 'border-[var(--ss-ember)]/60 bg-brand-soft' : 'border-[var(--ss-line)]'}`}>
+                  <li key={c.id} className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 ${i === previewIdx ? 'border-[var(--ss-accent)]/60 bg-brand-soft' : 'border-[var(--ss-line)]'}`}>
                     <input
                       type="checkbox"
-                      className="h-4 w-4 shrink-0 accent-[var(--ss-ember)]"
+                      className="h-4 w-4 shrink-0 accent-[var(--ss-accent)]"
                       checked={combineSelected.includes(c.id)}
                       onChange={() => toggleCombine(c.id)}
                       aria-label={`Select ${c.title} for combining`}
                     />
+                    {thumbUrls[c.id] ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img src={thumbUrls[c.id]} alt="" className="h-16 w-9 shrink-0 rounded object-cover" />
+                    ) : (
+                      <span className="h-16 w-9 shrink-0 rounded bg-[var(--ss-raised)]" aria-hidden />
+                    )}
                     <button className="min-w-0 flex-1 text-left" onClick={() => selectPreview(i)}>
                       <span className="block truncate text-sm font-medium">{i + 1}. {c.title}</span>
                       <span className="block text-xs text-[var(--ss-muted)]">{c.start}s–{c.end}s · {c.duration_sec}s · {c.ratio_label}{c.face_found ? ' · Face-centred' : ''}{c.caption_mode ? ` · captions: ${c.caption_mode}` : ''}{c.caption_language_fallback ? ` · captions in ${c.caption_code || 'English'} (detected language ${c.caption_language_fallback} not supported)` : ''}</span>
+                      <CaptionFontStatus status={c.caption_font_status} note={c.caption_font_note} fallback={c.caption_fallback} />
                       {viralityOn && (c.virality_score ?? c.score) != null && (
                         <span title="This is an AI estimate and does not guarantee views." className={`mt-1 inline-block cursor-help rounded-lg border px-2 py-0.5 text-xs font-semibold ${viralityBadgeClass(c.virality_score ?? c.score ?? 0)}`}>Virality {(c.virality_score ?? c.score)} · AI estimate</span>
+                      )}
+                      {c.emotion && (
+                        <span title={c.emotion_reason || undefined} className="ml-2 mt-1 inline-block cursor-help rounded-lg border border-[var(--ss-line)] bg-[var(--ss-raised)] px-2 py-0.5 text-xs font-semibold text-[var(--ss-faint)]">{EMOTION_LABELS[c.emotion] ?? 'Big moment'}</span>
                       )}
                     </button>
                     <span className="flex shrink-0 gap-1">
@@ -1261,6 +2310,56 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
                 ))}
               </ul>
             </div>
+
+            {/* Combine clips — join the picked clips into one video. */}
+            <div>
+              <h3 className="text-base font-semibold">Combine clips into one video</h3>
+              <p className="mt-1 text-sm text-[var(--ss-muted)]">Tick the boxes on the clips above (at least 2), give the combined video a name, and join them in list order — one MP4 with one subtitle file. Your clips stay exactly as they are.</p>
+              <div className="mt-3 flex flex-col gap-3 sm:flex-row">
+                <div className="flex-1">
+                  <label className="field-label" htmlFor="combine-title">Combined video title (optional)</label>
+                  <input id="combine-title" type="text" className="field" placeholder="e.g. Best moments" value={combineTitle} onChange={(e) => setCombineTitle(e.target.value)} />
+                </div>
+                <div className="flex-1">
+                  <label className="field-label" htmlFor="combine-transition">How clips join</label>
+                  <select id="combine-transition" className="field" value={combineTransition} onChange={(e) => setCombineTransition(e.target.value)}>
+                    <option value="cut">Cut — straight join</option>
+                    <option value="crossfade">Fade between clips</option>
+                    <option value="dip">Fade to black</option>
+                    <option value="slide">Slide</option>
+                  </select>
+                </div>
+                <button className="btn-brand justify-center sm:self-end" onClick={startCombine} disabled={busy || combineSelected.length < 2}>Combine {combineSelected.length} selected clip{combineSelected.length === 1 ? '' : 's'}</button>
+              </div>
+              {combineJob && combineJob.status !== 'done' && combineJob.status !== 'failed' && (
+                <div className="mt-4"><LiveProgress jobId={combineJob.id} downloadHref={`/dashboard/projects/${project.id}`} /></div>
+              )}
+              {combineMessage && <p role="status" className="mt-3 rounded-lg border border-green-500/40 bg-green-500/10 p-3 text-sm text-green-300">{combineMessage}</p>}
+            </div>
+
+            {/* Combined videos — watch and download what the combiner made. */}
+            {combined.length > 0 && (
+              <div>
+                <h3 className="text-base font-semibold">Combined videos</h3>
+                <div className="mt-3 space-y-3">
+                  {combined.map((v) => (
+                    <div key={v.id} className="rounded-lg border border-[var(--ss-line)] p-3">
+                      <div className="flex flex-col gap-3 sm:flex-row">
+                        <video key={v.id} src={combinedUrls[v.id]} poster={thumbUrls[v.id]} controls preload="metadata" className="h-44 w-28 shrink-0 rounded-lg bg-black object-cover" />
+                        <div className="min-w-0 flex-1">
+                          <p className="font-medium">{v.title}</p>
+                          <p className="mt-1 text-sm text-[var(--ss-muted)]">{v.duration_sec}s · {v.width}×{v.height} · {(v.size_bytes / 1024).toFixed(0)} KB · {v.clip_titles.join(' + ')}{v.transition && v.transition !== 'cut' ? ` · ${{ crossfade: 'Fade between clips', dip: 'Fade to black', slide: 'Slide' }[v.transition] ?? v.transition}` : ''}</p>
+                          <div className="mt-3 flex flex-wrap gap-3">
+                            <button className="btn-outline" onClick={() => downloadFile(v.video_url, safeName(v.title, 'mp4'))} disabled={downloading !== null}>{downloading ? 'Downloading…' : 'Download MP4'}</button>
+                            <button className="btn-outline" onClick={() => downloadFile(v.srt_url, safeName(v.title, 'srt'))} disabled={downloading !== null}>{downloading ? 'Downloading…' : 'Download SRT'}</button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Trim editor — re-renders the selected clip from the source. */}
             <div>
@@ -1291,11 +2390,11 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
               <p className="mt-1 text-sm text-[var(--ss-muted)]">Cut the pauses and the ums out of this clip — the captions are re-timed to match, and the original clip is kept so you can undo. Cleaning never charges processing minutes.</p>
               <div className="mt-3 flex flex-wrap items-center gap-4">
                 <label className="flex items-center gap-2 text-sm">
-                  <input type="checkbox" className="h-4 w-4 accent-[var(--ss-ember)]" checked={cleanSilence} onChange={(e) => { setCleanSilence(e.target.checked); setCleanPreview(null); }} />
+                  <input type="checkbox" className="h-4 w-4 accent-[var(--ss-accent)]" checked={cleanSilence} onChange={(e) => { setCleanSilence(e.target.checked); setCleanPreview(null); }} />
                   Remove silences
                 </label>
                 <label className="flex items-center gap-2 text-sm">
-                  <input type="checkbox" className="h-4 w-4 accent-[var(--ss-ember)]" checked={cleanFillers} onChange={(e) => { setCleanFillers(e.target.checked); setCleanPreview(null); }} />
+                  <input type="checkbox" className="h-4 w-4 accent-[var(--ss-accent)]" checked={cleanFillers} onChange={(e) => { setCleanFillers(e.target.checked); setCleanPreview(null); }} />
                   Remove filler words
                 </label>
                 <label className="flex items-center gap-2 text-sm">Strength
@@ -1330,11 +2429,49 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
             </div>
             )}
 
+            {/* Enhance speech — clearer speech for the selected clip. */}
+            {enhanceOn && clips.length > 0 && (
+            <div>
+              <h3 className="text-base font-semibold">Enhance speech — “{clips[previewIdx]?.title}”</h3>
+              <p className="mt-1 text-sm text-[var(--ss-muted)]">Make the voice clearer — background noise down, loudness evened out. The video is untouched and the captions stay exactly as they are. The enhanced clip is a new copy, and the original is kept so you can undo. Enhancement never charges processing minutes.</p>
+              <div className="mt-3 flex flex-wrap items-center gap-4">
+                <button className="btn-outline justify-center" onClick={startEnhancePreview} disabled={busy}>Check the audio</button>
+                <button className="btn-brand justify-center" onClick={startEnhance} disabled={busy}>Enhance speech</button>
+                {clips[previewIdx]?.enhanced && (
+                  <button className="btn-outline justify-center" onClick={undoEnhance} disabled={busy}>Undo — use original</button>
+                )}
+              </div>
+              {clips[previewIdx]?.enhanced && clips[previewIdx]?.enhancement && (
+                <p className="mt-2 text-xs text-[var(--ss-muted)]">This is the enhanced copy — background noise {clips[previewIdx]?.enhancement?.noise_before_dbfs?.toFixed(1) ?? '?'} → {clips[previewIdx]?.enhancement?.noise_after_dbfs?.toFixed(1) ?? '?'} dBFS, loudness {clips[previewIdx]?.enhancement?.loudness_before_lufs?.toFixed(1) ?? '?'} → {clips[previewIdx]?.enhancement?.loudness_after_lufs?.toFixed(1) ?? '?'} LUFS. Undo deletes this copy and brings the original back.</p>
+              )}
+              {enhancePreview && (
+                <div className="mt-3 rounded-lg border border-[var(--ss-line)] p-3 text-sm">
+                  {enhancePreview.nothing_to_do ? (
+                    <p>{enhancePreview.message}</p>
+                  ) : (
+                    <p>{enhancePreview.message} Background noise is {enhancePreview.noise_dbfs.toFixed(1)} dBFS, loudness is {enhancePreview.loudness_lufs.toFixed(1)} LUFS.</p>
+                  )}
+                  {enhancePreview.warnings.map((w, i) => (<p key={i} className="mt-1 text-xs text-amber-300">{w}</p>))}
+                </div>
+              )}
+              {enhanceJob && enhanceJob.status !== 'done' && enhanceJob.status !== 'failed' && (
+                <div className="mt-4"><LiveProgress jobId={enhanceJob.id} downloadHref={`/dashboard/projects/${project.id}`} /></div>
+              )}
+              {enhanceMessage && <p role="status" className="mt-3 rounded-lg border border-green-500/40 bg-green-500/10 p-3 text-sm text-green-300">{enhanceMessage}</p>}
+              <LimitErrorNotice detail={enhanceLimit} />
+            </div>
+            )}
+
             {/* Caption editor — style, live preview, edit lines, restyle. */}
             {wordCaptionsOn && clips.length > 0 && (
             <div>
               <h3 className="text-base font-semibold">Captions — “{clips[previewIdx]?.title}”</h3>
               <p className="mt-1 text-sm text-[var(--ss-muted)]">Animated word-highlight captions: the word being spoken lights up in the highlight colour while the rest of the line stays in the text colour. Edit the words and timing below, change the style, and re-render just this clip — the transcript is never re-run.</p>
+              {clips[previewIdx] && (
+                <div className="mt-1">
+                  <CaptionFontStatus status={clips[previewIdx].caption_font_status} note={clips[previewIdx].caption_font_note} fallback={clips[previewIdx].caption_fallback} />
+                </div>
+              )}
               {!captionEditorOpen ? (
                 <button className="btn-outline mt-3 justify-center" onClick={openCaptionEditor} disabled={busy}>Edit captions &amp; style</button>
               ) : (
@@ -1360,6 +2497,7 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
                           <label className="field-label" htmlFor="cap-animation">Animation</label>
                           <select id="cap-animation" className="field" value={captionStyle.animation} onChange={(e) => setCaptionStyle({ ...captionStyle, animation: e.target.value as CaptionStyle['animation'] })}>
                             <option value="word_highlight">Word highlight</option>
+                            <option value="fade_in">Fade in</option>
                             <option value="none">None (sentence captions)</option>
                           </select>
                         </div>
@@ -1387,14 +2525,28 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
                           <input id="cap-shadow" type="number" min={0} max={5} className="field" value={captionStyle.shadow} onChange={(e) => setCaptionStyle({ ...captionStyle, shadow: Number(e.target.value) || 0 })} />
                         </div>
                         <div className="flex items-end gap-2 pb-1">
-                          <input id="cap-box" type="checkbox" className="h-4 w-4 accent-[var(--ss-ember)]" checked={captionStyle.background_box} onChange={(e) => setCaptionStyle({ ...captionStyle, background_box: e.target.checked })} />
+                          <input id="cap-box" type="checkbox" className="h-4 w-4 accent-[var(--ss-accent)]" checked={captionStyle.background_box} onChange={(e) => setCaptionStyle({ ...captionStyle, background_box: e.target.checked })} />
                           <label htmlFor="cap-box" className="text-sm">Background box</label>
                         </div>
+                      </div>
+                      {/* Caption font — the renderer burns captions in with
+                          the caption language's font (no per-clip font
+                          slot). Admins change the language default here;
+                          everyone else previews only. */}
+                      <div className="mt-3">
+                        <CaptionFontPicker
+                          code={captionLang}
+                          currentFontFile={captionLangFontFile}
+                          mode={isAdmin ? 'admin' : 'preview'}
+                          onPreviewFont={setPreviewFont}
+                          onFontChanged={(updated) => setCaptionLangFontFile(updated.font_file)}
+                        />
                       </div>
                       {/* Live preview of the style. */}
                       <div className="mt-4 overflow-hidden rounded-lg bg-black">
                         <div className={`flex min-h-24 items-${captionStyle.position === 'top' ? 'start' : 'end'} justify-center p-4`}>
                           <p className="text-center text-lg font-bold leading-snug" style={{
+                            fontFamily: previewFont ? `'${captionPreviewFontFamily(previewFont.file)}', sans-serif` : undefined,
                             color: captionStyle.text_color,
                             textShadow: `${captionStyle.outline}px ${captionStyle.outline}px 0 #000, ${captionStyle.shadow}px ${captionStyle.shadow}px 2px rgba(0,0,0,0.8)`,
                             background: captionStyle.background_box ? 'rgba(0,0,0,0.55)' : 'transparent',
@@ -1443,61 +2595,96 @@ export default function ProjectPage({ params }: { params: { id: string } }) {
             </div>
             )}
 
-            {/* Combine clips — join the picked clips into one video. */}
+            {/* Smart reframe (Phase 4) — face tracking / manual crop /
+                two-person / fit-blur for the selected clip. Centre crop
+                stays the default; nothing changes unless the user saves
+                a framing and re-renders. */}
             <div>
-              <h3 className="text-base font-semibold">Combine clips into one video</h3>
-              <p className="mt-1 text-sm text-[var(--ss-muted)]">Tick the boxes on the clips above (at least 2), give the combined video a name, and join them in list order — one MP4 with one subtitle file. Your clips stay exactly as they are.</p>
-              <div className="mt-3 flex flex-col gap-3 sm:flex-row">
-                <div className="flex-1">
-                  <label className="field-label" htmlFor="combine-title">Combined video title (optional)</label>
-                  <input id="combine-title" type="text" className="field" placeholder="e.g. Best moments" value={combineTitle} onChange={(e) => setCombineTitle(e.target.value)} />
-                </div>
-                <button className="btn-brand justify-center sm:self-end" onClick={startCombine} disabled={busy || combineSelected.length < 2}>Combine {combineSelected.length} selected clip{combineSelected.length === 1 ? '' : 's'}</button>
-              </div>
-              {combineJob && combineJob.status !== 'done' && combineJob.status !== 'failed' && (
-                <div className="mt-4"><LiveProgress jobId={combineJob.id} downloadHref={`/dashboard/projects/${project.id}`} /></div>
-              )}
-              {combineMessage && <p role="status" className="mt-3 rounded-lg border border-green-500/40 bg-green-500/10 p-3 text-sm text-green-300">{combineMessage}</p>}
+              <ReframeEditor
+                clip={clips[previewIdx]}
+                sourceWidth={project.width}
+                sourceHeight={project.height}
+                plan={plan}
+                onReframed={async () => { const c = await fetchClips(id); setClips(c); }}
+              />
             </div>
 
-            {/* Combined videos — watch and download what the combiner made. */}
-            {combined.length > 0 && (
+            {/* Caption translation (Phase 5) — translate the selected
+                clip's captions into Hindi or Telugu. Nothing translates
+                without the user picking a language and pressing the
+                button; each translation is a separate track with its
+                own SRT download and an "AI translation" label. */}
+            <div>
+              <TranslationEditor
+                clip={clips[previewIdx]}
+                plan={plan}
+                flags={flags}
+                onTranslated={async () => { const c = await fetchClips(id); setClips(c); }}
+              />
+            </div>
+
+            {/* Stock B-roll (Phase 5) — cover short moments of the
+                selected clip with stock video. OFF by default per clip:
+                nothing is suggested or overlaid until the user turns it
+                on, picks an option per moment, and re-renders. */}
+            <div>
+              <BrollEditor
+                clip={clips[previewIdx]}
+                plan={plan}
+                flags={flags}
+                onBrollRendered={async () => { const c = await fetchClips(id); setClips(c); }}
+              />
+            </div>
+
+            {/* Media library — free music, sound effects and motion
+                graphics for the selected clip. Adding only saves to
+                the list; Apply renders a NEW clip and the original
+                stays in the list (Undo deletes the new copy). */}
+            {mediaLibraryOn && clips[previewIdx]?.status === 'done' && (
               <div>
-                <h3 className="text-base font-semibold">Combined videos</h3>
-                <div className="mt-3 space-y-3">
-                  {combined.map((v) => (
-                    <div key={v.id} className="rounded-lg border border-[var(--ss-line)] p-3">
-                      <div className="flex flex-col gap-3 sm:flex-row">
-                        <video key={v.id} src={combinedUrls[v.id]} controls preload="metadata" className="h-44 w-28 shrink-0 rounded-lg bg-black object-cover" />
-                        <div className="min-w-0 flex-1">
-                          <p className="font-medium">{v.title}</p>
-                          <p className="mt-1 text-sm text-[var(--ss-muted)]">{v.duration_sec}s · {v.width}×{v.height} · {(v.size_bytes / 1024).toFixed(0)} KB · {v.clip_titles.join(' + ')}</p>
-                          <div className="mt-3 flex flex-wrap gap-3">
-                            <button className="btn-outline" onClick={() => downloadFile(v.video_url, safeName(v.title, 'mp4'))} disabled={downloading !== null}>{downloading ? 'Downloading…' : 'Download MP4'}</button>
-                            <button className="btn-outline" onClick={() => downloadFile(v.srt_url, safeName(v.title, 'srt'))} disabled={downloading !== null}>{downloading ? 'Downloading…' : 'Download SRT'}</button>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
+                <MediaLibraryBox
+                  scope="clip"
+                  scopeId={clips[previewIdx].id}
+                  durationSec={clips[previewIdx].duration_sec}
+                  title={clips[previewIdx].title}
+                  flags={flags}
+                  onApplied={async () => { const c = await fetchClips(id); setClips(c); }}
+                />
               </div>
             )}
+
+            {/* Brand kit (Phase 6) — apply a saved template or preset
+                to the selected clip. Sets the caption style + colours
+                in the caption editor above; the logo, intro and outro
+                are applied by the server when the clip renders. */}
+            <div>
+              <BrandKitClipApply onApply={applyBrandTemplate} />
+            </div>
 
             {/* Download centre — everything, or one clip at a time. */}
             <div>
               <h3 className="text-base font-semibold">Download centre</h3>
               <div className="mt-3 flex flex-wrap gap-3">
                 <button className="btn-brand" onClick={() => downloadFile(`/api/projects/${project.id}/download-all`, 'shortsage-clips.zip')} disabled={downloading !== null}>{downloading ? 'Downloading…' : 'Download all clips (ZIP)'}</button>
+                <button className="btn-outline" onClick={() => downloadFile(`/api/projects/${project.id}/export-xml`, safeName(project.name || 'shortsage-project', 'fcpxml'))} disabled={downloading !== null}>{downloading ? 'Downloading…' : 'Export XML'}</button>
               </div>
-              <p className="mt-2 text-xs text-[var(--ss-faint)]">The ZIP holds every rendered clip (MP4 + SRT each), in the order above. Or download one clip:</p>
+              <p className="mt-2 text-xs text-[var(--ss-faint)]">The ZIP holds every rendered clip (MP4 + SRT each) and the timeline XML, in the order above. Or download one clip:</p>
+              <p className="mt-2 text-xs text-[var(--ss-faint)]">The XML opens the clips as a timeline in Final Cut Pro, DaVinci Resolve or Premiere Pro — open it from the same folder as the clip files.</p>
               <p className="mt-2 text-xs text-[var(--ss-faint)]">Publishing uploads only the clip you choose, to the account you connected, when you press the button — ShortSage never posts anything on your behalf without that press. YouTube uploads are private by default; TikTok uploads are Only me by default.</p>
               {publishMessage && <p role="status" className="mt-3 rounded-lg border border-green-500/40 bg-green-500/10 p-3 text-sm text-green-300">{publishMessage}</p>}
               <div className="mt-3 space-y-2">
                 {clips.map((c) => (
                   <div key={c.id} className="rounded-lg border border-[var(--ss-line)] px-3 py-2">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-sm">{c.title} · {(c.size_bytes / 1024).toFixed(0)} KB</span>
+                      <span className="flex items-center gap-2 text-sm">
+                        {thumbUrls[c.id] ? (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img src={thumbUrls[c.id]} alt="" className="h-16 w-9 shrink-0 rounded object-cover" />
+                        ) : (
+                          <span className="h-16 w-9 shrink-0 rounded bg-[var(--ss-raised)]" aria-hidden />
+                        )}
+                        {c.title} · {(c.size_bytes / 1024).toFixed(0)} KB
+                      </span>
                       <span className="flex gap-3">
                         <button className="btn-outline" onClick={() => downloadFile(c.video_url, safeName(c.title, 'mp4'))} disabled={downloading !== null}>{downloading ? 'Downloading…' : 'Download MP4'}</button>
                         <button className="btn-outline" onClick={() => downloadFile(c.srt_url, safeName(c.title, 'srt'))} disabled={downloading !== null}>{downloading ? 'Downloading…' : 'Download SRT'}</button>

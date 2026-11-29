@@ -175,7 +175,7 @@ export default function AdminAiSettings() {
   return (
     <AdminShell active="ai" title="AI highlights">
       <p className="mt-2 text-[var(--ss-muted)]">
-        How ShortSage picks highlight clips. Primary: Gemini ({settings?.model ?? 'gemini-2.5-flash'}). If Gemini is rate-limited, the app switches to the free OpenRouter fallback, then to your custom providers in the order below — it never retries the same provider. If no AI answers, an on-device rule still picks clips, and the page says so plainly.
+        How ShortSage picks highlight clips. Primary: Gemini ({settings?.model ?? 'gemini-3.5-flash-lite'}). If Gemini is rate-limited, the app switches to the free OpenRouter fallback, then to your custom providers in the order below — it never retries the same provider. If no AI answers, an on-device rule still picks clips, and the page says so plainly.
       </p>
 
       {error && <p role="alert" className="mt-6 rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-300">{error}</p>}
@@ -202,7 +202,7 @@ export default function AdminAiSettings() {
               <strong className="text-[var(--ss-text)]">{settings.custom_providers > 0 ? `${settings.custom_providers} enabled` : 'None added'}</strong>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <span aria-hidden="true" className="h-2.5 w-2.5 rounded-full bg-[var(--ss-ember)]" />
+              <span aria-hidden="true" className="h-2.5 w-2.5 rounded-full bg-[var(--ss-accent)]" />
               <span className="text-[var(--ss-text)]">Model:</span>
               <span className="font-mono text-xs text-[var(--ss-text)]">{settings.model}</span>
             </div>
@@ -248,6 +248,7 @@ export default function AdminAiSettings() {
               <label className="label" htmlFor="ai-cap-animation">Animation</label>
               <select id="ai-cap-animation" className="input" value={captionStyle.animation} onChange={(e) => setCaptionStyle({ ...captionStyle, animation: e.target.value as CaptionStyle['animation'] })}>
                 <option value="word_highlight">Word highlight</option>
+                <option value="fade_in">Fade in</option>
                 <option value="none">None (sentence captions)</option>
               </select>
             </div>
@@ -267,7 +268,7 @@ export default function AdminAiSettings() {
               </select>
             </div>
             <div className="flex items-end gap-2 pb-1">
-              <input id="ai-cap-box" type="checkbox" className="h-4 w-4 accent-[var(--ss-ember)]" checked={captionStyle.background_box} onChange={(e) => setCaptionStyle({ ...captionStyle, background_box: e.target.checked })} />
+              <input id="ai-cap-box" type="checkbox" className="h-4 w-4 accent-[var(--ss-accent)]" checked={captionStyle.background_box} onChange={(e) => setCaptionStyle({ ...captionStyle, background_box: e.target.checked })} />
               <label htmlFor="ai-cap-box" className="text-sm">Background box</label>
             </div>
           </div>

@@ -1,0 +1,35 @@
+[Unit]
+Description=ShortSage backend API
+After=network.target
+Wants=network.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=@SERVICE_USER@
+WorkingDirectory=@DEPLOY_ROOT@/current/backend
+EnvironmentFile=-@DEPLOY_ROOT@/shared/backend.env
+@PROXY_ENV@
+Environment="SHORTSAGE_DATA_DIR=@DEPLOY_ROOT@/data"
+Environment="SHORTSAGE_VERSIONS_DATA_DIR=@DEPLOY_ROOT@/data"
+Environment="SHORTSAGE_NOTIFICATIONS_DATA_DIR=@DEPLOY_ROOT@/data"
+Environment="SHORTSAGE_MAINTENANCE_DATA_DIR=@DEPLOY_ROOT@/data"
+Environment="SHORTSAGE_ADMIN_DATA_DIR=@DEPLOY_ROOT@/data"
+Environment="SHORTSAGE_DEPLOY_ROOT=@DEPLOY_ROOT@"
+# The unit names, so any process the backend spawns (notably the
+# admin-API rollback, which runs rollback.sh detached) restarts the
+# SAME units instead of falling back to the pidfile path. Without
+# these, a rollback spawned from the API finds no
+# `shortsage-backend` unit and takes the pidfile path.
+Environment="SHORTSAGE_BACKEND_UNIT=@UNIT_PREFIX@-backend"
+Environment="SHORTSAGE_FRONTEND_UNIT=@UNIT_PREFIX@-frontend"
+Environment="SHORTSAGE_SERVICE_MANAGER=systemd"
+Environment="SHORTSAGE_BACKEND_PORT=@BACKEND_PORT@"
+Environment="SHORTSAGE_FRONTEND_PORT=@FRONTEND_PORT@"
+ExecStart=@DEPLOY_ROOT@/current/backend/.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port @BACKEND_PORT@
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

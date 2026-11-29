@@ -115,7 +115,14 @@ def main() -> int:
     tmpdir = tempfile.mkdtemp(prefix="rate_limits_admin_")
     env = dict(os.environ, ADMIN_TOKEN="test123", PYTHONUNBUFFERED="1",
                SHORTSAGE_ADMIN_DATA_DIR=tmpdir,
-               SHORTSAGE_ADMIN_CREDENTIALS_JSON=_admin_credential_json())
+               SHORTSAGE_ADMIN_CREDENTIALS_JSON=_admin_credential_json(),
+               # Hermetic email + auth-methods stores (2026-11-26):
+               # without these the test server reads the LIVE
+               # backend/data smtp_secret.json + SMTP settings and the
+               # resend check's first 3 calls return 200 (a real SMTP
+               # send attempt) instead of the expected 501.
+               SHORTSAGE_EMAIL_DATA_DIR=tmpdir,
+               SHORTSAGE_AUTH_METHODS_DATA_DIR=tmpdir)
     proc = subprocess.Popen(
         [str(ROOT / ".venv" / "bin" / "python"), "-m", "uvicorn", "app.main:app",
          "--port", "8123", "--log-level", "warning"],
@@ -277,15 +284,36 @@ def main() -> int:
         check("429 carries X-RateLimit-Limit: 60", headers.get("x-ratelimit-limit") == "60",
               str(headers.get("x-ratelimit-limit")))
 
-        # --- 9. General API per plan: Creator 120/min ---
-        print("9. General API burst, Creator 120/min")
+        # --- 9. Forged plan header is IGNORED (2026-11-27 fix) ---
+        # The general rule's limit comes from the server-owned
+        # subscription of the VERIFIED identity — never from the
+        # X-Plan-Slug header. With no Bearer token there is no
+        # verified identity, so even X-Plan-Slug: creator/enterprise
+        # gets the anonymous Starter 60/min. (Per-plan limits via a
+        # real Bearer token are proven in
+        # test_rate_limit_plan_resolution.py.)
+        print("9. Forged X-Plan-Slug header ignored")
         admin_reset()
         ip = "203.0.113.18"
         headers = {"X-Forwarded-For": ip, "X-Plan-Slug": "creator"}
-        statuses = [req("GET", "/api/plans", headers=headers)[0] for _ in range(121)]
-        check("first 120 Creator plans reads -> 200", all(s == 200 for s in statuses[:120]),
-              f"non-200 in first 120: {[s for s in statuses[:120] if s != 200][:3]}")
-        check("121st Creator plans read -> 429", statuses[120] == 429, str(statuses[120]))
+        statuses = [req("GET", "/api/plans", headers=headers)[0] for _ in range(61)]
+        check("forged creator header: first 60 plans reads -> 200",
+              all(s == 200 for s in statuses[:60]),
+              f"non-200 in first 60: {[s for s in statuses[:60] if s != 200][:3]}")
+        status, headers_out, _ = req("GET", "/api/plans", headers=headers)
+        check("forged creator header: 61st plans read -> 429", status == 429, f"got {status}")
+        check("forged creator header: 429 carries X-RateLimit-Limit: 60",
+              headers_out.get("x-ratelimit-limit") == "60", str(headers_out.get("x-ratelimit-limit")))
+        ip2 = "203.0.113.181"
+        headers2 = {"X-Forwarded-For": ip2, "X-Plan-Slug": "enterprise",
+                    "X-User-Email": "someone-else@example.com"}
+        statuses2 = [req("GET", "/api/plans", headers=headers2)[0] for _ in range(61)]
+        check("forged enterprise header + foreign email: first 60 -> 200",
+              all(s == 200 for s in statuses2[:60]),
+              f"non-200 in first 60: {[s for s in statuses2[:60] if s != 200][:3]}")
+        status2, _, _ = req("GET", "/api/plans", headers=headers2)
+        check("forged enterprise header + foreign email: 61st -> 429",
+              status2 == 429, f"got {status2}")
 
         # --- 10. Admin PATCH changes a limit and it takes effect ---
         print("10. Admin PATCH changes login limit to 2")

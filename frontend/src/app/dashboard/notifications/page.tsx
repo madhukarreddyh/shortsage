@@ -72,20 +72,20 @@ export default function NotificationsPage() {
       ) : (
         <ul className="mt-6 space-y-3">
           {items.map((item) => (
-            <li key={item.id} className={`card ${item.read ? '' : 'border-violet-500/50 bg-violet-500/5'}`}>
+            <li key={item.id} className={`card ${item.read ? '' : 'border-brand bg-brand-soft'}`}>
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="rounded-full bg-white/10 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-zinc-300">
                       {TYPE_LABELS[item.type] ?? item.type}
                     </span>
-                    {!item.read && <span className="rounded-full bg-violet-600 px-2 py-0.5 text-[11px] font-semibold text-white">New</span>}
+                    {!item.read && <span className="rounded-full bg-[var(--ss-accent)] px-2 py-0.5 text-[11px] font-semibold text-black">New</span>}
                     <span className="text-xs text-zinc-500">{new Date(item.created_at).toLocaleString()}</span>
                   </div>
                   <p className="mt-2 font-semibold text-white">{item.title}</p>
                   <p className="mt-1 text-sm text-zinc-300">{item.body}</p>
                   {item.link && (
-                    <Link href={item.link} onClick={() => handleRead(item)} className="mt-2 inline-block text-sm font-semibold text-violet-400 hover:text-violet-300">
+                    <Link href={item.link} onClick={() => handleRead(item)} className="mt-2 inline-block text-sm font-semibold text-brand hover:text-brand">
                       Open →
                     </Link>
                   )}

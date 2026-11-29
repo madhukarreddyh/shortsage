@@ -28,6 +28,17 @@ class RegisterRequest(BaseModel):
     # Required by the backend ONLY when Turnstile is configured;
     # otherwise ignored (no bot check exists until keys are set).
     turnstile_token: str | None = None
+    # Device fingerprint (frontend-computed, optional): the PRIMARY
+    # device identifier — it survives clearing cookies/localStorage,
+    # where the X-Device-Id header does not. Only its SHA-256 hash is
+    # ever stored (devices.py). One account per fingerprint, same rule
+    # as the device ID.
+    device_fingerprint: str | None = None
+    # Phone number for signup (E.164 or local). Only used when the
+    # phone_verification flag is ON: then it must already be OTP-
+    # verified (send-otp -> verify-otp) before register succeeds.
+    # When the flag is OFF it is ignored.
+    phone: str | None = None
 
 
 class LoginRequest(BaseModel):
@@ -36,6 +47,9 @@ class LoginRequest(BaseModel):
     # Cloudflare Turnstile token — required only when Turnstile is
     # configured (see RegisterRequest).
     turnstile_token: str | None = None
+    # Device fingerprint (see RegisterRequest): accepted on login too,
+    # enforced with the same one-account-per-fingerprint rule.
+    device_fingerprint: str | None = None
 
 
 class PasswordStrengthRequest(BaseModel):
@@ -63,6 +77,7 @@ class AdminLoginRequest(BaseModel):
     Not the user sign-in — the admin is a single operator account."""
     email: EmailStr
     password: str = Field(..., min_length=1, max_length=128)
+    totp_code: str | None = None
 
 
 class AdminLoginResponse(BaseModel):
@@ -121,6 +136,37 @@ class ForgotPasswordResponse(BaseModel):
 
 class GoogleAuthRequest(BaseModel):
     id_token: str | None = None
+    # Device fingerprint (see RegisterRequest): accepted on Google
+    # sign-in too, enforced with the same one-account rule.
+    device_fingerprint: str | None = None
+
+
+class PhoneSendOtpRequest(BaseModel):
+    """POST /api/auth/phone/send-otp: request a 6-digit SMS OTP."""
+    phone: str = Field(..., min_length=7, max_length=20)
+
+
+class PhoneVerifyOtpRequest(BaseModel):
+    """POST /api/auth/phone/verify-otp: verify a 6-digit SMS OTP."""
+    phone: str = Field(..., min_length=7, max_length=20)
+    otp: str = Field(..., min_length=6, max_length=6)
+
+
+class PhoneSettingsUpdate(BaseModel):
+    """PATCH /api/admin/phone-verification/settings. All optional;
+    only the fields sent change. Credentials are encrypted at rest
+    and are NEVER returned by the GET."""
+    provider: str | None = None  # "twilio" | "msg91" | "mock"
+    twilio_sid: str | None = None
+    twilio_token: str | None = None
+    twilio_from: str | None = None
+    msg91_auth_key: str | None = None
+    msg91_sender: str | None = None
+
+
+class PhoneTestSendRequest(BaseModel):
+    """POST /api/admin/phone-verification/test-send: admin-only test SMS."""
+    phone: str = Field(..., min_length=7, max_length=20)
 
 
 class RefreshRequest(BaseModel):
@@ -151,6 +197,9 @@ class CreateProjectRequest(BaseModel):
     # Null = Permanent; omit (default) = plan default retention.
     retention_days: int | None = Field(default=None, ge=1, le=365)
     retention_set: bool = False
+    # Phase 7: the team workspace the project belongs to. Omitted =
+    # the caller's personal workspace (or none, pre-migration).
+    workspace_id: str | None = None
 
 
 class UpdateProjectRequest(BaseModel):
@@ -247,6 +296,19 @@ class HighlightsUpdateRequest(BaseModel):
     selected: list[HighlightClip] = Field(default_factory=list, max_length=20)
 
 
+class MomentSearchRequest(BaseModel):
+    """Prompt-to-clip: a moment or topic in plain words."""
+    prompt: str = Field(default="", max_length=200)
+
+
+class RecipeApplyRequest(BaseModel):
+    """Recipes: apply a one-tap preset to a project. The slug is
+    validated against the server's recipe list — an unknown slug
+    is a 422. The server stores the recipe's settings on the
+    project; the client never sends settings itself."""
+    recipe: str = Field(default="")
+
+
 class AiSettingsUpdate(BaseModel):
     """Admin stores AI provider keys. Each key is write-only — no GET
     ever returns it. `api_key` is the primary provider;
@@ -308,6 +370,7 @@ class RenderRequest(BaseModel):
     clip_titles: list[str] | None = Field(default=None, max_length=20)
     caption_only: bool = False
     crop_only: bool = False
+    animation: str | None = Field(default=None, max_length=20)  # Opus-style: clip animation (none/zoom_in/zoom_out/pan_left/pan_right/punch_in)
 
 
 class ClipDurationRequest(BaseModel):
@@ -332,9 +395,12 @@ class ReorderClipsRequest(BaseModel):
 
 class CombineClipsRequest(BaseModel):
     """Combine rendered clips into ONE video, in the given order.
-    At least 2 clips, at most 20, each exactly once."""
+    At least 2 clips, at most 20, each exactly once. ``transition``
+    (Opus-style features): how one clip flows into the next —
+    cut (hard join, the old behaviour), crossfade, dip or slide."""
     clip_ids: list[str] = Field(..., min_length=1, max_length=20)
     title: str | None = Field(default=None, max_length=120)
+    transition: str | None = Field(default=None, max_length=20)
 
 
 class CombinedVideo(BaseModel):
@@ -416,6 +482,21 @@ class CleanClipRequest(BaseModel):
     remove_silence: bool = False
     remove_fillers: bool = False
     strength: str = Field(default="normal", max_length=20)
+
+
+class LibraryItemRequest(BaseModel):
+    """Add one library item (music, sound effect or motion graphic)
+    to a clip or a project. Music: item_id only (+ volume). SFX:
+    item_id + start_sec (+ volume). Overlay: style for a built-in
+    graphic or item_id for a stock animation (+ position, start_sec,
+    duration_sec)."""
+    kind: str = Field(default="", max_length=20)
+    item_id: str | None = Field(default=None, max_length=120)
+    style: str | None = Field(default=None, max_length=40)
+    position: str | None = Field(default=None, max_length=20)
+    start_sec: float | None = None
+    duration_sec: float | None = None
+    volume: float | None = None
 
 
 class FillerWordsUpdate(BaseModel):
@@ -651,6 +732,46 @@ class AutoBanSettingsUpdate(BaseModel):
     anti-cheat blocks an email identity gets before it auto-bans.
     1–10; anything else is a 422."""
     auto_ban_after_blocks: int = Field(..., ge=1, le=10)
+
+
+class AnticheatSettingsUpdate(BaseModel):
+    """Admin sets the anti-cheat thresholds (redesign 2026-11-27).
+    Changing them needs confirmation (confirm=true). The ban limit
+    rejects values below 2 — it is the number of temporary actor
+    blocks in 30 days that flags the actor for a MANUAL ban review,
+    never an automatic ban. Optional ban_cache_ttl_seconds
+    (durable W6): the ban-cache TTL, 15–30s; omitted = leave
+    unchanged."""
+    flag_points: int | None = Field(default=None, ge=1)
+    block_points: int | None = Field(default=None, ge=1)
+    block_hours: int | None = Field(default=None, ge=1, le=24)
+    ban_limit: int | None = Field(default=None, ge=2, le=10)
+    ban_cache_ttl_seconds: int | None = Field(default=None, ge=15, le=30)
+    confirm: bool = False
+
+
+class AnticheatEmailRequest(BaseModel):
+    """Admin action on one account (unlock / unban)."""
+    email: EmailStr
+
+
+class AnticheatSuspendRequest(BaseModel):
+    """Admin suspends an account pending review. Reason required."""
+    email: EmailStr
+    reason: str = Field(..., min_length=1, max_length=500)
+    evidence: str | None = Field(default=None, max_length=1000)
+
+
+class AnticheatDecideSuspensionRequest(BaseModel):
+    """Admin decides a pending suspension: lift or confirm."""
+    suspension_id: int
+    decision: str = Field(..., min_length=1, max_length=10)
+
+
+class AnticheatBanRequest(BaseModel):
+    """Admin bans an account. Reason required."""
+    email: EmailStr
+    reason: str = Field(..., min_length=1, max_length=500)
 
 
 class FlagsUpdateRequest(BaseModel):

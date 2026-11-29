@@ -7,7 +7,10 @@ public so the UI can do that without an admin token).
 
 Storage: ``backend/data/feature_flags.json`` (env override
 ``SHORTSAGE_FLAGS_DATA_DIR`` — the None-aware form). All flags
-default ON. Only an admin can flip them (PATCH /api/admin/flags).
+default ON — EXCEPT ``phone_verification``, which defaults OFF
+(the phone-OTP gate must be opt-in: an admin enables it only once
+an SMS provider is configured). Only an admin can flip them
+(PATCH /api/admin/flags).
 """
 import json
 import os
@@ -19,9 +22,15 @@ DATA_DIR = Path(_DATA_DIR_ENV) if _DATA_DIR_ENV else Path(__file__).resolve().pa
 STORE_PATH = DATA_DIR / "feature_flags.json"
 
 FLAGS = ("uploads", "analysis", "rendering", "publishing", "signups",
-         "virality", "word_captions", "clip_cleaning", "youtube_autopost",
+         "virality", "word_captions", "clip_cleaning", "auto_edit", "speech_enhancement", "youtube_autopost",
          "instagram_autopost", "facebook_autopost", "tiktok_autopost",
-         "scheduler")
+         "scheduler", "translation", "broll", "media_library", "phone_verification",
+         "public_api_enabled", "pro_wait")
+
+# Per-flag defaults. Everything defaults ON except phone_verification:
+# the phone-OTP signup gate is OFF until an admin configures an SMS
+# provider and flips it on (see phone_verification.py).
+FLAG_DEFAULTS = {"phone_verification": False, "public_api_enabled": False}
 
 FLAG_MESSAGES = {
     "uploads": "Uploads are temporarily turned off by the admin. Try again later.",
@@ -32,14 +41,27 @@ FLAG_MESSAGES = {
     "virality": "Virality scores are temporarily turned off by the admin.",
     "word_captions": "Animated word-highlight captions are temporarily turned off by the admin.",
     "clip_cleaning": "Clip cleaning (silence and filler removal) is temporarily turned off by the admin.",
+    "auto_edit": "Auto-edit (whole-video silence and filler removal) is temporarily turned off by the admin.",
+    "speech_enhancement": "Speech enhancement is temporarily turned off by the admin.",
     "youtube_autopost": "YouTube auto-post is temporarily turned off by the admin.",
     "instagram_autopost": "Instagram auto-post is temporarily turned off by the admin.",
     "facebook_autopost": "Facebook auto-post is temporarily turned off by the admin.",
     "tiktok_autopost": "TikTok auto-post is temporarily turned off by the admin.",
     "scheduler": "Scheduling posts is temporarily turned off by the admin.",
+    "translation": "Caption translation is temporarily turned off by the admin.",
+    "broll": "Stock B-roll is temporarily turned off by the admin.",
+    "media_library": "The media library (music, sound effects and motion graphics) is temporarily turned off by the admin.",
+    "phone_verification": "Phone verification is turned off by the admin.",
+    "public_api_enabled": "The Public API is turned off by the admin.",
+    "pro_wait": "Waiting for ShortSage Pro is temporarily turned off by the admin.",
 }
 
 _LOCK = threading.RLock()
+
+
+def _default(name: str) -> bool:
+    """The default for a flag that has never been set explicitly."""
+    return FLAG_DEFAULTS.get(name, True)
 
 
 def _load() -> dict:
@@ -48,22 +70,23 @@ def _load() -> dict:
             with open(STORE_PATH, encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict) and isinstance(data.get("flags"), dict):
-                return {name: bool(data["flags"].get(name, True)) for name in FLAGS}
+                return {name: bool(data["flags"].get(name, _default(name))) for name in FLAGS}
         except (json.JSONDecodeError, OSError):
             pass
-    return {name: True for name in FLAGS}
+    return {name: _default(name) for name in FLAGS}
 
 
 def _save(flags: dict) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     tmp = STORE_PATH.with_suffix(".tmp")
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"flags": {name: bool(flags.get(name, True)) for name in FLAGS}}, f, indent=2)
+        json.dump({"flags": {name: bool(flags.get(name, _default(name))) for name in FLAGS}}, f, indent=2)
     os.replace(tmp, STORE_PATH)
 
 
 def all_flags() -> dict:
-    """Current flags (missing keys default ON)."""
+    """Current flags (missing keys default ON, except
+    phone_verification which defaults OFF)."""
     with _LOCK:
         return _load()
 
@@ -72,7 +95,7 @@ def is_enabled(name: str) -> bool:
     if name not in FLAGS:
         raise ValueError(f"Unknown feature flag: {name}.")
     with _LOCK:
-        return bool(_load().get(name, True))
+        return bool(_load().get(name, _default(name)))
 
 
 def set_flags(patch: dict) -> dict:

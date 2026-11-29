@@ -252,10 +252,13 @@ def wait_job(job_id, want="done", timeout=300):
     return {}
 
 
-def wait_project_ready(pid, timeout=180):
+def wait_project_ready(pid, timeout=180, user=None):
+    # Poll as the project OWNER: GET /api/projects/{id} is owner-only
+    # (another user gets 403), so polling as the default user can
+    # never see another user's project become ready.
     t0 = time.time()
     while time.time() - t0 < timeout:
-        code, body = req("GET", f"/api/projects/{pid}")
+        code, body = req("GET", f"/api/projects/{pid}", user=user)
         if body.get("status") == "ready":
             return True
         time.sleep(2)
@@ -655,10 +658,17 @@ def main():
             pid = (up.get("project") or {}).get("id") or ""
             if not pid:
                 return None, {}, False
-            check(f"live-{tag}-project-ready", wait_project_ready(pid), pid)
+            check(f"live-{tag}-project-ready", wait_project_ready(pid, user=user), pid)
             job = {}
             for attempt in (1, 2):
-                code, an = req("POST", f"/api/projects/{pid}/analyze", body={}, user=user)
+                # Standard quality on purpose: paid users default to
+                # Pro, and Pro pauses as waiting_for_pro when no key
+                # is configured in this isolated env — the job would
+                # never finish and each attempt would burn the full
+                # 420s wait. This suite tests the scheduler, not
+                # transcription quality, so it asks for Standard.
+                code, an = req("POST", f"/api/projects/{pid}/analyze",
+                               body={"transcription_quality": "standard"}, user=user)
                 check(f"live-{tag}-analyze-202", code in (200, 202), f"{code} {json.dumps(an)[:200]}")
                 analyze_job_id = (an.get("job") or {}).get("id", "")
                 job = wait_job(analyze_job_id, want="done", timeout=420) if analyze_job_id else {}
@@ -1531,6 +1541,17 @@ def main():
             if (job_now.get("attempts") or 0) >= 1:
                 seen_attempt = True
                 break
+        # The worker may still be mid-upload when first seen ("uploading"
+        # is a legitimate transient state): wait for the attempt to settle
+        # to queued/failed before asserting. (2026-11-27 full regression:
+        # the old check raced the upload and failed on status "uploading".)
+        if seen_attempt and job_now.get("status") == "uploading":
+            for _ in range(6):
+                time.sleep(3)
+                code, cur = req("GET", f"/api/publish/jobs/{due_id}", user=CREATOR)
+                job_now = cur.get("job") or {}
+                if job_now.get("status") in ("queued", "failed", "published"):
+                    break
         check("worker-due-ran-on-its-own",
               seen_attempt and (job_now.get("status") in ("queued", "failed")),
               json.dumps(job_now)[:300])

@@ -119,7 +119,7 @@ export default function AdminCredits() {
               {shown.map((r) => (
                 <tr key={`${r.user_id}-${r.week_start}`} className="border-t border-[var(--ss-line)]">
                   <td className="py-2 pr-3">
-                    <button type="button" className="font-semibold text-[var(--ss-ember)] hover:underline" onClick={() => setEmail(r.user_id)}>{r.user_id}</button>
+                    <button type="button" className="font-semibold text-[var(--ss-accent-text)] hover:underline" onClick={() => setEmail(r.user_id)}>{r.user_id}</button>
                   </td>
                   <td className="py-2 pr-3">{r.week_start}</td>
                   <td className="py-2 pr-3 tabular-nums">{r.minutes_used}</td>

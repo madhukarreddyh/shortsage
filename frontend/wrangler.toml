@@ -1,0 +1,9 @@
+# Cloudflare Pages (next-on-pages) config for the ShortSage frontend.
+# The Next.js middleware + Edge Runtime routes use Node.js APIs
+# (AsyncLocalStorage via async_hooks, from Next's request context),
+# which Cloudflare Workers only provide under the nodejs_compat flag.
+# Without it the adapter build fails with: Could not resolve
+# "async_hooks". Vercel ignores this file.
+name = "shortsage-frontend"
+compatibility_date = "2025-01-01"
+compatibility_flags = ["nodejs_compat"]
