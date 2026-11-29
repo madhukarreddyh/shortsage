@@ -119,7 +119,7 @@ export default function HeroDemo() {
       </div>
 
       {/* Stage: long video <-> fanned-out vertical clips. */}
-      <div className="relative mx-auto mt-5 h-[380px] max-w-3xl sm:h-[420px] md:h-[440px]">
+      <div className="relative mx-auto mt-5 h-[300px] max-w-3xl sm:h-[420px] md:h-[440px]">
         {/* Long video, resting state. */}
         <div
           className="absolute inset-x-0 top-1/2 -translate-y-1/2 transition-all duration-700 ease-out"
@@ -152,7 +152,7 @@ export default function HeroDemo() {
           aria-hidden={!clipsVisible}
         >
           <div
-            className="mb-4 flex items-center gap-2 transition-opacity duration-500"
+            className="mb-4 flex flex-wrap items-center justify-center gap-2 transition-opacity duration-500"
             style={{ opacity: iconsVisible ? 1 : 0 }}
           >
             <span className="flex items-center gap-1.5 rounded-full border border-white/10 bg-white/5 px-3 py-1.5">
@@ -168,11 +168,16 @@ export default function HeroDemo() {
               <span className="text-xs font-semibold text-white/85">TikTok</span>
             </span>
           </div>
-          <div className="flex items-end justify-center gap-2 sm:gap-3">
+          {/* Fanned clips: on a phone the five clips share the row
+              (flex-1, shrinkable) instead of a fixed 552px width that
+              overflowed the card and the page. The row needs w-full —
+              as a centred column item it would otherwise size to its
+              content and the w-0 figures would collapse to zero. */}
+          <div className="flex w-full items-end justify-center gap-1.5 sm:gap-3">
             {LANDING_CLIPS.map((clip, i) => (
               <figure
                 key={clip.img}
-                className="relative w-[104px] shrink-0 overflow-hidden rounded-xl border border-white/10 bg-black transition-all duration-700 ease-[cubic-bezier(0.22,1,0.36,1)] sm:w-[128px] md:w-[148px]"
+                className="relative w-0 min-w-0 flex-1 overflow-hidden rounded-xl border border-white/10 bg-black transition-all duration-700 ease-[cubic-bezier(0.22,1,0.36,1)] max-w-[104px] sm:max-w-[128px] md:max-w-[148px]"
                 style={{
                   opacity: clipsVisible ? 1 : 0,
                   transform: clipsVisible
@@ -194,22 +199,24 @@ export default function HeroDemo() {
                   aria-label={`Highlight clip ${i + 1}, ${clip.duration}`}
                   className="aspect-[9/16] w-full object-cover"
                 />
-                <span className="absolute right-2 top-2 rounded-full bg-black/80 px-2 py-0.5 text-[11px] font-semibold text-white">{clip.duration}</span>
-                {/* Emotion tag: pops in with the score badge once the clip settles. */}
+                <span className="absolute right-1 top-1 rounded-full bg-black/80 px-1.5 py-0.5 text-[10px] font-semibold text-white sm:right-2 sm:top-2 sm:px-2 sm:text-[11px]">{clip.duration}</span>
+                {/* Emotion tag: pops in with the score badge once the clip settles.
+                    On a narrow phone only the dot shows — the word does not fit. */}
                 <span
-                  className="absolute left-2 top-2 flex items-center gap-1 rounded-full bg-black/80 px-2 py-0.5 text-[11px] font-semibold text-white transition-all duration-300"
+                  className="absolute left-1 top-1 flex items-center gap-1 rounded-full bg-black/80 px-1.5 py-0.5 text-[10px] font-semibold text-white transition-all duration-300 sm:left-2 sm:top-2 sm:px-2 sm:text-[11px]"
                   style={{
                     opacity: badgesVisible ? 1 : 0,
                     transform: badgesVisible ? 'scale(1)' : 'scale(0.5)',
                     transitionDelay: badgesVisible ? `${300 + i * 90}ms` : '0ms',
                   }}
                 >
-                  <span className="h-1.5 w-1.5 rounded-full bg-[#c9f24b]" aria-hidden="true" />
-                  {clip.emotion}
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#c9f24b]" aria-hidden="true" />
+                  <span className="hidden min-[400px]:inline">{clip.emotion}</span>
                 </span>
-                {/* Animated caption line, burned in like the real captions. */}
+                {/* Animated caption line, burned in like the real captions.
+                    Hidden on a phone — at clip width it would wrap word by word. */}
                 <span
-                  className="absolute inset-x-2 bottom-9 rounded-md bg-black/75 px-2 py-1 text-center text-[11px] font-semibold leading-snug text-white transition-all duration-500"
+                  className="absolute inset-x-2 bottom-9 hidden rounded-md bg-black/75 px-2 py-1 text-center text-[11px] font-semibold leading-snug text-white transition-all duration-500 sm:block"
                   style={{
                     opacity: badgesVisible ? 1 : 0,
                     transform: badgesVisible ? 'translateY(0)' : 'translateY(6px)',
@@ -219,14 +226,14 @@ export default function HeroDemo() {
                   {clip.caption}
                 </span>
                 <span
-                  className="absolute bottom-2 left-2 rounded-full bg-[#c9f24b] px-2 py-0.5 text-[11px] font-bold text-black transition-all duration-300"
+                  className="absolute bottom-1 left-1 rounded-full bg-[#c9f24b] px-1.5 py-0.5 text-[10px] font-bold text-black transition-all duration-300 sm:bottom-2 sm:left-2 sm:px-2 sm:text-[11px]"
                   style={{
                     opacity: badgesVisible ? 1 : 0,
                     transform: badgesVisible ? 'scale(1)' : 'scale(0.5)',
                     transitionDelay: badgesVisible ? `${300 + i * 90}ms` : '0ms',
                   }}
                 >
-                  SCORE {clip.score}
+                  <span className="hidden min-[400px]:inline">SCORE </span>{clip.score}
                 </span>
               </figure>
             ))}

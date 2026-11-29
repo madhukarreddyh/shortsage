@@ -108,7 +108,7 @@ export default function Home() {
       {/* ---------- Hero ---------- */}
       <section className="mx-auto max-w-[1200px] px-4 pb-16 pt-16 text-center md:pt-24">
         <p className="text-xs font-semibold uppercase tracking-[0.14em] text-[#9ca3af]">AI video repurposing studio</p>
-        <h1 className="mx-auto mt-6 max-w-4xl font-display text-[44px] font-bold leading-[1.04] tracking-[-0.03em] text-white sm:text-[64px] md:text-[76px]">
+        <h1 className="mx-auto mt-6 max-w-4xl font-display text-[clamp(1.8rem,8vw,4.75rem)] font-bold leading-[1.04] tracking-[-0.03em] text-white">
           Turn Long Videos into
           <br />
           Viral Shorts—Automatically.

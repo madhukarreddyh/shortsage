@@ -1,7 +1,15 @@
-import type { Metadata } from 'next';
+import type { Metadata, Viewport } from 'next';
 import { Inter, Space_Grotesk } from 'next/font/google';
 import './globals.css';
 import SiteChrome from '@/components/SiteChrome';
+
+// Mobile viewport: without width=device-width the phone browser
+// lays the page out at a wide fallback width and the layout looks
+// zoomed-out with content cut off on the left. This must stay.
+export const viewport: Viewport = {
+  width: 'device-width',
+  initialScale: 1,
+};
 
 // Identity v2 type pairing: Space Grotesk for display/headings,
 // Inter for body. Loaded via next/font (self-hosted at build time);

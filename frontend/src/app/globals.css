@@ -4,6 +4,11 @@
 
 :root { color-scheme: dark; }
 html { scroll-behavior: smooth; }
+/* Never scroll sideways: a single wide element (marquee, animated
+ * demo) must not make the whole page pan on a phone. `clip` (not
+ * `hidden`) does not create a scroll container, so the sticky
+ * header keeps working. */
+html, body { overflow-x: clip; }
 body { background: #050505; color: #f4f4f8; font-family: Inter, system-ui, sans-serif; }
 @keyframes fadeUp { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: translateY(0); } }
 @keyframes floaty { 0%,100% { transform: translateY(0); } 50% { transform: translateY(-8px); } }
