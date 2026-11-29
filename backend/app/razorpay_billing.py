@@ -8,11 +8,16 @@ our backend only extends the plan from a signature-verified
 webhook (or a server-side status check). No fake payments, no
 client-trusted amounts, no plan granted from a checkout callback.
 
-Keys come ONLY from environment variables — RAZORPAY_KEY_ID /
+Keys for THIS module (subscriptions + webhook verification) come
+ONLY from environment variables — RAZORPAY_KEY_ID /
 RAZORPAY_KEY_SECRET / RAZORPAY_WEBHOOK_SECRET (dev:
-scripts/dev_env.sh / .env; Render: dashboard env vars). Never in a
-JSON store, never in logs, never to the frontend. The admin panel
-shows only configured / not-configured, never key values. No
+scripts/dev_env.sh / .env; Render: dashboard env vars). Checkout
+(one-time orders) is different: payments.py reads the same two
+key fields from the environment FIRST, else the admin-panel secret
+file — so the admin panel's status() reports that checkout view.
+Never a key value in a JSON store besides that 0600 secret file,
+never in logs, never to the frontend. The admin panel shows only
+configured / not-configured, never key values. No
 Razorpay test keys exist in this environment, so the live TEST-mode
 flow is UNTESTABLE here — it runs the moment the user adds his
 Razorpay TEST keys (see RAZORPAY_BILLING.md for the setup steps).
@@ -164,7 +169,18 @@ def _audit(event: str, email: str | None, detail: str) -> None:
         pass
 
 
-# --- Keys (env vars only) ---------------------------------------------------
+# --- Keys -------------------------------------------------------------------
+# Two stores, two questions — do not conflate them:
+# - Checkout (one-time orders, payments.py::get_gateway_keys) reads the
+#   keys from the environment FIRST, else the admin-panel secret file
+#   (backend/data/payments_razorpay_secret.json, 0600). That is the
+#   check the upgrade page and order creation use.
+# - The subscription API + webhook verification below read ONLY the
+#   environment variables (key_id()/key_secret()/webhook_secret()).
+# So status() — the admin panel's "is Razorpay set up?" — reports the
+# checkout view (env-or-file), while is_configured() stays env-only:
+# it gates subscription API calls that would fail without env keys.
+
 
 def key_id() -> str | None:
     return os.environ.get("RAZORPAY_KEY_ID") or None
@@ -178,19 +194,41 @@ def webhook_secret() -> str | None:
     return os.environ.get("RAZORPAY_WEBHOOK_SECRET") or None
 
 
+def _effective_field_present(field: str, env_name: str) -> bool:
+    """Whether one key field is present as checkout sees it: the env
+    var first, else the admin-panel secret file. Boolean only — the
+    value is never returned or logged. (Lazy import: payments.py
+    does not import this module, so there is no cycle.)"""
+    if (os.environ.get(env_name) or "").strip():
+        return True
+    try:
+        from .payments import _secret_path
+        with open(_secret_path("razorpay"), encoding="utf-8") as f:
+            return bool(str(json.load(f).get(field) or "").strip())
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def is_configured() -> bool:
-    """True only when ALL THREE env vars are set."""
+    """True only when ALL THREE env vars are set. This gates the
+    subscription API + webhook verification, which read env keys
+    directly — it is NOT the checkout view (see status())."""
     return bool(key_id() and key_secret() and webhook_secret())
 
 
 def status() -> dict:
     """What the admin panel shows: configured / not-configured only.
-    Never a key value."""
+    Never a key value. "configured" is the checkout view — the same
+    check order creation uses (env first, then the admin-panel key
+    file). The webhook secret has no admin-panel field, so
+    webhook_secret_present is env-only and reported separately."""
+    key_id_present = _effective_field_present("key_id", "RAZORPAY_KEY_ID")
+    key_secret_present = _effective_field_present("key_secret", "RAZORPAY_KEY_SECRET")
     return {
         "gateway": "razorpay",
-        "configured": is_configured(),
-        "key_id_present": bool(key_id()),
-        "key_secret_present": bool(key_secret()),
+        "configured": bool(key_id_present and key_secret_present),
+        "key_id_present": key_id_present,
+        "key_secret_present": key_secret_present,
         "webhook_secret_present": bool(webhook_secret()),
         "plans_synced": len(_load_rzplans()["plans"]),
     }
@@ -1157,13 +1195,15 @@ def create_topup(email: str, pack_id: str = "topup-60", workspace_id: str | None
 
 
 def verify_topup_signature(payment_id: str, order_id: str, signature: str) -> bool:
-    """HMAC-SHA256 of "payment_id|order_id" with the key secret,
+    """HMAC-SHA256 of "order_id|payment_id" with the key secret,
     constant-time. Confirms the checkout only — the minutes are
-    added by the payment.captured webhook, never here."""
+    added by the payment.captured webhook, never here. (Razorpay
+    order signatures are order-first; the subscription signature
+    is payment-first — do not mix them up.)"""
     secret = key_secret()
     if not secret:
         return False
-    payload = f"{payment_id}|{order_id}".encode()
+    payload = f"{order_id}|{payment_id}".encode()
     expected = hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, (signature or "").strip())
 

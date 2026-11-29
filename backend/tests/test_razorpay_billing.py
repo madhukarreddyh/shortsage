@@ -293,6 +293,14 @@ def _checkout_sig(payment_id: str, subscription_id: str) -> str:
     return hmac.new(b"rzp_secret_razorpaybilling", payload, hashlib.sha256).hexdigest()
 
 
+def _order_sig(order_id: str, payment_id: str) -> str:
+    """How Razorpay itself signs an ORDER checkout: HMAC-SHA256 of
+    "order_id|payment_id" with the key secret (order first — the
+    subscription form is payment-first, do not mix them up)."""
+    payload = f"{order_id}|{payment_id}".encode()
+    return hmac.new(b"rzp_secret_razorpaybilling", payload, hashlib.sha256).hexdigest()
+
+
 def _webhook(event: str, sub_entity: dict | None = None, pay_entity: dict | None = None,
              event_id: str | None = None, bad_sig: bool = False) -> requests.Response:
     _EVT_N[0] += 1
@@ -653,14 +661,21 @@ def test_topup_exactly_60_once():
                             "razorpay_signature": "bad"},
                       headers=_user_headers("dave@test.com"), timeout=10)
     assert r.status_code == 401, r.text
+    # Reversed operands (payment_id|order_id) must also fail — that is
+    # NOT how Razorpay signs an order checkout.
     r = requests.post(f"{APP_URL}/api/billing/topup/verify",
                       json={"razorpay_payment_id": pay_id, "razorpay_order_id": order_id,
                             "razorpay_signature": _checkout_sig(pay_id, order_id)},
+                      headers=_user_headers("dave@test.com"), timeout=10)
+    assert r.status_code == 401, r.text
+    r = requests.post(f"{APP_URL}/api/billing/topup/verify",
+                      json={"razorpay_payment_id": pay_id, "razorpay_order_id": order_id,
+                            "razorpay_signature": _order_sig(order_id, pay_id)},
                       headers=_user_headers("mallory@test.com"), timeout=10)
     assert r.status_code == 422, r.text
     r = requests.post(f"{APP_URL}/api/billing/topup/verify",
                       json={"razorpay_payment_id": pay_id, "razorpay_order_id": order_id,
-                            "razorpay_signature": _checkout_sig(pay_id, order_id)},
+                            "razorpay_signature": _order_sig(order_id, pay_id)},
                       headers=_user_headers("dave@test.com"), timeout=10)
     assert r.status_code == 200, r.text
     assert credits_mod.get_balance("dave@test.com")["topup_minutes"] == 0, "verify must not grant minutes"

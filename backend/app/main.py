@@ -10203,7 +10203,7 @@ class VerifyTopupBody(BaseModel):
 @app.post("/api/billing/topup/verify")
 def billing_topup_verify(body: VerifyTopupBody, user_email: str = Depends(_identity_email)) -> dict:
     """Confirm a top-up checkout (HMAC-SHA256 of
-    "payment_id|order_id"). Records the payment as verified — the
+    "order_id|payment_id"). Records the payment as verified — the
     minutes are added by the payment.captured webhook, never here."""
     _enforce_not_banned_direct(user_email)
     if not razorpay_mod.verify_topup_signature(
