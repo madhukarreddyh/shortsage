@@ -211,7 +211,10 @@ class _FakeHandler(BaseHTTPRequestHandler):
             if sub is None:
                 return self._json(404, {"error": {"code": "BAD_REQUEST_ERROR", "description": "No such subscription"}})
             sub["status"] = "cancelled"
-            sub["cancel_at_cycle_end"] = True
+            # Honor the payload: an immediate cancel (unpaid checkout
+            # being replaced) sets cancel_at_cycle_end False; the
+            # app's own /billing/cancel sets it True.
+            sub["cancel_at_cycle_end"] = bool(payload.get("cancel_at_cycle_end", True))
             return self._json(200, sub)
         if method == "POST" and parts == ["orders"]:
             FAKE["n_order"][0] += 1
@@ -489,11 +492,11 @@ def test_subscribe_and_verify():
     assert r.json()["resumed"] is True, r.text
     assert r.json()["razorpay_subscription_id"] == sub_id, r.text
     assert len(FAKE["subs"]) == n_before
-    # A different plan while one is live is refused.
-    r = requests.post(f"{APP_URL}/api/billing/subscribe",
-                      json={"plan_id": "studio-pro", "period": "monthly"},
-                      headers=_user_headers("alice@test.com"), timeout=10)
-    assert r.status_code == 422, r.text
+    # A different plan while the checkout is UNPAID is no longer
+    # refused — the unpaid subscription is cancelled and replaced
+    # (see test_unpaid_created_replaced, fresh user grace@test.com).
+    # A PAID subscription still blocks (see
+    # test_active_paid_still_blocks, after activation).
     # Verify: bad signature 401, other user 403, good signature 200 —
     # and verify alone NEVER grants the plan.
     pay_id = "pay_alice_checkout"
@@ -519,6 +522,43 @@ def test_subscribe_and_verify():
     assert _plan_slug("alice@test.com") == "starter", "verify must not grant the plan"
     print("ok: subscribe + resume + verify (401/403/200, no grant on verify)")
     return sub_id
+
+
+def test_unpaid_created_replaced():
+    # An unpaid ("created") checkout for one plan must NOT block
+    # subscribing to a different plan — it is cancelled immediately
+    # at Razorpay and replaced. Only a PAID subscription blocks.
+    r = requests.post(f"{APP_URL}/api/billing/subscribe",
+                      json={"plan_id": "creator", "period": "monthly"},
+                      headers=_user_headers("grace@test.com"), timeout=10)
+    assert r.status_code == 200, r.text
+    sub1 = r.json()["razorpay_subscription_id"]
+    assert r.json()["status"] == "created" and r.json()["resumed"] is False, r.text
+    # Same plan+period again still resumes the same checkout.
+    r = requests.post(f"{APP_URL}/api/billing/subscribe",
+                      json={"plan_id": "creator", "period": "monthly"},
+                      headers=_user_headers("grace@test.com"), timeout=10)
+    assert r.status_code == 200 and r.json()["resumed"] is True, r.text
+    assert r.json()["razorpay_subscription_id"] == sub1, r.text
+    # A different plan replaces the unpaid checkout.
+    r = requests.post(f"{APP_URL}/api/billing/subscribe",
+                      json={"plan_id": "studio-pro", "period": "monthly"},
+                      headers=_user_headers("grace@test.com"), timeout=10)
+    assert r.status_code == 200, r.text
+    sub2 = r.json()["razorpay_subscription_id"]
+    assert sub2 != sub1 and r.json()["resumed"] is False, r.text
+    # The old subscription was cancelled IMMEDIATELY at Razorpay
+    # (cancel_at_cycle_end False — it never started a paid cycle).
+    assert FAKE["subs"][sub1]["status"] == "cancelled", FAKE["subs"][sub1]
+    assert FAKE["subs"][sub1]["cancel_at_cycle_end"] is False, FAKE["subs"][sub1]
+    assert FAKE["subs"][sub2]["status"] == "created", FAKE["subs"][sub2]
+    # The billing view shows the new subscription, not the old one.
+    r = requests.get(f"{APP_URL}/api/billing/me", headers=_user_headers("grace@test.com"), timeout=10)
+    assert r.status_code == 200, r.text
+    me = r.json()
+    assert me["subscription"]["razorpay_subscription_id"] == sub2, me
+    assert me["subscription"]["status"] == "created", me
+    print("ok: unpaid created subscription replaced by a new subscribe (immediate cancel)")
 
 
 def test_webhook_signatures(sub_id: str):
@@ -573,6 +613,25 @@ def test_activated_grants_once(sub_id: str):
     assert me["plan_slug"] == "creator" and me["next_billing_date"] == end, me
     assert me["subscription"]["status"] == "active", me
     print("ok: activated grants once (duplicate event + same-period charged grant nothing twice)")
+
+
+def test_active_paid_still_blocks(sub_id: str):
+    # Alice's subscription is now PAID/active. Subscribing to a
+    # different plan must still be refused — replacing a paid
+    # subscription would double-charge her. (An UNPAID checkout is
+    # replaced instead — see test_unpaid_created_replaced.)
+    r = requests.post(f"{APP_URL}/api/billing/subscribe",
+                      json={"plan_id": "studio-pro", "period": "monthly"},
+                      headers=_user_headers("alice@test.com"), timeout=10)
+    assert r.status_code == 422, r.text
+    assert "already have an active subscription" in r.text, r.text
+    # The paid subscription is untouched locally — same id, still active.
+    r = requests.get(f"{APP_URL}/api/billing/me", headers=_user_headers("alice@test.com"), timeout=10)
+    assert r.status_code == 200, r.text
+    me = r.json()
+    assert me["subscription"]["razorpay_subscription_id"] == sub_id, me
+    assert me["subscription"]["status"] == "active", me
+    print("ok: active paid subscription still blocks a new subscribe")
 
 
 def test_failed_payment_flow():
@@ -809,6 +868,7 @@ def main():
             ("status+sync", test_status_and_sync),
             ("subscribe-rejections", test_subscribe_rejections),
             ("subscribe+verify", test_subscribe_and_verify),
+            ("unpaid-created-replaced", test_unpaid_created_replaced),
         ]
         alice_sub = None
         for name, fn in tests:
@@ -822,6 +882,7 @@ def main():
         for name, fn in (
             ("webhook-signatures", lambda: test_webhook_signatures(alice_sub)),
             ("activated-grants-once", lambda: test_activated_grants_once(alice_sub)),
+            ("active-paid-blocks", lambda: test_active_paid_still_blocks(alice_sub)),
             ("failed-payment-flow", test_failed_payment_flow),
             ("cancel-then-lapse", test_cancel_then_lapse),
             ("topup-60-once", test_topup_exactly_60_once),
@@ -840,7 +901,7 @@ def main():
     finally:
         _shutdown(fake, proc)
     print(f"\n{'ALL GREEN' if not failures else f'{len(failures)} FAILURES'} "
-          f"({len(failures)} failed of 14 groups)")
+          f"({len(failures)} failed of 16 groups)")
     for name, e in failures:
         print(f"  - {name}: {e!r}")
     return 1 if failures else 0

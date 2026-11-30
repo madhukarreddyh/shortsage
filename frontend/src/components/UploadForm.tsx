@@ -5,6 +5,7 @@ import { Upload } from 'lucide-react';
 import LiveProgress from '@/components/LiveProgress';
 import { fetchImportStatus, fetchPlans, fetchUsage, fetchUsageForWorkspace, fetchWorkspaces, getActiveWorkspaceId, importVideoLink, setActiveWorkspaceId, uploadVideo, uploadVideoChunked, type ChunkedUploadError, type LinkImportStatus, type Plan, type UploadResult, type UsageSummary, type WorkspaceSummary, type WorkspaceUsage } from '@/lib/api';
 import { formatResetTime, formatResetsIn, parseLimitDetail, type LimitDetail } from '@/lib/limits';
+import { estimateVideoMinutes } from '@/lib/videoMinutes';
 import LimitErrorNotice from '@/components/LimitErrorNotice';
 
 /** Real upload form (Phase 2). The file goes to POST /api/upload;
@@ -105,8 +106,11 @@ export default function UploadForm() {
   }, [importing, importStatus?.import_id, importStatus?.status]);
 
   // Whole processing minutes this video will use (one minute of
-  // video = one processing minute, rounded up).
-  const videoMinutes = durationSec == null ? null : Math.max(1, Math.ceil(durationSec / 60));
+  // video = one processing minute, rounded up). estimateVideoMinutes
+  // rounds the float duration to the nearest second first — a "1:00"
+  // file is really 60.04s, and ceil-ing the raw float would wrongly
+  // call that 2 minutes while the server charges 1.0.
+  const videoMinutes = estimateVideoMinutes(durationSec);
   // A null weekly limit means unlimited (Business) — no client-side
   // block, the server enforces whatever the plan actually allows.
   const weeklyLeft = usage && usage.weekly.limit != null
@@ -203,7 +207,15 @@ export default function UploadForm() {
           setResumeUploadId(chunked.uploadId);
           setResumeChunks(chunked.received?.length ?? 0);
           setResumeTotalChunks(Math.ceil(file.size / (5 * 1024 * 1024)));
-          setError('Connection dropped — your upload is saved. Tap Resume to continue from where it stopped.');
+          if (chunked.status) {
+            // The SERVER answered with a real reason (4xx/5xx) — show
+            // it as itself, not "Connection dropped". A server error
+            // is not a connection drop. The chunks are saved, so
+            // Resume still works once the cause is fixed.
+            setError(`${chunked.message} Your upload is saved — tap Resume to try again.`);
+          } else {
+            setError('Connection dropped — your upload is saved. Tap Resume to continue from where it stopped.');
+          }
         } else setError(e instanceof Error ? e.message : 'Upload failed.');
       }
     }

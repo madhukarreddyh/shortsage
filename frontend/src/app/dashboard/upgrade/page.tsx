@@ -22,7 +22,8 @@ import { formatMoney, isFreePlan, planTotal, type Billing, type Currency } from 
  *  computes, sends or trusts an amount, price, currency or discount
  *  from the client. One fresh Idempotency-Key is generated per
  *  checkout attempt and reused only when retrying that same attempt.
- *  Test/sandbox mode only: no real payment is taken here.
+ *  Real payments: the user is charged the amount shown, and the plan
+ *  activates only after a verified payment — never from this page.
  *
  *  Gateways shown are only the ones that are configured AND enabled
  *  AND accept the user's currency (India/INR: the INR gateways;
@@ -206,8 +207,8 @@ export default function UpgradePage() {
       setOrder(result);
       setOrderStatus(result.order.status);
       setMessage(result.fallback_used
-        ? `Your picked gateway (${result.requested_gateway}) was not available, so the order was placed with ${result.gateway_used} instead. Test mode — no real payment is taken. The plan activates only after a verified payment.`
-        : 'Order created. Test mode — no real payment is taken. The plan activates only after a verified payment.');
+        ? `Your picked gateway (${result.requested_gateway}) was not available, so the order was placed with ${result.gateway_used} instead. You will be charged the amount shown. The plan activates only after a verified payment.`
+        : 'Order created. You will be charged the amount shown. The plan activates only after a verified payment.');
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Checkout failed.');
     }
@@ -434,8 +435,11 @@ export default function UpgradePage() {
           </div>
 
           {currency === 'INR' && billingMe?.razorpay_configured && selected && !isFree && !isContact && !isCurrent && (
-            <div className="mt-5 rounded-[10px] border border-[color:var(--ss-line)] p-4">
-              <p className="text-sm font-semibold">Subscribe with Razorpay — auto-renews</p>
+            <h3 className="mt-5 text-sm font-semibold">Choose how to pay</h3>
+          )}
+          {currency === 'INR' && billingMe?.razorpay_configured && selected && !isFree && !isContact && !isCurrent && (
+            <div className="mt-3 rounded-[10px] border border-[color:var(--ss-line)] p-4">
+              <p className="text-sm font-semibold">Option 1 — Auto-pay (auto-renews)</p>
               <p className="text-muted mt-1 text-sm">
                 Your plan renews automatically. You can cancel anytime. Banks may send a notice before each charge.
               </p>
@@ -469,9 +473,17 @@ export default function UpgradePage() {
             <p role="alert" className="alert-bad mt-5">This plan is disabled. Please choose another plan.</p>
           )}
           {selected && !isFree && !isCurrent && (
-            <button id="checkout-pay" className="btn-brand mt-5" onClick={() => checkout(false)} disabled={busy || !canPay}>
-              {busy ? 'Creating order…' : `Pay for ${selected.name} (${billing})`}
-            </button>
+            <div className="mt-3 rounded-[10px] border border-[color:var(--ss-line)] p-4">
+              <p className="text-sm font-semibold">
+                {currency === 'INR' && billingMe?.razorpay_configured ? 'Option 2 — One-time payment' : 'One-time payment'}
+              </p>
+              <p className="text-muted mt-1 text-sm">
+                Pay once for this {billing} period. No auto-renewal — buy again when it ends.
+              </p>
+              <button id="checkout-pay" className="btn-brand mt-3" onClick={() => checkout(false)} disabled={busy || !canPay}>
+                {busy ? 'Creating order…' : `Pay for ${selected.name} (${billing})`}
+              </button>
+            </div>
           )}
           {selected && isFree && !isCurrent && (
             <p className="text-muted mt-5 text-sm">The {selected.name} plan is free — no payment needed.</p>
@@ -507,7 +519,7 @@ export default function UpgradePage() {
                   </a>
                 </p>
               )}
-              <p className="text-faint mt-2 text-xs">Test mode — no real payment is taken. The plan activates only after a verified payment. If the payment page did not open or the submit failed, press “Try again” — it reuses the same order instead of creating a second one.</p>
+              <p className="text-faint mt-2 text-xs">You will be charged the amount shown. The plan activates only after a verified payment. If the payment page did not open or the submit failed, press “Try again” — it reuses the same order instead of creating a second one.</p>
               <div className="mt-3 flex gap-2">
                 <button type="button" className="btn-outline" onClick={() => checkout(true)} disabled={busy}>Try again (same order)</button>
                 <button type="button" className="btn-outline" onClick={refreshOrder} disabled={busy}>Refresh order status</button>

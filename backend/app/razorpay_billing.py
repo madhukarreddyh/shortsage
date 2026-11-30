@@ -429,6 +429,37 @@ def _rzp_plan_id(plan_slug: str, billing: str, currency: str = "INR") -> str | N
 
 # --- Subscribe / verify ------------------------------------------------------
 
+def _cancel_unpaid_created(sub_id: str, email: str) -> None:
+    """Cancel a subscription that was never paid for, immediately at
+    Razorpay (cancel_at_cycle_end: false — it never started a paid
+    cycle) and mark it cancelled locally, so the user can subscribe
+    to something else. A subscription in status "created" was never
+    authorised by the customer, so it can never charge them; the
+    checkout that created it is dead once it is cancelled here.
+    The gateway cancel is best-effort: if it fails (for example the
+    subscription is already gone at Razorpay, or a transient
+    network error), the local record is still marked cancelled and
+    the failure is audited — an unpaid subscription must never be
+    the thing that blocks the user from subscribing."""
+    try:
+        _rzp_request("POST", f"/subscriptions/{sub_id}/cancel",
+                     {"cancel_at_cycle_end": False})
+    except Exception as exc:  # noqa: BLE001 — audited, then proceed
+        _audit("subscription_unpaid_cancel_failed", email,
+               f"gateway cancel of unpaid subscription {sub_id} failed ({exc}); "
+               "marked cancelled locally — the subscription was never paid, so it cannot charge")
+    store = _load_subs()
+    for rec in store["subscriptions"]:
+        if rec.get("razorpay_subscription_id") == sub_id:
+            rec["status"] = "cancelled"
+            rec["cancel_at_cycle_end"] = True
+            rec["cancelled_at"] = _now()
+            _save_sub(rec)
+            break
+    _audit("subscription_unpaid_replaced", email,
+           f"unpaid subscription {sub_id} cancelled and replaced by a new subscription")
+
+
 def create_subscription(email: str, plan_slug: str, period: str, currency: str = "INR") -> dict:
     """Create a Razorpay Subscription for a user. The plan, period
     and amount are resolved server-side from the plans store. The
@@ -437,7 +468,17 @@ def create_subscription(email: str, plan_slug: str, period: str, currency: str =
     Razorpay plan id. The subscription starts as status "created" —
     the plan is granted only when the subscription.activated /
     .charged webhook arrives. Returns the subscription id + the
-    public key id for Checkout."""
+    public key id for Checkout.
+
+    A user has at most one live subscription. A half-finished
+    checkout (status "created") for the SAME plan+period+currency
+    is resumed; a half-finished checkout for a DIFFERENT plan or
+    period is cancelled and replaced — it was never paid, no money
+    was taken, and it can never charge — so the user is never stuck
+    behind an unpaid checkout. Only a subscription that is actually
+    PAID (activated, charged, authenticated) blocks a new one:
+    creating a second live subscription on top of a paid one would
+    double-charge them."""
     email = (email or "").strip().lower()
     if not email:
         raise RazorpayError("Sign in required.")
@@ -458,10 +499,6 @@ def create_subscription(email: str, plan_slug: str, period: str, currency: str =
         raise RazorpayError("Billing must be 'monthly' or 'yearly'.")
     if period == "yearly" and not plan.yearly_enabled:
         raise RazorpayError(f"The {plan.name} plan has no yearly billing.")
-    # A user has at most one live subscription. A half-finished
-    # checkout (status "created") for the SAME plan+period+currency
-    # is resumed; anything else live is refused — creating a second
-    # subscription would double-charge them.
     existing = _active_sub_for(email)
     if existing is not None:
         if (existing.get("status") == "created"
@@ -471,8 +508,15 @@ def create_subscription(email: str, plan_slug: str, period: str, currency: str =
             return {"razorpay_subscription_id": existing["razorpay_subscription_id"],
                     "key_id": key_id(), "plan_slug": plan_slug, "period": period,
                     "currency": currency, "status": "created", "resumed": True}
-        raise RazorpayError(
-            "You already have an active subscription — cancel it first, or change plans from the Billing page.")
+        if existing.get("status") == "created":
+            # Unpaid checkout for a different plan/period: cancel it
+            # and carry on with the new subscription (see
+            # _cancel_unpaid_created). A paid subscription still
+            # blocks — replacing it would double-charge.
+            _cancel_unpaid_created(existing["razorpay_subscription_id"], email)
+        else:
+            raise RazorpayError(
+                "You already have an active subscription — cancel it first, or change plans from the Billing page.")
     rzp_plan_id = _rzp_plan_id(plan_slug, period, currency)
     if not rzp_plan_id:
         raise RazorpayError("This plan is not synced to Razorpay yet — the admin needs to run 'Sync plans to Razorpay' first.")

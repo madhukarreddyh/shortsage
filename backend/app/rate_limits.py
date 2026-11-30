@@ -231,11 +231,13 @@ def _lock_key(key: str) -> str:
     return f"{REDIS_KEY_PREFIX}lock:{key}"
 
 
-def _check_bucket_redis(key: str, rule: RateLimitRule, now: float) -> CheckResult:
+def _check_bucket_redis(key: str, rule: RateLimitRule, now: float, record: bool = True) -> CheckResult:
     """Sliding-window check against Redis (sorted set of hits + a
     lock key). Raises on any Redis error so the caller can fall
     back to in-memory — a Redis error must never become a 500 or
-    an unlimited pass."""
+    an unlimited pass. With record=False it only peeks: no hit is
+    stored and no lock is set — the caller records later, only
+    when the work actually happened."""
     client = _redis_client()
     if client is None:
         raise ConnectionError("Redis unavailable")
@@ -248,6 +250,21 @@ def _check_bucket_redis(key: str, rule: RateLimitRule, now: float) -> CheckResul
         retry = int(ttl) + 1
         return CheckResult(allowed=False, retry_after=retry, limit=rule.limit,
                            remaining=0, reset_in=retry, locked=True)
+
+    if not record:
+        # Peek: read-only — count the in-window hits and find the
+        # oldest in-window hit without removing or adding anything
+        # (zcount / zrangebyscore never mutate the sorted set).
+        count = client.zcount(bucket, now - window, now)
+        oldest = client.zrangebyscore(bucket, now - window, now, start=0, num=1, withscores=True)
+        oldest_ts = oldest[0][1] if oldest else None
+        reset_in = int(window - (now - oldest_ts)) + 1 if oldest_ts is not None else window
+        if count >= rule.limit:
+            return CheckResult(allowed=False, retry_after=max(reset_in, 1), limit=rule.limit,
+                               remaining=0, reset_in=max(reset_in, 1), locked=False)
+        return CheckResult(allowed=True, retry_after=0, limit=rule.limit,
+                           remaining=rule.limit - count,
+                           reset_in=max(reset_in, 1))
 
     pipe = client.pipeline()
     pipe.zremrangebyscore(bucket, 0, now - window)
@@ -435,11 +452,14 @@ def client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
-def _check_bucket_memory(key: str, rule: RateLimitRule, now: float) -> CheckResult:
+def _check_bucket_memory(key: str, rule: RateLimitRule, now: float, record: bool = True) -> CheckResult:
     """Sliding-window check for one bucket key, in-memory. Records the
-    hit when allowed. Sets a lock when the limit is hit and the rule
-    locks. Also the fallback when Redis is unreachable — identical
-    semantics, per-process storage only."""
+    hit when allowed (record=True). Sets a lock when the limit is hit
+    and the rule locks. Also the fallback when Redis is unreachable —
+    identical semantics, per-process storage only. With record=False
+    it only peeks: no hit is stored, no lock is set, no bucket is
+    written — the caller records later, only when the work actually
+    happened."""
     window = rule.window_seconds
     with _STORE_LOCK:
         locked_until = _LOCKS.get(key, 0)
@@ -447,41 +467,95 @@ def _check_bucket_memory(key: str, rule: RateLimitRule, now: float) -> CheckResu
             return CheckResult(allowed=False, retry_after=int(locked_until - now) + 1,
                                limit=rule.limit, remaining=0,
                                reset_in=int(locked_until - now) + 1, locked=True)
-        if locked_until:
+        if locked_until and record:
             del _LOCKS[key]
         hits = [t for t in _BUCKETS.get(key, []) if now - t < window]
         if len(hits) >= rule.limit:
             reset_in = int(window - (now - hits[0])) + 1 if hits else window
-            if rule.lock_seconds > 0:
+            if rule.lock_seconds > 0 and record:
                 _LOCKS[key] = now + rule.lock_seconds
                 return CheckResult(allowed=False, retry_after=rule.lock_seconds,
                                    limit=rule.limit, remaining=0,
                                    reset_in=rule.lock_seconds, locked=True)
-            _BUCKETS[key] = hits
+            if record:
+                _BUCKETS[key] = hits
             return CheckResult(allowed=False, retry_after=max(reset_in, 1),
                                limit=rule.limit, remaining=0,
                                reset_in=max(reset_in, 1), locked=False)
-        hits.append(now)
-        _BUCKETS[key] = hits
+        if record:
+            hits.append(now)
+            _BUCKETS[key] = hits
         return CheckResult(allowed=True, retry_after=0, limit=rule.limit,
                            remaining=rule.limit - len(hits),
                            reset_in=int(window - (now - hits[0])) + 1 if hits else window)
 
 
-def _check_bucket(key: str, rule: RateLimitRule, now: float) -> CheckResult:
+def _check_bucket(key: str, rule: RateLimitRule, now: float, record: bool = True) -> CheckResult:
     """One bucket check: Redis when reachable, in-memory fallback
     otherwise. A Redis error mid-check falls back too — the request
-    is still limited, just by the per-process counters."""
+    is still limited, just by the per-process counters. With
+    record=False it only peeks (no hit stored)."""
     try:
-        return _check_bucket_redis(key, rule, now)
+        return _check_bucket_redis(key, rule, now, record=record)
     except ConnectionError:
         # Redis is down (already warned, throttled, inside
         # _redis_client) — fall back silently, still limited.
-        return _check_bucket_memory(key, rule, now)
+        return _check_bucket_memory(key, rule, now, record=record)
     except Exception as exc:
         logger.warning("Rate limiter: Redis check failed (%s) — using "
                        "in-memory fallback for this request.", exc)
-        return _check_bucket_memory(key, rule, now)
+        return _check_bucket_memory(key, rule, now, record=record)
+
+
+def _record_bucket_memory(key: str, rule: RateLimitRule, now: float) -> CheckResult:
+    """Record one hit in the in-memory bucket. Returns the post-record
+    state (allowed=True, remaining after this hit)."""
+    window = rule.window_seconds
+    with _STORE_LOCK:
+        hits = [t for t in _BUCKETS.get(key, []) if now - t < window]
+        hits.append(now)
+        _BUCKETS[key] = hits
+        return CheckResult(allowed=True, retry_after=0, limit=rule.limit,
+                           remaining=max(rule.limit - len(hits), 0),
+                           reset_in=int(window - (now - hits[0])) + 1 if hits else window)
+
+
+def _record_bucket_redis(key: str, rule: RateLimitRule, now: float) -> CheckResult:
+    """Record one hit in the Redis bucket (sorted set + expiry).
+    Raises on any Redis error so the caller can fall back to
+    in-memory. Returns the post-record state."""
+    client = _redis_client()
+    if client is None:
+        raise ConnectionError("Redis unavailable")
+    bucket = _bucket_key(key)
+    window = rule.window_seconds
+    member = f"{now:.6f}:{uuid.uuid4().hex[:8]}"
+    pipe = client.pipeline()
+    pipe.zremrangebyscore(bucket, 0, now - window)
+    pipe.zadd(bucket, {member: now})
+    pipe.expire(bucket, window)
+    pipe.zcard(bucket)
+    _, _, _, count = pipe.execute()
+    oldest = client.zrange(bucket, 0, 0, withscores=True)
+    oldest_ts = oldest[0][1] if oldest else None
+    reset_in = int(window - (now - oldest_ts)) + 1 if oldest_ts is not None else window
+    return CheckResult(allowed=True, retry_after=0, limit=rule.limit,
+                       remaining=max(rule.limit - count, 0),
+                       reset_in=max(reset_in, 1))
+
+
+def _record_bucket(key: str, rule: RateLimitRule, now: float) -> CheckResult:
+    """Record one hit: Redis when reachable, in-memory fallback
+    otherwise. A Redis error mid-record falls back too — the hit is
+    still counted, just by the per-process counters."""
+    try:
+        return _record_bucket_redis(key, rule, now)
+    except ConnectionError:
+        return _record_bucket_memory(key, rule, now)
+    except Exception as exc:
+        logger.warning("Rate limiter: Redis record failed (%s) — using "
+                       "in-memory fallback for this request.", exc)
+        return _record_bucket_memory(key, rule, now)
 
 
 def check(rule_key: str, identity: str, rule: RateLimitRule, plan_slug: str | None = None) -> CheckResult:
@@ -492,6 +566,30 @@ def check(rule_key: str, identity: str, rule: RateLimitRule, plan_slug: str | No
         limit = rule.per_plan.get(plan_slug.strip().lower(), rule.limit)
     effective = rule.model_copy(update={"limit": limit}) if limit != rule.limit else rule
     return _check_bucket(f"{rule_key}:{identity}", effective, time.time())
+
+
+def peek(rule_key: str, identity: str, rule: RateLimitRule, plan_slug: str | None = None) -> CheckResult:
+    """Check one identity against a rule WITHOUT recording a hit.
+    Pairs with record(): peek first to enforce the limit, record
+    only when the work actually happened. Used by /complete, where
+    a failed or retried complete must not burn one of the 5 hourly
+    uploads."""
+    limit = rule.limit
+    if rule.per_plan and plan_slug:
+        limit = rule.per_plan.get(plan_slug.strip().lower(), rule.limit)
+    effective = rule.model_copy(update={"limit": limit}) if limit != rule.limit else rule
+    return _check_bucket(f"{rule_key}:{identity}", effective, time.time(), record=False)
+
+
+def record(rule_key: str, identity: str, rule: RateLimitRule, plan_slug: str | None = None) -> CheckResult:
+    """Record one hit for an identity against a rule (after the fact).
+    Pairs with peek(): the hit counts only when the work actually
+    happened — for /complete, only when a new project was created."""
+    limit = rule.limit
+    if rule.per_plan and plan_slug:
+        limit = rule.per_plan.get(plan_slug.strip().lower(), rule.limit)
+    effective = rule.model_copy(update={"limit": limit}) if limit != rule.limit else rule
+    return _record_bucket(f"{rule_key}:{identity}", effective, time.time())
 
 
 # --- Verified identity + server-side plan (2026-11-27) -------------------
@@ -676,6 +774,25 @@ async def _body_email(request: Request) -> str | None:
         return None
 
 
+def is_chunked_complete(request: Request) -> bool:
+    """True for POST /api/upload/chunks/{id}/complete — the one call
+    that counts as an upload. Its hit is recorded only when the
+    handler actually creates a new project (see dispatch)."""
+    return (request.method == "POST"
+            and request.url.path.startswith("/api/upload/chunks/")
+            and request.url.path.endswith("/complete"))
+
+
+def _new_upload_created(request: Request, response) -> bool:
+    """True when /complete created a NEW project. The handler sets
+    request.state.chunked_upload_created only on the fresh-success
+    path (after accept_stored_file); a retried complete returns the
+    stored result without setting it, and a failed complete never
+    reaches it. The response must also be 2xx."""
+    return (200 <= response.status_code < 300
+            and bool(getattr(request.state, "chunked_upload_created", False)))
+
+
 class RateLimitMiddleware(BaseHTTPMiddleware):
     """Enforces the rule for each /api request. Login is checked twice
     — once per IP, once per email — so rotating emails from one IP, or
@@ -700,6 +817,12 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         rule = config["rules"].get(rule_key)
         if rule is None or not rule.enabled:
             return await call_next(request)
+
+        # /complete defers its upload hit: the buckets below are
+        # only recorded after the handler, and only when a new
+        # project was actually created (see _new_upload_created).
+        defer_upload_record = False
+        record_buckets: list[tuple[str, str, RateLimitRule]] = []
 
         if rule_key in ("login", "register", "forgot-password", "verify-reset-code", "verify-pin", "verify-email-resend"):
             # Pre-auth: key on the IP, and (when the body carries one)
@@ -737,17 +860,28 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             # hammering from many IPs still trips its own bucket).
             # The user bucket keys on the verified identity, never on
             # a client-sent header.
-            result = check(rule_key, f"ip:{ip}", rule)
+            # /complete is special: peek first, record only when a
+            # new project is actually created (see _new_upload_created
+            # after call_next). A failed complete (422) or a retried
+            # complete (stored result) must not burn one of the 5
+            # hourly uploads.
+            defer_upload_record = rule_key == "upload" and is_chunked_complete(request)
+            check_fn = peek if defer_upload_record else check
+            result = check_fn(rule_key, f"ip:{ip}", rule)
             if not result.allowed:
                 anticheat_mod.record_event("rate_limit_burst", ip=ip, evidence=f"Rate limit: {rule_key}")
                 return _blocked_response(rule_key, result)
             user = await _verified_email(request)
             if user:
-                result_user = check(rule_key, f"user:{user}", rule)
+                result_user = check_fn(rule_key, f"user:{user}", rule)
                 if not result_user.allowed:
                     anticheat_mod.record_event("rate_limit_burst", ip=ip, evidence=f"Rate limit: {rule_key}")
                     return _blocked_response(rule_key, result_user)
                 result = result_user
+            if defer_upload_record:
+                record_buckets = [(rule_key, f"ip:{ip}", rule)]
+                if user:
+                    record_buckets.append((rule_key, f"user:{user}", rule))
         else:
             identity = f"ip:{ip}"
             result = check(rule_key, identity, rule)
@@ -756,6 +890,10 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 return _blocked_response(rule_key, result)
 
         response = await call_next(request)
+        if defer_upload_record and _new_upload_created(request, response):
+            # The upload really happened — count it now (both buckets).
+            for rk, ident, rl in record_buckets:
+                result = record(rk, ident, rl)
         for key, value in _rate_limit_headers(result).items():
             response.headers[key] = value
         return response

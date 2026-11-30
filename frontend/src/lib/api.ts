@@ -879,36 +879,91 @@ function errorDetail(data: unknown, fallback: string): string {
   return String(d ?? fallback);
 }
 
+/** Transient failures worth one more try: the server waking up
+ *  (502/503/504) or the connection dropping mid-request. A 4xx is
+ *  never retried — the server answered, and the answer stands. */
+const TRANSIENT_RETRY_STATUSES = new Set([502, 503, 504]);
+/** Backoff between retries: ~1s, then ~2s (2 retries max). */
+const TRANSIENT_RETRY_DELAYS_MS = [1000, 2000];
+
+/** Whether a call may be auto-retried on a transient failure.
+ *  Payment and billing calls are NEVER auto-retried: a POST that
+ *  creates an order, a subscription, or a top-up must not run twice
+ *  because its first answer was lost on a dropped connection — the
+ *  user retries those by hand, and the order/subscribe calls
+ *  already reuse the same order when they do. Reads (GET/HEAD) to
+ *  those paths are safe to retry. */
+function isTransientRetryable(path: string, init: RequestInit): boolean {
+  const method = (init.method ?? 'GET').toUpperCase();
+  if (method === 'GET' || method === 'HEAD') return true;
+  return !(path.startsWith('/api/billing/') || path.startsWith('/api/payments/'));
+}
+
 /** Authenticated fetch. Sends the Supabase access token (when a
  *  session exists) + the device id on every call. On a 401 it tries
  *  ONE token refresh and retries; if that fails too, the session is
  *  cleared and an ApiError(401) is thrown — the calling page then
  *  redirects to /login. Public pages never call this, so a 401 here
- *  always means "sign in again". */
+ *  always means "sign in again".
+ *
+ *  On a MOMENTARY failure — the connection dropping (fetch throws a
+ *  TypeError) or the server waking up (502/503/504) — it retries
+ *  twice (~1s, then ~2s) before failing with the honest error, so
+ *  a phone on a flaky mobile network does not fail on one dropped
+ *  packet. A 4xx is never retried, and neither is a payment or
+ *  billing POST (see isTransientRetryable). */
 export async function authenticatedFetch(path: string, init: RequestInit = {}): Promise<unknown> {
   const { authHeaders, refreshSession, clearSession } = await import('./auth');
   const { deviceHeaders } = await import('./device');
-  const headers: Record<string, string> = {
-    ...(init.body ? { 'Content-Type': 'application/json' } : {}),
-    ...deviceHeaders(),
-    ...authHeaders(),
-    ...((init.headers as Record<string, string> | undefined) ?? {}),
-  };
-  let r = await fetch(`${API}${path}`, { ...init, headers, cache: 'no-store' });
-  if (r.status === 401) {
-    const refreshed = await refreshSession();
-    if (refreshed) {
-      const retryHeaders: Record<string, string> = { ...headers, ...authHeaders() };
-      r = await fetch(`${API}${path}`, { ...init, headers: retryHeaders, cache: 'no-store' });
+  const retryable = isTransientRetryable(path, init);
+  for (let attempt = 0; ; attempt++) {
+    const headers: Record<string, string> = {
+      ...(init.body ? { 'Content-Type': 'application/json' } : {}),
+      ...deviceHeaders(),
+      ...authHeaders(),
+      ...((init.headers as Record<string, string> | undefined) ?? {}),
+    };
+    let r: Response;
+    try {
+      r = await fetch(`${API}${path}`, { ...init, headers, cache: 'no-store' });
+    } catch (e) {
+      // The connection dropped before the server could answer.
+      if (retryable && e instanceof TypeError && attempt < TRANSIENT_RETRY_DELAYS_MS.length) {
+        await sleep(TRANSIENT_RETRY_DELAYS_MS[attempt]);
+        continue;
+      }
+      throw e;
     }
+    if (r.status === 401) {
+      const refreshed = await refreshSession();
+      if (refreshed) {
+        const retryHeaders: Record<string, string> = { ...headers, ...authHeaders() };
+        try {
+          r = await fetch(`${API}${path}`, { ...init, headers: retryHeaders, cache: 'no-store' });
+        } catch (e) {
+          if (retryable && e instanceof TypeError && attempt < TRANSIENT_RETRY_DELAYS_MS.length) {
+            await sleep(TRANSIENT_RETRY_DELAYS_MS[attempt]);
+            continue;
+          }
+          throw e;
+        }
+      }
+    }
+    // The server is waking up or briefly overloaded — a momentary
+    // 502/503/504, not a real answer.
+    if (retryable && TRANSIENT_RETRY_STATUSES.has(r.status)
+        && attempt < TRANSIENT_RETRY_DELAYS_MS.length) {
+      await sleep(TRANSIENT_RETRY_DELAYS_MS[attempt]);
+      continue;
+    }
+    const data = await r.json().catch(() => ({}));
+    if (r.status === 401) {
+      clearSession();
+      throw new ApiError(401, errorDetail(data, 'Your session expired. Sign in again.'), (data as { detail?: unknown }).detail);
+    }
+    if (!r.ok) throw new ApiError(r.status, errorDetail(data, `Request failed (${r.status})`), (data as { detail?: unknown }).detail);
+    return data;
   }
-  const data = await r.json().catch(() => ({}));
-  if (r.status === 401) {
-    clearSession();
-    throw new ApiError(401, errorDetail(data, 'Your session expired. Sign in again.'), (data as { detail?: unknown }).detail);
-  }
-  if (!r.ok) throw new ApiError(r.status, errorDetail(data, `Request failed (${r.status})`), (data as { detail?: unknown }).detail);
-  return data;
 }
 
 /** Session promise cache for read-only lookups (rate-limit self-429
@@ -4185,13 +4240,29 @@ export type ChunkedUploadSession = {
   completed: boolean;
 };
 
-export type ChunkedUploadError = Error & { uploadId?: string; received?: number[] };
+export type ChunkedUploadError = Error & {
+  uploadId?: string; received?: number[];
+  /** HTTP status when the SERVER answered with an error (4xx/5xx).
+   *  Absent when the connection itself dropped (fetch threw) — the
+   *  form uses this to tell a server error from a dropped
+   *  connection, so a server reason is shown as itself instead of
+   *  being mislabelled "Connection dropped". */
+  status?: number;
+};
 
-function chunkedError(message: string, uploadId?: string, received?: number[]): ChunkedUploadError {
+function chunkedError(message: string, uploadId?: string, received?: number[], status?: number): ChunkedUploadError {
   const e = new Error(message) as ChunkedUploadError;
   if (uploadId) e.uploadId = uploadId;
   if (received) e.received = received;
+  if (status !== undefined) e.status = status;
   return e;
+}
+
+/** HTTP status of the underlying failure, when the server answered
+ *  (an ApiError). Undefined when the connection dropped before any
+ *  answer (a TypeError from fetch). */
+function chunkedErrorStatus(e: unknown): number | undefined {
+  return e instanceof ApiError ? e.status : undefined;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -4243,6 +4314,34 @@ async function putChunk(
   return data as ChunkedUploadSession;
 }
 
+/** Complete a chunked upload, retrying a dropped connection the way
+ *  putChunk does (3 attempts, backoff). /complete is idempotent
+ *  server-side — it returns the stored result when the session is
+ *  already complete — so retrying it is safe, and it is the only
+ *  call that turns saved chunks into a project. Without the retry,
+ *  a connection drop at the very end left an all-chunks-saved upload
+ *  paused forever: every chunk was on the server, but the one call
+ *  that finishes the upload had failed once and was never retried.
+ *  Retryable: a network failure (fetch threw) or a 429 / 5xx. A
+ *  4xx other than 401/429 (bad request, missing chunk) is final —
+ *  the server's answer stands. A 401 is handled by
+ *  authenticatedFetch itself (token refresh, once). */
+async function completeChunkedUpload(uploadId: string, attempt = 0): Promise<UploadResult> {
+  try {
+    return (await authenticatedFetch(`/api/upload/chunks/${encodeURIComponent(uploadId)}/complete`, {
+      method: 'POST',
+    })) as UploadResult;
+  } catch (e) {
+    const retryable = e instanceof TypeError
+      || (e instanceof ApiError && (e.status === 429 || e.status >= 500));
+    if (retryable && attempt + 1 < CHUNKED_MAX_ATTEMPTS) {
+      await sleep(800 * 2 ** attempt);
+      return completeChunkedUpload(uploadId, attempt + 1);
+    }
+    throw e;
+  }
+}
+
 export async function uploadVideoChunked(
   file: File,
   opts: { name?: string; planSlug?: string; workspaceId?: string; resumeUploadId?: string } = {},
@@ -4256,8 +4355,16 @@ export async function uploadVideoChunked(
   try {
     if (opts.resumeUploadId) {
       session = (await authenticatedFetch(`/api/upload/chunks/${encodeURIComponent(opts.resumeUploadId)}`)) as ChunkedUploadSession;
-      if (session.total_size !== total || session.completed) {
+      if (session.total_size !== total) {
         throw new Error('This upload cannot be resumed — start a new upload.');
+      }
+      if (session.completed) {
+        // The server already finished this upload and the /complete
+        // answer was lost when the connection dropped — fetch the
+        // stored result instead of making the user upload again.
+        const done = await completeChunkedUpload(session.upload_id);
+        onProgress?.(total, total);
+        return done;
       }
     } else {
       session = (await authenticatedFetch('/api/upload/chunks/init', {
@@ -4300,22 +4407,22 @@ export async function uploadVideoChunked(
       onProgress?.(confirmedBytes(), total);
     }
   } catch (e) {
-    // Keep the session id on the error so the form can resume.
+    // Keep the session id on the error so the form can resume, and
+    // the server's status when it answered — the form shows a server
+    // reason as itself, not as "Connection dropped".
     throw chunkedError(
       e instanceof Error ? e.message : 'Upload failed.',
-      uploadId, [...received].sort((a, b) => a - b),
+      uploadId, [...received].sort((a, b) => a - b), chunkedErrorStatus(e),
     );
   }
   try {
-    const result = (await authenticatedFetch(`/api/upload/chunks/${encodeURIComponent(uploadId)}/complete`, {
-      method: 'POST',
-    })) as UploadResult;
+    const result = await completeChunkedUpload(uploadId);
     onProgress?.(total, total);
     return result;
   } catch (e) {
     throw chunkedError(
       e instanceof Error ? e.message : 'Upload failed.',
-      uploadId, [...received].sort((a, b) => a - b),
+      uploadId, [...received].sort((a, b) => a - b), chunkedErrorStatus(e),
     );
   }
 }

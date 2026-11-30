@@ -276,9 +276,17 @@ def _supabase_config() -> tuple[str, str]:
     """(url, service key) from the runtime environment, read fresh on
     every call so tests can point at a fake. Empty when unconfigured
     — callers treat that as 'database unavailable', never as an error
-    to invent credentials for."""
+    to invent credentials for.
+
+    The key lives under SUPABASE_SERVICE_KEY — the name the rest of
+    the app uses (durable_store, ban_cache, publish_jobs, invoices).
+    The older SUPABASE_SERVICE_ROLE_KEY name still works first, in
+    case anything sets it. Reading only the ROLE_KEY name made every
+    backup "partial": the key was set, but under the other name, so
+    the database tables were never exported."""
     url = (os.getenv("SUPABASE_URL") or "").rstrip("/")
-    key = os.getenv("SUPABASE_SERVICE_ROLE_KEY") or ""
+    key = (os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+           or os.getenv("SUPABASE_SERVICE_KEY") or "")
     return url, key
 
 
@@ -313,8 +321,8 @@ def _fetch_table(table: str, client=None) -> tuple[list, dict | None]:
     if own_client is None:
         return [], {"code": "not-configured",
                     "message": "Supabase is not configured (SUPABASE_URL / "
-                               "SUPABASE_SERVICE_ROLE_KEY missing) — database "
-                               "tables cannot be exported."}
+                               "SUPABASE_SERVICE_ROLE_KEY or SUPABASE_SERVICE_KEY "
+                               "missing) — database tables cannot be exported."}
     url = url or "http://fake.supabase.local"
     rows: list = []
     offset = 0

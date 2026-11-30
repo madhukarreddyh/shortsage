@@ -8117,6 +8117,11 @@ async def chunked_upload_complete(request: Request, upload_id: str) -> dict:
             os.unlink(tmp_path)
         except OSError:
             pass
+    # A new project now exists — tell the rate limiter to count this
+    # upload. The middleware peeks first and records only when this
+    # flag is set on a 2xx response, so a failed complete (422) or a
+    # retried complete (stored result) never burns a hit.
+    request.state.chunked_upload_created = True
     result["quality"] = _project_quality(result["project"], ws_owner or user_email)
     try:
         stored = chunked_upload_mod.mark_completed(upload_id, user_email, result)

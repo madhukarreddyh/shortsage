@@ -567,6 +567,68 @@ def unit_tests():
     except ValueError:
         check("restore-requires-confirm", True)
 
+    print("== unit: supabase service-key name (SERVICE_KEY fallback) ==")
+    # The live backup was "partial" because _supabase_config() read
+    # only SUPABASE_SERVICE_ROLE_KEY, a name nothing sets — the real
+    # key lives under SUPABASE_SERVICE_KEY (the name durable_store,
+    # ban_cache, publish_jobs and invoices all use). With only
+    # SERVICE_KEY set, the config must still resolve and the backup
+    # must export the database tables instead of going partial.
+    import httpx
+    saved_env = {v: os.environ.get(v) for v in
+                 ("SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_SERVICE_KEY")}
+    orig_httpx_client = httpx.Client
+    try:
+        os.environ["SUPABASE_URL"] = "http://fake.supabase.local"
+        os.environ.pop("SUPABASE_SERVICE_ROLE_KEY", None)
+        os.environ["SUPABASE_SERVICE_KEY"] = "fake-service-key"
+        url, key = ab._supabase_config()
+        check("supabase-config-reads-service-key",
+              url == "http://fake.supabase.local" and key == "fake-service-key",
+              f"url={url} key={'set' if key else 'EMPTY'}")
+        client = ab._rest_client()
+        check("supabase-rest-client-built-from-service-key",
+              client is not None, "rest client is None — backup would be partial")
+        if client is not None:
+            client.close()
+        # Full chain, no client passed (the live path): the backup
+        # must build its own REST client from the env and export the
+        # durable tables, so the status is "ok", not "partial".
+        fake_env = FakeRest({
+            "projects": [{"id": "p1", "name": "Clip one"},
+                         {"id": "p2", "name": "Clip two"}],
+            "jobs": [{"id": "j1", "status": "done"}],
+            "publish_jobs": [], "invoices": [], "usage_records": [],
+            "backups": [],
+        })
+        httpx.Client = lambda *a, **k: fake_env  # noqa: E731 - test fake
+        result_env = ab.run_backup("manual")
+        check("backup-not-partial-with-service-key-only",
+              result_env["status"] == "ok"
+              and result_env["db_tables"]["projects"]["rows"] == 2
+              and result_env["db_tables"]["jobs"]["rows"] == 1,
+              f"status={result_env['status']} tables={result_env['db_tables']}")
+        httpx.Client = orig_httpx_client
+        # Backward compat: the older ROLE_KEY name still wins when set.
+        os.environ["SUPABASE_SERVICE_ROLE_KEY"] = "fake-role-key"
+        url, key = ab._supabase_config()
+        check("supabase-config-role-key-still-works",
+              key == "fake-role-key", f"key={'set' if key else 'EMPTY'}")
+        # Neither key set -> unconfigured, no client, honest error.
+        os.environ.pop("SUPABASE_SERVICE_ROLE_KEY", None)
+        os.environ.pop("SUPABASE_SERVICE_KEY", None)
+        url, key = ab._supabase_config()
+        check("supabase-config-empty-when-no-key", key == "", f"key={key!r}")
+        check("supabase-rest-client-none-when-unconfigured",
+              ab._rest_client() is None, "")
+    finally:
+        httpx.Client = orig_httpx_client
+        for var, val in saved_env.items():
+            if val is None:
+                os.environ.pop(var, None)
+            else:
+                os.environ[var] = val
+
     print("== unit: migration script (dry-run + execute, never deletes) ==")
     sys.path.insert(0, str(BACKEND / "scripts"))
     import migrate_uploads_to_r2 as mig

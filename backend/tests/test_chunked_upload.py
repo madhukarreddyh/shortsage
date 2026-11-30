@@ -369,6 +369,18 @@ try:
     d2 = jget(raw)
     check("complete-idempotent", s in (200, 202) and d2.get("project", {}).get("id") == proj["id"],
           f"{s} {raw[:160]}")
+    # A resume after the complete already landed (the client's
+    # /complete answer was lost on a dropped connection) must see
+    # completed=true and get the same stored result — never a
+    # second project, never "start over".
+    s, raw = req("GET", f"/api/upload/chunks/{uid2}", headers={"X-Forwarded-For": "10.3.0.2"})
+    d3 = jget(raw)
+    check("resume-after-complete-status", s == 200 and d3.get("completed") is True
+          and d3.get("received") == list(range(NCHUNKS)), f"{s} {raw[:160]}")
+    s, raw = req("POST", f"/api/upload/chunks/{uid2}/complete", body={}, headers={"X-Forwarded-For": "10.3.0.2"})
+    d4 = jget(raw)
+    check("resume-after-complete-same-result", s in (200, 202)
+          and d4.get("project", {}).get("id") == proj["id"], f"{s} {raw[:160]}")
     # The validation job must finish honestly on the assembled file.
     final = wait_job(req, job["id"], timeout=60)
     check("resume-job-done", final.get("status") == "done", f"job={final.get('status')} {final.get('error') or final.get('detail') or ''}")
@@ -433,6 +445,53 @@ try:
     check("abort-200", s == 200, f"{s}")
     s, raw = req("GET", f"/api/upload/chunks/{tuid}", headers={"X-Forwarded-For": ip4})
     check("abort-gone-404", s == 404, f"{s}")
+
+    # ---- a FAILED /complete and a RETRIED /complete must NOT burn the 5/hour bucket
+    # (fixed by the peek-then-record rate-limit change: the middleware
+    # peeks for /complete and records only when a NEW upload is actually
+    # created, so a 422 or a stored-result retry costs nothing. Five
+    # failed/retried attempts no longer lock the user out for an hour.
+    # The canonical coverage of this behaviour lives in
+    # test_upload_rate_limit.py; these two checks keep the regression
+    # guard inside the chunked-upload suite.)
+    check("reset-limits-3", reset_limits(req))
+    ip5 = "10.3.0.5"
+    # 5 FAILED completes (incomplete session -> 422 missing chunks).
+    for n in range(5):
+        s, raw = init_session(req, len(VIDEO_BYTES), chunk_size=CHUNK, ip=ip5)
+        uid_f = jget(raw).get("upload_id")
+        s, _ = put(req, uid_f, 0, chunks[0], ip=ip5)
+        s, raw = req("POST", f"/api/upload/chunks/{uid_f}/complete", body={}, headers={"X-Forwarded-For": ip5})
+        check(f"rate-failed-complete-{n}-422", s == 422, f"{s} {raw[:120]}")
+    # A VALID complete now succeeds — the 5 failed attempts burned
+    # nothing because they created no video at all.
+    s, raw = init_session(req, len(VIDEO_BYTES), chunk_size=CHUNK, ip=ip5)
+    uid_v = jget(raw).get("upload_id")
+    for i in range(NCHUNKS):
+        s, _ = put(req, uid_v, i, chunks[i], ip=ip5)
+    s, raw = req("POST", f"/api/upload/chunks/{uid_v}/complete", body={}, headers={"X-Forwarded-For": ip5})
+    check("rate-failed-no-burn-valid-202", s == 202, f"{s} {raw[:120]}")
+
+    check("reset-limits-4", reset_limits(req))
+    ip6 = "10.3.0.6"
+    # 1 successful complete, then 4 RETRIES returning the stored result.
+    s, raw = init_session(req, len(VIDEO_BYTES), chunk_size=CHUNK, ip=ip6)
+    uid_r = jget(raw).get("upload_id")
+    for i in range(NCHUNKS):
+        s, _ = put(req, uid_r, i, chunks[i], ip=ip6)
+    s, raw = req("POST", f"/api/upload/chunks/{uid_r}/complete", body={}, headers={"X-Forwarded-For": ip6})
+    check("rate-retry-first-202", s == 202, f"{s} {raw[:120]}")
+    for n in range(4):
+        s, raw = req("POST", f"/api/upload/chunks/{uid_r}/complete", body={}, headers={"X-Forwarded-For": ip6})
+        check(f"rate-retry-stored-{n}-202", s == 202, f"{s} {raw[:120]}")
+    # A VALID new upload now succeeds — the 4 retries burned nothing
+    # because they created no new video.
+    s, raw = init_session(req, len(VIDEO_BYTES), chunk_size=CHUNK, ip=ip6)
+    uid_v2 = jget(raw).get("upload_id")
+    for i in range(NCHUNKS):
+        s, _ = put(req, uid_v2, i, chunks[i], ip=ip6)
+    s, raw = req("POST", f"/api/upload/chunks/{uid_v2}/complete", body={}, headers={"X-Forwarded-For": ip6})
+    check("rate-retried-no-burn-valid-202", s == 202, f"{s} {raw[:120]}")
 
 finally:
     try:
